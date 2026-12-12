@@ -339,6 +339,14 @@ async function run() {
       streamDetailedProgress(turn);
       return;
     }
+    if (turn.text === '查看输出文件') {
+      const note = join(data, '调研报告.md');
+      const page = join(data, 'report(1).html');
+      const reply = `报告 \`${note}\`，正文见 ${note}中。\n\n[打开交互页面](${page}) 或 ${page}。`;
+      event('text', { turn: turn.id, delta: reply });
+      finish(turn, reply);
+      return;
+    }
     startStep(turn, 1);
     event('reasoning', { turn: turn.id, step: 1, delta: '先核对已有笔记，再给出简短的结论。' });
     if (turn.text === '请等一下') {

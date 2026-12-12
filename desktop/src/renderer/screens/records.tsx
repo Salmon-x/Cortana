@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { TranscriptEntry, TranscriptHit } from '../../shared/protocol.js';
 import { api } from '../api';
-import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useResource } from '../components';
+import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useResource, type OpenLocalFile } from '../components';
 import { dateTime, errorText, highlightPattern, tapeLabel } from '../format';
 
 const pageSize = 50;
@@ -14,8 +14,8 @@ function Highlight({ text, query }: { text: string; query: string }) {
     index % 2 ? <mark key={index}>{part}</mark> : part) : text;
 }
 
-function Entry({ entry, timezone, focus, query }: {
-  entry: TranscriptEntry; timezone: string; focus: boolean; query: string;
+function Entry({ entry, timezone, focus, query, onLocalFile }: {
+  entry: TranscriptEntry; timezone: string; focus: boolean; query: string; onLocalFile?: OpenLocalFile;
 }) {
   if (entry.kind === 'anchor') {
     return <p className={'record-divider' + (focus ? ' highlight-entry' : '')} data-entry={entry.id}>
@@ -31,11 +31,13 @@ function Entry({ entry, timezone, focus, query }: {
     </header>
     {entry.kind === 'event' || entry.role === 'tool'
       ? <pre><Highlight text={entry.text} query={query} /></pre>
-      : <Markdown text={entry.text} highlight={query} />}
+      : <Markdown text={entry.text} highlight={query} onLocalFile={onLocalFile} />}
   </article>;
 }
 
-export function RecordsScreen({ timezone, actions }: { timezone: string; actions: HTMLElement | null }) {
+export function RecordsScreen({ timezone, actions, onLocalFile }: {
+  timezone: string; actions: HTMLElement | null; onLocalFile?: OpenLocalFile;
+}) {
   const tapes = useResource(loadTapes);
   const [position, setPosition] = useState<Position | null>(null);
   const [showEvents, setShowEvents] = useState(false);
@@ -138,7 +140,7 @@ export function RecordsScreen({ timezone, actions }: { timezone: string; actions
         <ErrorLine>{page.error}</ErrorLine>
         {!currentPage && !page.error && (page.loading || !!position) && <Empty>载入记录…</Empty>}
         {currentPage && !visible.length && <Empty>{entries.length ? '本页只有事件。' : '这段记录没有条目。'}</Empty>}
-        {visible.map((entry) => <Entry entry={entry} timezone={timezone} focus={position?.focus === entry.id}
+        {visible.map((entry) => <Entry entry={entry} timezone={timezone} onLocalFile={onLocalFile} focus={position?.focus === entry.id}
           query={position?.focus === entry.id ? search?.query ?? '' : ''} key={entry.id} />)}
         {currentPage && position && entries.length > 0 && <footer className="pager">
           <button className="button" disabled={!currentPage.more_before || page.loading}

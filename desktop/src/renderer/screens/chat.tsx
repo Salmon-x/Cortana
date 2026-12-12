@@ -1,13 +1,13 @@
 import {
-  Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+  Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode,
 } from 'react';
 import { maxAttachments, type Answer, type HistoryItem, type PublicAttachment, type TurnTrace } from '../../shared/protocol.js';
 import { api } from '../api';
 import { incomingFiles, useDraftAttachments, type DraftAttachment } from '../attachments';
-import { Badge, CopyButton, duringComposition, ErrorLine, Icon, Markdown, PresenceMark, PromptHtml } from '../components';
+import { Badge, CopyButton, duringComposition, ErrorLine, Icon, LocalFileContext, Markdown, PresenceMark, PromptHtml, type OpenLocalFile } from '../components';
 import { turnStartedAt, type ChatItem, type Conversation, type HistoryPage, type Owner, type PromptCard, type Turn } from '../conversation';
-import { errorText, localTime } from '../format';
+import { errorText, fileSize, localTime } from '../format';
 import { runningTaskCount, type TasksState } from '../tasks';
 import { ActivityRail, StopRepliesButton } from './activity';
 import { hasProgress, TaskTraceLoader, TurnProgress } from './progress';
@@ -189,13 +189,6 @@ function Time({ at, timezone }: { at: number; timezone: string }) {
   return <time dateTime={new Date(at).toISOString()}>{localTime(at, timezone).time}</time>;
 }
 
-function fileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  const unit = bytes < 1024 ** 2 ? 'KiB' : bytes < 1024 ** 3 ? 'MiB' : 'GiB';
-  const scale = unit === 'KiB' ? 1024 : unit === 'MiB' ? 1024 ** 2 : 1024 ** 3;
-  return `${(bytes / scale).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} ${unit}`;
-}
-
 function AttachmentFace({ info, thumbnail }: { info: PublicAttachment; thumbnail?: string }) {
   const [failed, setFailed] = useState('');
   return <>
@@ -255,6 +248,7 @@ function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, 
   id: string; at: number; timezone: string; text: string; task?: number | null; taskReplyId?: number | null;
   taskResult?: boolean; running?: boolean; children?: ReactNode;
 }) {
+  const onLocalFile = useContext(LocalFileContext);
   // Task results in history carry their ID in the persisted text or explicit task field.
   const prefix = taskResult ? /^\[Task #(\d+)\]\s*/.exec(text) : null;
   const body = prefix ? text.slice(prefix[0].length) : text;
@@ -269,13 +263,14 @@ function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, 
     {children}
     {taskResult && taskId != null && <TaskTraceLoader taskId={taskId} replyId={taskReplyId}
       onlyIfSingle={taskReplyId == null} timezone={timezone} />}
-    {body && <Markdown text={body} />}
+    {body && <Markdown text={body} onLocalFile={onLocalFile} />}
   </article>;
 }
 
 function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts }: {
   item: ChatItem; timezone: string; prompt?: PromptCard; hasPendingPrompt: boolean; onOpenPrompts: () => void;
 }) {
+  const onLocalFile = useContext(LocalFileContext);
   switch (item.type) {
     case 'owner': {
       const status = { queued: '排队中', interjected: '已插话', cancelled: '已停止', started: '', failed: '' }[item.state];
@@ -298,7 +293,7 @@ function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts }: {
     }
     case 'message':
       if (item.message.kind === 'notice') {
-        return <aside className="chat-notice" role="status" id={item.key}><Markdown text={item.message.text} /></aside>;
+        return <aside className="chat-notice" role="status" id={item.key}><Markdown text={item.message.text} onLocalFile={onLocalFile} /></aside>;
       }
       return <Reply id={item.key} at={item.at} timezone={timezone} text={item.message.text}
         task={item.message.task} taskReplyId={item.message.task_reply_id} taskResult={item.message.kind === 'task'} />;
@@ -328,7 +323,9 @@ function HistoryMessage({ item, timezone }: { item: HistoryItem; timezone: strin
 
 export function ChatScreen({ chat, timezone, history, historyError, restoreError, loadOlder, loadHistory,
   send, answer, answering, target, clearTarget, menuButton, featureMenuOpen, sleepPending,
-  canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory, tasksState, tasksError, refreshTasks }: {
+  canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory, tasksState, tasksError, refreshTasks,
+  onLocalFile, fileViewerDocked = false }: {
+  onLocalFile?: OpenLocalFile; fileViewerDocked?: boolean;
   chat: Conversation; timezone: string; history?: HistoryPage; historyError: string; restoreError: string;
   loadOlder: () => Promise<boolean>; loadHistory: () => Promise<unknown>;
   send: (text: string, attachments?: DraftAttachment[]) => Promise<boolean>;
@@ -366,7 +363,7 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
   const organizingMemory = chat.activity.sleeping || sleepPending;
   const busy = chat.activity.busy || runningTurns.length > 0 || queuedCount > 0;
   const hasActivity = pending.length > 0 || runningTurns.length > 0 || queuedCount > 0 || runningTasks > 0 || organizingMemory;
-  const narrow = useNarrowChat();
+  const narrow = useNarrowChat() || fileViewerDocked;
   const [railOverride, setRailOverride] = useState<boolean | null>(null);
   const railOpen = hasActivity && (railOverride ?? (!narrow || pending.length > 0));
   const docked = railOpen && !narrow;
@@ -413,7 +410,7 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     if (!narrow || !railOpen || featureMenuOpen) return;
     const escape = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
-        document.querySelector('dialog[open]')) return;
+        document.querySelector('dialog[open], .file-viewer.overlay')) return;
       event.preventDefault();
       closeRail(!!document.activeElement?.closest('.activity-rail'));
     };
@@ -535,7 +532,7 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     ].filter(Boolean).join(' · ')
     : runningTasks > 0 ? `${runningTasks} 项任务运行中` : '整理记忆中';
 
-  return <div className={'chat-surface' + (docked ? ' has-rail' : overlay ? ' has-overlay' : '')}
+  return <LocalFileContext value={onLocalFile}><div className={'chat-surface' + (docked ? ' has-rail' : overlay ? ' has-overlay' : '')}
     onDragEnter={(event) => {
       if (!dragFiles(event)) return;
       event.preventDefault();
@@ -608,5 +605,5 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
       onTasks={onTasks} onMemory={onMemory} onCollapse={() => closeRail()}
       timezone={timezone} tasksState={tasksState} tasksError={tasksError} refreshTasks={refreshTasks} />
     {dropping && <div className="attachment-drop" role="status"><Icon name="paperclip" />释放以添加附件</div>}
-  </div>;
+  </div></LocalFileContext>;
 }

@@ -78,6 +78,9 @@ export function useDesktop() {
     };
     const unsubscribe = api.subscribe((update) => {
       if (update.type === 'backend') lifecycle(update.state);
+      else if (update.type === 'preview-escape') {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      }
       else if (update.type === 'navigate') {
         setTarget({ key: update.key });
       }

@@ -4,11 +4,12 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { DesktopUpdate } from '../src/shared/desktop';
+import type { DesktopUpdate, FilePreview } from '../src/shared/desktop';
 import type { HistoryItem, ProtocolEvent } from '../src/shared/protocol';
 import { maxInlineBytes } from '../src/shared/protocol';
 import { conversationReducer, initialConversation, type Conversation } from '../src/renderer/conversation';
 import { ChatScreen } from '../src/renderer/screens/chat';
+import { FileViewer, useFileViewer } from '../src/renderer/file-viewer';
 import { McpScreen } from '../src/renderer/screens/mcp';
 import { RecordsScreen } from '../src/renderer/screens/records';
 import { TasksScreen } from '../src/renderer/screens/work';
@@ -17,6 +18,7 @@ import { useDesktop } from '../src/renderer/use-desktop';
 const bridge = vi.hoisted(() => ({
   request: vi.fn(), subscribe: vi.fn(), snapshot: vi.fn(), copy: vi.fn(),
   pathForFile: vi.fn(), inspectFiles: vi.fn(), pickFiles: vi.fn(), attachmentPreview: vi.fn(), revealAttachment: vi.fn(),
+  previewFile: vi.fn(), closeFilePreview: vi.fn(), openLocalFile: vi.fn(), revealLocalFile: vi.fn(),
 }));
 vi.mock('../src/renderer/api', () => ({ api: bridge }));
 
@@ -88,13 +90,14 @@ let container: HTMLDivElement;
 let receive: (update: DesktopUpdate) => void;
 let sequence: number;
 
-function DesktopChat({ sleepPending = false, onTasks = () => {}, onMemory = () => {} }: {
+function DesktopChat({ sleepPending = false, onTasks = () => {}, onMemory = () => {}, onLocalFile, fileViewerDocked }: {
   sleepPending?: boolean; onTasks?: () => void; onMemory?: () => void;
+  onLocalFile?: (target: string, fragment?: string) => void; fileViewerDocked?: boolean;
 }) {
   const desktop = useDesktop();
   const { busy, queued } = desktop.chat.activity;
   return createElement(ChatScreen, { ...desktop, timezone: '+00:00', menuButton: null, featureMenuOpen: false,
-    sleepPending, stopping: false,
+    sleepPending, stopping: false, onLocalFile, fileViewerDocked,
     canStop: busy || queued > 0 || desktop.chat.items.some((item) => item.type === 'owner' && item.state === 'queued'),
     onStopAll: () => void desktop.stop(), onStopTurn: (turn) => void desktop.stop({ turn }), onTasks, onMemory,
   });
@@ -833,4 +836,159 @@ it('waits for the target transcript page before scrolling a search hit into view
   } finally {
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
   }
+});
+
+it('opens streaming, completed, task and tool targets, using an activity overlay when docked', async () => {
+  vi.stubGlobal('innerWidth', 1280);
+  const onLocalFile = vi.fn();
+  await act(async () => root.render(createElement(DesktopChat, { onLocalFile, fileViewerDocked: true })));
+  await emit(
+    { event: 'turn_started', turn: 'a' },
+    { event: 'text', turn: 'a', delta: '生成 `/tmp/报告.md`' },
+  );
+  await act(async () => container.querySelector<HTMLElement>('.local-file-chip')!.click());
+  expect(onLocalFile).toHaveBeenLastCalledWith('/tmp/报告.md', undefined);
+  expect(container.querySelector('.activity-rail')).toBeNull();
+  await act(async () => container.querySelector<HTMLButtonElement>('.activity-pill')!.click());
+  expect(container.querySelector('.chat-surface.has-overlay > .activity-rail')).not.toBeNull();
+  expect(container.querySelector('.composer textarea')).not.toBeNull();
+  await emit(
+    { event: 'tool_started', turn: 'a', call_id: 'write', name: 'file_write', summary: 'out/report.html', arguments: '{}' },
+    { event: 'tool_finished', turn: 'a', call_id: 'write', name: 'file_write', output: 'OK', is_error: false },
+    { event: 'turn_finished', turn: 'a', text: '[演示](file:///tmp/report.html#part)', error: null, cancelled: false },
+    { event: 'message', at, kind: 'task', text: '结果在 /tmp/file.txt。' },
+  );
+  const link = container.querySelector<HTMLElement>('a.local-file-link')!;
+  for (const value of ['Enter', ' ']) {
+    await key(link, value);
+    expect(onLocalFile).toHaveBeenLastCalledWith('/tmp/report.html', 'part');
+  }
+  await act(async () => container.querySelector<HTMLButtonElement>('button.local-file-link')!.click());
+  expect(onLocalFile).toHaveBeenLastCalledWith('/tmp/file.txt', undefined);
+  await act(async () => container.querySelector<HTMLButtonElement>('.assistant .progress-toggle')!.click());
+  const tool = container.querySelector<HTMLButtonElement>('.step-tool-summary.local-file-link')!;
+  expect(tool.textContent).toBe('out/report.html');
+  await act(async () => tool.click());
+  expect(onLocalFile).toHaveBeenLastCalledWith('out/report.html', undefined);
+});
+
+function ViewerHarness() {
+  const viewer = useFileViewer();
+  return createElement('main', null,
+    createElement('button', { id: 'open-md', onClick: () => viewer.open('/tmp/a.md') }),
+    createElement('button', { id: 'open-html', onClick: () => viewer.open('/tmp/report.html') }),
+    viewer.state && createElement(FileViewer, { viewer, canDock: viewer.wide, notify: vi.fn() }));
+}
+
+const documentPreview = {
+  kind: 'markdown', path: '/tmp/a.md', displayPath: '/tmp/a.md', name: 'a.md', size: 65, token: 'md',
+  text: '# ABC\n\n[跳转](#abc) [下篇](./report.html)', assetBaseUrl: 'cortana-preview://preview/md/',
+} satisfies FilePreview;
+const pagePreview = {
+  kind: 'html', path: '/tmp/report.html', displayPath: '/tmp/report.html', name: 'report.html', size: 14,
+  token: 'page', previewUrl: 'cortana-preview://preview/page/report.html', source: '<h1>Hello</h1>',
+} satisfies FilePreview;
+
+const viewerClick = (selector: string) => act(async () => container.querySelector<HTMLElement>(selector)!.click());
+
+it('navigates previews, revokes replaced tokens, and keeps the iframe when the layout changes', async () => {
+  vi.stubGlobal('innerWidth', 1280);
+  bridge.closeFilePreview.mockResolvedValue(undefined);
+  bridge.previewFile.mockResolvedValueOnce(documentPreview).mockResolvedValueOnce(pagePreview)
+    .mockResolvedValueOnce({ ...documentPreview, token: 'back' });
+  await act(async () => root.render(createElement(ViewerHarness)));
+  await viewerClick('#open-md');
+  await viewerClick('.file-markdown a[href="#abc"]');
+  expect(container.querySelector('.heading-target')?.textContent).toBe('ABC');
+  await viewerClick('.file-modes button:last-child');
+  expect(container.querySelector('.file-source pre')?.textContent).toBe(documentPreview.text);
+  await viewerClick('.file-modes button:first-child');
+  await viewerClick('.file-markdown a:last-child');
+  expect(bridge.previewFile).toHaveBeenLastCalledWith('report.html', '/tmp/a.md');
+  expect(bridge.closeFilePreview).toHaveBeenCalledWith('md');
+  const frame = container.querySelector('iframe')!;
+  expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+  expect(frame.getAttribute('referrerpolicy')).toBe('no-referrer');
+  await viewerClick('[aria-label="全宽预览"]');
+  expect(container.querySelector('.file-viewer.overlay iframe')).toBe(frame);
+  await viewerClick('[aria-label="分栏预览"]');
+  expect(container.querySelector('.file-viewer.docked iframe')).toBe(frame);
+  vi.stubGlobal('innerWidth', 800);
+  await act(async () => { window.dispatchEvent(new Event('resize')); });
+  expect(container.querySelector('.file-viewer.overlay iframe')).toBe(frame);
+  await viewerClick('.file-modes button:last-child');
+  expect(container.querySelector('.file-source pre')?.textContent).toBe(pagePreview.source);
+  await viewerClick('.file-back');
+  expect(bridge.closeFilePreview).toHaveBeenCalledWith('page');
+  expect(container.querySelector('.heading-target')?.textContent).toBe('ABC');
+  await viewerClick('[aria-label="关闭预览"]');
+  expect(bridge.closeFilePreview).toHaveBeenCalledWith('back');
+  expect(container.querySelector('.file-viewer')).toBeNull();
+});
+
+it('discards stale reads, reloads a clicked file and retries a failed read', async () => {
+  let resolveSlow!: (value: FilePreview) => void;
+  const slow = new Promise<FilePreview>((resolve) => { resolveSlow = resolve; });
+  bridge.closeFilePreview.mockResolvedValue(undefined);
+  bridge.previewFile.mockReturnValueOnce(slow).mockResolvedValueOnce(pagePreview)
+    .mockRejectedValueOnce(new Error('找不到此文件，可能已被移动或删除。')).mockResolvedValueOnce(documentPreview);
+  await act(async () => root.render(createElement(ViewerHarness)));
+  await viewerClick('#open-md');
+  expect(container.querySelector('[role=status]')?.textContent).toContain('正在读取');
+  await viewerClick('#open-html');
+  await act(async () => resolveSlow(documentPreview));
+  expect(bridge.closeFilePreview).toHaveBeenCalledWith('md');
+  expect(container.querySelector('iframe')?.title).toBe('report.html');
+  await viewerClick('#open-html');
+  expect(bridge.closeFilePreview).toHaveBeenCalledWith('page');
+  expect(container.querySelector('[role=alert]')?.textContent).toContain('找不到此文件');
+  await viewerClick('[role=alert] button');
+  expect(bridge.previewFile).toHaveBeenCalledTimes(4);
+  expect(container.querySelector('.file-markdown')).not.toBeNull();
+});
+
+it('focuses the overlay viewer when opened in a narrow window', async () => {
+  vi.stubGlobal('innerWidth', 800);
+  bridge.closeFilePreview.mockResolvedValue(undefined);
+  bridge.previewFile.mockResolvedValueOnce(documentPreview);
+  await act(async () => root.render(createElement(ViewerHarness)));
+  await viewerClick('#open-md');
+  const viewer = container.querySelector<HTMLElement>('.file-viewer.overlay')!;
+  expect(viewer).not.toBeNull();
+  expect(document.activeElement).toBe(viewer);
+});
+
+it('opens images as img, toggles actual size and offers explicit actions for unsupported files', async () => {
+  const info = { path: '/tmp/file.pdf', displayPath: '/tmp/file.pdf', name: 'file.pdf', size: 4096 };
+  bridge.closeFilePreview.mockResolvedValue(undefined);
+  bridge.copy.mockResolvedValue(undefined);
+  bridge.openLocalFile.mockResolvedValue(undefined);
+  bridge.revealLocalFile.mockResolvedValue(undefined);
+  bridge.previewFile
+    .mockResolvedValueOnce({ ...info, name: 'icon.svg', kind: 'image', token: 'image', previewUrl: 'cortana-preview://preview/image/icon.svg' })
+    .mockResolvedValueOnce({ ...info, kind: 'unsupported', reason: 'binary' })
+    .mockResolvedValueOnce({ ...info, kind: 'unsupported', reason: 'directory' })
+    .mockResolvedValueOnce({ ...info, kind: 'text', text: '<script>hello()</script>' });
+  await act(async () => root.render(createElement(ViewerHarness)));
+  await viewerClick('#open-md');
+  expect(container.querySelector('.file-image img')?.getAttribute('alt')).toBe('icon.svg');
+  expect(container.querySelector('iframe')).toBeNull();
+  await viewerClick('.file-image button');
+  expect(container.querySelector('.file-image.actual')).not.toBeNull();
+  await viewerClick('[aria-label="刷新"]');
+  expect(bridge.closeFilePreview).toHaveBeenCalledWith('image');
+  expect(container.querySelector('.file-status')?.textContent).toContain('暂不支持预览');
+  await viewerClick('.file-status .actions button:first-child');
+  await viewerClick('.file-status .actions button:nth-child(2)');
+  await viewerClick('.file-path');
+  expect(bridge.openLocalFile).toHaveBeenCalledWith(info.path);
+  expect(bridge.revealLocalFile).toHaveBeenCalledWith(info.path);
+  expect(bridge.copy).toHaveBeenCalledWith(info.path);
+  await viewerClick('[aria-label="刷新"]');
+  expect(container.querySelector('.file-status')?.textContent).toContain('这是一个文件夹');
+  expect(container.textContent).not.toContain('用默认应用打开');
+  expect(container.querySelector('[aria-label="用默认应用打开"]')).toBeNull();
+  await viewerClick('[aria-label="刷新"]');
+  expect(container.querySelector('.file-source pre')?.textContent).toBe('<script>hello()</script>');
+  expect(container.querySelector('script')).toBeNull();
 });

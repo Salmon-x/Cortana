@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { toolFiles } from '../../shared/local-files.js';
 import type { StepToolTrace, StepTrace, TaskActiveRun, TaskTrace, ToolActivity, TurnTrace } from '../../shared/protocol.js';
 import { api } from '../api';
-import { CopyButton, ErrorLine, Icon, useClock } from '../components';
+import { CopyButton, ErrorLine, Icon, LocalFileContext, useClock } from '../components';
 import { errorText, formatDuration, formatJsonDisplay, formatTokens, localClockTime } from '../format';
 
 const toolStatus = { running: '运行中', done: '完成', error: '出错', interrupted: '已中断' };
@@ -167,12 +168,19 @@ function ToolActivities({ tool }: { tool: StepToolTrace }) {
 }
 
 function StepTool({ tool }: { tool: StepToolTrace }) {
+  const onLocalFile = useContext(LocalFileContext);
+  const { summary, argument } = toolFiles(tool);
+  const file = summary ?? argument;
+  const link = file && onLocalFile && <button type="button" className="step-tool-summary local-file-link"
+    title={'在 Cortana 中打开：' + file.path} data-local-file={file.path}
+    onClick={() => onLocalFile(file.path, file.fragment)}>{tool.summary || <code>{tool.name}</code>}</button>;
   const duration = formatDuration(tool.duration_ms);
   const hasActivities = (tool.activities?.length ?? 0) > 0 || tool.context_tokens !== undefined;
   return <article className="step-tool" data-status={tool.status}>
     <header className="step-tool-head">
-      <span className="step-tool-dot" aria-hidden="true" /><code title={tool.name}>{tool.name}</code>
-      {tool.summary && <span className="step-tool-summary" title={tool.summary}>{tool.summary}</span>}
+      <span className="step-tool-dot" aria-hidden="true" />
+      {(!link || tool.summary) && <code title={tool.name}>{tool.name}</code>}
+      {link || (tool.summary && <span className="step-tool-summary" title={tool.summary}>{tool.summary}</span>)}
       <span className="step-tool-status">{toolStatus[tool.status]}</span>
       {duration && <span className="step-tool-duration">{duration}</span>}
     </header>

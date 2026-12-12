@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, Notification, powerMonitor, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, shell } from 'electron';
 import type { MessageBoxOptions, Rectangle } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
@@ -7,11 +7,12 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Backend } from './main/backend.js';
 import { attachmentPreview, inspectFiles, isAttachmentPath } from './main/attachments.js';
+import { FilePreviewService } from './main/files.js';
 import { MemoryNotes } from './main/memory.js';
 import { PreferenceStore } from './main/preferences.js';
 import { backendEnvironment, DiagnosticLog } from './main/system.js';
 import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type InspectedFiles, type Preferences, type RevealItem } from './shared/desktop.js';
-import { rpcFailure, turnKey, type Result } from './shared/protocol.js';
+import { rpcFailure, turnKey, type Params, type Result } from './shared/protocol.js';
 
 const testMode = process.env.CORTANA_DESKTOP_E2E === '1';
 const userData = process.env.CORTANA_DESKTOP_USER_DATA;
@@ -27,6 +28,7 @@ const loginItemAvailable = app.isPackaged && process.platform === 'darwin';
 
 let window: BrowserWindow | null = null;
 let backend: Backend;
+let files: FilePreviewService;
 let preferences: PreferenceStore;
 let log: DiagnosticLog;
 let environment: Promise<NodeJS.ProcessEnv>;
@@ -40,6 +42,12 @@ let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const notifications = new Set<Notification>();
 const knownAttachmentPaths = new Set<string>();
 
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'cortana-preview',
+  privileges: {
+    standard: true, secure: true, supportFetchAPI: false, bypassCSP: false, allowServiceWorkers: false, corsEnabled: false,
+  },
+}]);
 app.setName('Cortana');
 if (testMode && (!userData || !configOverride || (!app.isPackaged && !binOverride))) {
   throw new Error('Electron E2E requires temporary userData and config paths. Unpackaged tests also require CORTANA_BIN.');
@@ -92,6 +100,8 @@ if (!app.requestSingleInstanceLock()) {
 
 function initialize() {
   if (testMode && process.platform === 'darwin') app.setActivationPolicy('accessory');
+  files = new FilePreviewService(backendCwd());
+  protocol.handle('cortana-preview', (request) => files.respond(request));
   mkdirSync(app.getPath('userData'), { recursive: true, mode: 0o700 });
   preferences = new PreferenceStore(join(app.getPath('userData'), 'preferences.json'));
   nativeTheme.themeSource = preferences.values.theme;
@@ -129,6 +139,10 @@ function beginQuit() {
   });
 }
 
+function backendCwd() {
+  return testMode && configOverride ? dirname(configOverride) : app.getPath('home');
+}
+
 async function startBackend() {
   const env = await environment;
   if (quitting) return;
@@ -138,8 +152,7 @@ async function startBackend() {
     : app.isPackaged
       ? join(process.resourcesPath, 'bin/cortana')
       : resolve(dist, '../../target/desktop/release/cortana');
-  const cwd = testMode && configOverride ? dirname(configOverride) : app.getPath('home');
-  backend.start(bin, configOverride, cwd, env);
+  backend.start(bin, configOverride, backendCwd(), env);
 }
 
 function showWindow() {
@@ -194,8 +207,18 @@ function createWindow() {
     return { action: 'deny' };
   });
   content.on('will-navigate', (event) => event.preventDefault());
-  content.on('will-frame-navigate', (event) => event.preventDefault());
+  content.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame || !files.canNavigate(details.url, details.initiator?.url)) details.preventDefault();
+  });
   content.on('will-redirect', (event) => event.preventDefault());
+  // Keyboard events in an opaque iframe cannot bubble to the workspace.
+  content.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'Escape' && !input.isComposing && !input.isAutoRepeat &&
+        content.focusedFrame?.url.startsWith('cortana-preview:')) {
+      event.preventDefault();
+      send({ type: 'preview-escape' });
+    }
+  });
   window.on('close', (event) => {
     if (!quitting && !testMode && process.platform === 'darwin') {
       event.preventDefault();
@@ -203,7 +226,10 @@ function createWindow() {
       window?.hide();
     }
   });
-  window.on('closed', () => { window = null; });
+  window.on('closed', () => {
+    files.closeAll();
+    window = null;
+  });
   window.on('resize', queueBounds);
   window.on('move', queueBounds);
   if (!testMode) window.once('ready-to-show', showWindow);
@@ -243,6 +269,8 @@ function send(update: DesktopUpdate) {
 }
 
 function publish(update: DesktopUpdate) {
+  if (update.type === 'event') files.observe(update.event);
+  if (update.type === 'backend' && update.state.phase !== 'ready') files.clearTurns();
   send(update);
   if (update.type !== 'event' || testMode || !preferences.values.notifications || window?.isFocused() ||
       quitting || !Notification.isSupported()) return;
@@ -316,10 +344,12 @@ async function thumbnail(bytes: Buffer, path: string) {
   return image.toDataURL();
 }
 
-function rememberAttachmentFiles(files: unknown) {
-  if (!Array.isArray(files)) return;
-  for (const file of files) {
-    if (isAttachmentPath(file?.path)) knownAttachmentPaths.add(file.path);
+function rememberAttachmentFiles(attachments: unknown) {
+  if (!Array.isArray(attachments)) return;
+  for (const file of attachments) {
+    if (!isAttachmentPath(file?.path)) continue;
+    knownAttachmentPaths.add(file.path);
+    files.rememberAttachment(file.path);
   }
 }
 
@@ -349,12 +379,23 @@ function configureIpc() {
   handle('request', async (method: unknown, params: unknown) => {
     try {
       const result = await backend.request(method, params);
-      if (method === 'send') rememberAttachmentFiles((result as Result<'send'>)?.attachments);
+      if (method === 'send') {
+        files.rememberText((params as Params<'send'>)?.text);
+        rememberAttachmentFiles((result as Result<'send'>)?.attachments);
+      }
       if (method === 'history') {
         const items = (result as Result<'history'>)?.items;
         if (Array.isArray(items)) {
+          files.rememberHistory(items);
           for (const item of items) rememberAttachmentFiles(item?.attachments);
         }
+      }
+      if (method === 'transcript_read') {
+        for (const entry of (result as Result<'transcript_read'>)?.entries ?? []) files.rememberText(entry.text);
+      }
+      if (method === 'task_trace') files.rememberTaskTargets((result as Result<'task_trace'>)?.trace?.steps);
+      if (method === 'tasks') {
+        for (const task of (result as Result<'tasks'>)?.tasks ?? []) files.rememberTaskTargets(task.active_run?.steps);
       }
       return { ok: true, result };
     } catch (error) {
@@ -393,6 +434,18 @@ function configureIpc() {
     return inspectAttachmentFiles(result.canceled ? [] : result.filePaths);
   });
   handle('inspect-files', inspectAttachmentFiles);
+  handle('preview-file', (target: unknown, basePath?: string) => files.preview(target, basePath));
+  handle('close-file-preview', (token: string) => files.close(token));
+  handle('open-local-file', async (target: unknown) => {
+    const path = await files.existingPath(target);
+    if (testMode) return;
+    const error = await shell.openPath(path);
+    if (error) throw new Error('无法用默认应用打开此文件。');
+  });
+  handle('reveal-local-file', async (target: unknown) => {
+    const path = await files.existingPath(target);
+    if (!testMode) shell.showItemInFolder(path);
+  });
   handle('attachment-preview', (path: unknown) =>
     isAttachmentPath(path) && knownAttachmentPaths.has(path) ? attachmentPreview(path, thumbnail) : null);
   handle('reveal-attachment', async (path: unknown) => {

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { createRoot } from 'react-dom/client';
 import { api } from './api';
 import { channelNeedsAttention } from './channels';
-import { Badge, ErrorLine, Icon, PresenceMark, useClock, type IconName, type Notify } from './components';
+import { Badge, ErrorLine, Icon, LocalFileContext, PresenceMark, useClock, type IconName, type Notify } from './components';
+import { FileViewer, useFileViewer } from './file-viewer';
 import { errorText, secondsUntil } from './format';
 import { ChannelsScreen } from './screens/channels';
 import { ChatScreen } from './screens/chat';
@@ -131,6 +132,11 @@ function App() {
     : pending ? 'prompt' : sleeping || sleep.pending ? 'sleeping' : busy ? 'busy' : runningTasks ? 'working' : 'idle';
   const showSettings = phase !== 'stopping' && view === 'settings' && !!backend && !!prefs;
   const connecting = phase !== 'stopping' && !showSettings && (!ready || view === 'settings');
+  const viewer = useFileViewer();
+  const { close: closeViewer } = viewer;
+  const viewerOpen = !!viewer.state;
+  const canDock = viewer.wide && ready && view === 'chat';
+  const fileViewerDocked = viewerOpen && canDock && !viewer.state?.expanded;
 
   const notify: Notify = useCallback((text, error = false) => {
     window.clearTimeout(toastTimer.current);
@@ -183,9 +189,10 @@ function App() {
     if (restoreFocus) menuTrigger.current?.focus();
   }, []);
   const navigate = useCallback((next: View) => {
+    closeViewer();
     setMenuOpen(false);
     setView(next);
-  }, []);
+  }, [closeViewer]);
   useEffect(() => { if (target) navigate('chat'); }, [target, navigate]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
@@ -195,6 +202,9 @@ function App() {
         if (menuOpen) {
           event.preventDefault();
           closeMenu(true);
+        } else if (viewerOpen && (!fileViewerDocked || !document.querySelector('.chat-surface.has-overlay'))) {
+          event.preventDefault();
+          closeViewer();
         } else if (view !== 'chat' && !document.activeElement?.closest('input, textarea, select, [contenteditable]')) {
           event.preventDefault();
           navigate('chat');
@@ -217,7 +227,7 @@ function App() {
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [canStop, closeMenu, menuOpen, navigate, requestStop, view]);
+  }, [canStop, closeMenu, closeViewer, fileViewerDocked, menuOpen, navigate, requestStop, view, viewerOpen]);
 
   const command = (text: string) => {
     navigate('chat');
@@ -232,7 +242,7 @@ function App() {
     <Icon name="menu" />{channelAlerts > 0 && <span className="menu-alert" aria-hidden="true" />}
   </button>;
 
-  return <main className="workspace">
+  return <main className={'workspace' + (fileViewerDocked ? ' has-docked-viewer' : '')}>
     {phase === 'stopping' ? null : connecting ? <header className="chat-topbar">{menuButton}</header> : view !== 'chat' && <header className="view-header">
       {menuButton}
       <button type="button" className="button quiet back-button" aria-label="返回对话" aria-keyshortcuts="Meta+1"
@@ -263,19 +273,21 @@ function App() {
             </div>
           </>}
         </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuButton}
+          onLocalFile={viewer.open} fileViewerDocked={fileViewerDocked}
           featureMenuOpen={menuOpen} sleepPending={sleep.pending} canStop={canStop} stopping={stopping}
           onStopAll={() => void requestStop()} onStopTurn={(turn) => void stop({ turn }).catch((error) => notify(errorText(error), true))}
           onTasks={() => navigate('tasks')} onMemory={() => navigate('memory')} />
-          : view === 'tasks' ? <TasksScreen timezone={timezone} notify={notify} actions={headerActions}
+          : view === 'tasks' ? <LocalFileContext value={viewer.open}><TasksScreen timezone={timezone} notify={notify} actions={headerActions}
             tasksState={desktop.tasksState} tasksError={desktop.tasksError} tasksLoading={desktop.tasksLoading}
-            refreshTasks={desktop.refreshTasks} ready={ready} />
+            refreshTasks={desktop.refreshTasks} ready={ready} /></LocalFileContext>
             : view === 'claude' ? <ClaudeScreen notify={notify} actions={headerActions} />
               : view === 'memory' ? <MemoryScreen sleeping={sleeping} sleep={{ ...sleep, run: () => void runSleep() }}
                 notify={notify} actions={headerActions} />
-                : view === 'records' ? <RecordsScreen timezone={timezone} actions={headerActions} />
+                : view === 'records' ? <RecordsScreen timezone={timezone} actions={headerActions} onLocalFile={viewer.open} />
                   : view === 'mcp' ? <McpScreen command={command} notify={notify} actions={headerActions} />
                     : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={!!backend?.proxyConfigured}
                       timezone={timezone} refresh={refreshChannels} actions={headerActions} />}
+    {viewerOpen && <FileViewer viewer={viewer} canDock={canDock} notify={notify} />}
     {menuOpen && <FeatureMenu id={menuId} view={view} presence={presence} pending={pending} runningTasks={runningTasks}
       channelAlerts={channelAlerts} trigger={menuTrigger} onClose={closeMenu} navigate={navigate} />}
     {toast && <p className={'toast' + (toast.error ? ' error' : '')} role={toast.error ? 'alert' : 'status'}>{toast.text}</p>}

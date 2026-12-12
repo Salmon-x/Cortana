@@ -1116,3 +1116,121 @@ test('handles verification and revision errors across IPC without echoing or ret
   await openView(page, '通道');
   await expect(page.getByRole('alert')).toHaveText('示例配置无效 token = [已隐藏]');
 });
+
+test('previews local Markdown and isolated interactive HTML without granting unrelated paths', async ({ launch }, info) => {
+  const { app, page, data } = await launch();
+  const secret = join(data, 'unmentioned.txt');
+  const note = join(data, '调研报告.md');
+  const html = join(data, 'report(1).html');
+  await Promise.all([
+    writeFile(secret, 'not visible in the conversation'),
+    writeFile(note, '# 调研报告\n\n这里是报告正文。\n\n![图例](./图例.png)\n\n[详见附录](./appendix.md#小结)'),
+    writeFile(join(data, 'appendix.md'), '# 附录\n\n## 小结\n\n全部检查通过。'),
+    writeFile(join(data, '图例.png'), Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')),
+    writeFile(join(data, 'report.css'), 'h1 { color: rgb(27, 101, 93); }'),
+    writeFile(html, `<!doctype html><meta charset="utf-8">
+      <link rel="stylesheet" href="./report.css"><style>button { font-size: 19px }</style>
+      <h1>交互报告</h1><button>计数 0</button><output></output>
+      <script>
+        const button = document.querySelector('button');
+        let count = 0;
+        button.onclick = () => { button.textContent = '计数 ' + ++count; };
+        try { void window.parent.cortana; }
+        catch (error) { document.querySelector('output').textContent = error.name; }
+      </script>`),
+  ]);
+  await resize(app, page, 1280, 800);
+  await expect(composer(page)).toBeEnabled();
+  await send(page, '查看输出文件');
+  const message = page.locator('.assistant .markdown').filter({ hasText: '打开交互页面' });
+  const viewer = page.locator('.workspace > .file-viewer');
+  const action = (name: string) => viewer.getByRole('button', { name, exact: true });
+  const expectViewerGeometry = async (docked: boolean) => {
+    const metrics = await viewer.evaluate(async (node) => {
+      await document.fonts.ready;
+      const toolbar = node.querySelector('.file-toolbar')!;
+      const controls = Array.from(toolbar.children, (el) => el.getBoundingClientRect());
+      const centers = controls.map((rect) => rect.top + rect.height / 2);
+      const box = node.getBoundingClientRect();
+      return {
+        left: box.left, rightGap: window.innerWidth - box.right, top: box.top, bottomGap: window.innerHeight - box.bottom,
+        chatEdge: document.querySelector('.chat-surface')!.getBoundingClientRect().right,
+        start: controls[0].left, overflow: toolbar.scrollWidth - toolbar.clientWidth,
+        offset: Math.max(...centers) - Math.min(...centers),
+      };
+    });
+    expect(metrics.offset).toBeLessThanOrEqual(0.5);
+    expect(metrics.overflow).toBeLessThanOrEqual(1);
+    expect(Math.abs(metrics.left - (docked ? metrics.chatEdge : 0))).toBeLessThanOrEqual(0.5);
+    expect(Math.max(Math.abs(metrics.rightGap), Math.abs(metrics.top), Math.abs(metrics.bottomGap))).toBeLessThanOrEqual(0.5);
+    if (!docked) expect(metrics.start).toBeGreaterThanOrEqual(80);
+  };
+  await expect(message.locator('.local-file-link')).toHaveText([note, '打开交互页面', html]);
+  await message.locator('.local-file-chip').click();
+  await expect(viewer).toHaveClass(/docked/);
+  await expect(viewer.locator('.file-markdown h1')).toHaveText('调研报告');
+  await expect(viewer.locator('.file-markdown')).toContainText('这里是报告正文。');
+  await expect.poll(() => viewer.getByRole('img', { name: '图例' }).evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
+  await viewer.getByRole('link', { name: '详见附录' }).click();
+  await expect(viewer.locator('.heading-target')).toHaveText('小结');
+  await expectViewerGeometry(true);
+  await expect(viewer.locator('.file-markdown')).toContainText('全部检查通过。');
+  await action('返回').click();
+  await action('原文').click();
+  await expect(viewer.locator('.file-source pre')).toContainText('![图例](./图例.png)');
+  await action('预览').click();
+  await expect(viewer.locator('.file-markdown h1')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+
+  await message.locator('button.local-file-link').first().click();
+  await expect(viewer.locator('.file-markdown h1')).toHaveText('调研报告');
+  await writeFile(note, '# 刷新后的报告');
+  await message.locator('button.local-file-link').first().click();
+  await expect(viewer.locator('.file-markdown h1')).toHaveText('刷新后的报告');
+  await message.getByRole('button', { name: '打开交互页面' }).click();
+  const frame = page.frameLocator('.file-html-frame');
+  await expect(viewer.locator('iframe')).toHaveAttribute('sandbox', 'allow-scripts');
+  await expect(frame.locator('h1')).toHaveText('交互报告');
+  await expect(frame.locator('h1')).toHaveCSS('color', 'rgb(27, 101, 93)');
+  await expect(frame.locator('button')).toHaveCSS('font-size', '19px');
+  await expect(frame.locator('output')).toHaveText('SecurityError');
+  await frame.locator('button').click();
+  await expect(frame.locator('button')).toHaveText('计数 1');
+  await expectComposerAccessible(page);
+  await expect(activityPill(page)).toBeVisible();
+  await activityPill(page).click();
+  await expectRailPlacement(page, 'overlay');
+  await page.keyboard.press('Escape');
+  await expect(rail(page)).toHaveCount(0);
+  await expect(viewer).toHaveClass(/docked/);
+  await composer(page).fill('保留这条草稿');
+  await page.screenshot({ path: info.outputPath('file-viewer-split.png') });
+  await action('全宽预览').click();
+  await expect(viewer).toHaveClass(/overlay/);
+  await expect(frame.locator('button')).toHaveText('计数 1');
+  await action('分栏预览').click();
+  await expect(viewer).toHaveClass(/docked/);
+  await expect(composer(page)).toHaveValue('保留这条草稿');
+  await resize(app, page, 760, 620);
+  await expect(viewer).toHaveClass(/overlay/);
+  await expectViewerGeometry(false);
+  await expect(frame.locator('button')).toHaveText('计数 1');
+  await page.screenshot({ path: info.outputPath('file-viewer-full.png') });
+  await resize(app, page, 1060, 680);
+  await expect(viewer).toHaveClass(/docked/);
+  await expectViewerGeometry(true);
+  await expect(frame.locator('button')).toHaveText('计数 1');
+  await expectComposerAccessible(page);
+  await action('源码').click();
+  await expect(viewer.locator('.file-source pre')).toContainText('window.parent.cortana');
+  await action('关闭预览').click();
+
+  const failures = await page.evaluate(async (path) => {
+    const api = window.cortana;
+    const responses = await Promise.allSettled([api.previewFile(path), api.openLocalFile(path), api.revealLocalFile(path)]);
+    return responses.map((result) => result.status === 'rejected' ? String(result.reason) : 'unexpected access');
+  }, secret);
+  for (const error of failures) expect(error).toContain('仅支持打开对话中出现的文件。');
+});

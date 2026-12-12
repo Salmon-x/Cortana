@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { createContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { externalUrl } from '../shared/desktop.js';
 import { api } from './api';
@@ -18,6 +18,8 @@ const iconPaths = {
   menu: <path d="M4.5 6.5h15m-15 5.5h15m-15 5.5h15" />,
   back: <path d="M18 12H6m5-5-5 5 5 5" />,
   panelRight: <><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14.5 5v14"/></>,
+  expand: <path d="M4 10V5h5m6 0h5v5m0 4v5h-5m-6 0H4v-5"/>,
+  external: <path d="M13 5h6v6m0-6-9 9m0-8H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/>,
   send: <path d="M12 19V5m-5 5 5-5 5 5"/>,
   stop: <rect x="7" y="7" width="10" height="10" rx="2"/>,
   slash: <path d="m8 19 8-14"/>,
@@ -120,11 +122,20 @@ function openLinkClick(event: MouseEvent<HTMLDivElement>) {
   openLink(event);
 }
 
-export function Markdown({ text, onRelative, fragment, highlight }: {
+/** Open a file from a message, record or nested tool step. */
+export type OpenLocalFile = (target: string, fragment?: string) => void;
+
+/** Shared by progress views at different depths in chat and task screens. */
+export const LocalFileContext = createContext<OpenLocalFile | undefined>(undefined);
+
+export function Markdown({ text, onRelative, fragment, highlight, onLocalFile, assetBaseUrl }: {
   text: string; onRelative?: (href: string) => void; fragment?: string; highlight?: string;
+  onLocalFile?: OpenLocalFile; assetBaseUrl?: string;
 }) {
   const relative = !!onRelative;
-  const safe = useMemo(() => renderMarkdown(text, relative, highlight), [text, relative, highlight]);
+  const localFiles = !!onLocalFile;
+  const safe = useMemo(() => renderMarkdown(text, relative, highlight, { localFiles, assetBaseUrl }),
+    [text, relative, highlight, localFiles, assetBaseUrl]);
   const node = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!fragment) return;
@@ -132,7 +143,7 @@ export function Markdown({ text, onRelative, fragment, highlight }: {
       .find((heading) => heading.dataset.heading === fragment);
     if (!heading) return;
     heading.classList.add('heading-target');
-    heading.scrollIntoView({ block: 'start' });
+    heading.scrollIntoView?.({ block: 'start' });
     return () => heading.classList.remove('heading-target');
   }, [fragment, safe]);
   const copyTimers = useRef<number[]>([]);
@@ -141,6 +152,12 @@ export function Markdown({ text, onRelative, fragment, highlight }: {
     copyTimers.current = [];
   }, []);
   const click = (event: MouseEvent<HTMLDivElement>) => {
+    const local = (event.target as Element).closest<HTMLElement>('[data-local-file]');
+    if (local && event.button === 0) {
+      event.preventDefault();
+      onLocalFile?.(local.dataset.localFile!, local.dataset.localFragment);
+      return;
+    }
     if (!openLink(event, onRelative)) {
       const button = (event.target as Element).closest<HTMLButtonElement>('[data-copy-code]');
       if (!button || event.button !== 0) return;
@@ -157,6 +174,13 @@ export function Markdown({ text, onRelative, fragment, highlight }: {
     }
   };
   return <div className="prose markdown" ref={node} onClick={click} onAuxClick={click}
+    onKeyDown={(event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const link = (event.target as Element).closest<HTMLElement>('a[data-local-file][role="button"]');
+      if (!link) return;
+      event.preventDefault();
+      link.click();
+    }}
     dangerouslySetInnerHTML={{ __html: safe }} />;
 }
 

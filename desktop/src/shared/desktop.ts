@@ -32,6 +32,7 @@ export type RevealItem =
   | { kind: 'session'; id: string };
 
 export type DesktopUpdate =
+  | { type: 'preview-escape' }
   | { type: 'backend'; state: BackendState }
   | { type: 'event'; generation: number; sequence: number; event: ProtocolEvent }
   | { type: 'navigate'; key: string };
@@ -46,6 +47,20 @@ export interface InspectedFiles {
   files: InspectedAttachment[];
   errors: string[];
 }
+
+/** A file authorized by the main process. Only session URLs may be embedded. */
+export type FilePreview = {
+  path: string;
+  displayPath: string;
+  name: string;
+  size: number;
+} & (
+  | { kind: 'markdown'; text: string; assetBaseUrl: string; token: string }
+  | { kind: 'html'; source: string | null; previewUrl: string; token: string }
+  | { kind: 'image'; previewUrl: string; token: string }
+  | { kind: 'text'; text: string }
+  | { kind: 'unsupported'; reason: 'directory' | 'too-large' | 'binary' }
+);
 
 export interface DesktopApi {
   snapshot(): Promise<{
@@ -63,6 +78,14 @@ export interface DesktopApi {
   inspectFiles(paths: string[]): Promise<InspectedFiles>;
   attachmentPreview(path: string): Promise<string | null>;
   revealAttachment(path: string): Promise<void>;
+  /** Read an output or follow a link from an already opened Markdown file. */
+  previewFile(target: string, basePath?: string): Promise<FilePreview>;
+  /** Revoke access to a preview and its assets. */
+  closeFilePreview(token: string): Promise<void>;
+  /** Open an authorized output in its default application. */
+  openLocalFile(path: string): Promise<void>;
+  /** Show an authorized output in Finder. */
+  revealLocalFile(path: string): Promise<void>;
   reveal(item: RevealItem): Promise<void>;
   openConfig(): Promise<void>;
   openExternal(url: string): Promise<void>;
