@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
 import type { TranscriptEntry, TranscriptHit } from '../../shared/protocol.js';
 import { api } from '../api';
-import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useResource, type OpenLocalFile } from '../components';
+import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useMinWidth, useResource, type OpenLocalFile } from '../components';
 import { dateTime, errorText, highlightPattern, tapeLabel } from '../format';
 
 const pageSize = 50;
@@ -35,10 +35,12 @@ function Entry({ entry, timezone, focus, query, onLocalFile }: {
   </article>;
 }
 
-export function RecordsScreen({ timezone, actions, onLocalFile }: {
+export function RecordsScreen({ timezone, actions, onLocalFile, searchRef }: {
+  searchRef?: RefObject<HTMLInputElement | null>;
   timezone: string; actions: HTMLElement | null; onLocalFile?: OpenLocalFile;
 }) {
   const tapes = useResource(loadTapes);
+  const compact = !useMinWidth(680);
   const [position, setPosition] = useState<Position | null>(null);
   const [showEvents, setShowEvents] = useState(false);
   const [query, setQuery] = useState('');
@@ -105,7 +107,7 @@ export function RecordsScreen({ timezone, actions, onLocalFile }: {
       }}><Icon name="refresh" />刷新</button>
     </HeaderActions>
     <form className="record-search" onSubmit={(event) => void submit(event)}>
-      <label className="search-input"><Icon name="search" /><input aria-label="搜索记录" placeholder="搜索对话与任务原文"
+      <label className="search-input"><Icon name="search" /><input ref={searchRef} autoFocus aria-label="搜索记录" placeholder="搜索对话与任务原文"
         value={query} onChange={(event) => setQuery(event.target.value)} /></label>
       <label className="check-label"><input type="checkbox" checked={scoped} disabled={!position}
         onChange={(event) => setScoped(event.target.checked)} />仅当前来源</label>
@@ -116,7 +118,7 @@ export function RecordsScreen({ timezone, actions, onLocalFile }: {
       <header className="row-heading"><h2 className="grow">搜索结果 <span className="meta">{search.hits.length}</span></h2>
         <button className="button quiet" onClick={clear}>清除</button></header>
       {!search.hits.length && <Empty>没有匹配的记录。</Empty>}
-      {search.hits.map((hit) => <button className="hit" key={hit.id} onClick={() => {
+      {search.hits.map((hit) => <button className="hit" key={hit.id} aria-current={position?.focus === hit.id ? 'true' : undefined} onClick={() => {
         if (hit.role == null) setShowEvents(true);
         setPosition({ tape: hit.tape, from: hit.id, focus: hit.id });
       }}><span className="meta">{tapeLabel(hit.tape)} · {dateTime(hit.at, timezone)}</span>
@@ -124,11 +126,16 @@ export function RecordsScreen({ timezone, actions, onLocalFile }: {
     </section>}
     <section className="split surface" aria-label="各来源记录">
       <aside className="split-nav" aria-label="记录来源">
-        <h2>来源</h2>
+        {!compact && <h2>来源</h2>}
         <ErrorLine>{tapes.error}</ErrorLine>
         {tapes.loading && !tapes.data && <Empty>载入来源…</Empty>}
         {tapes.data && !tapes.data.tapes.length && <Empty>暂无历史记录。</Empty>}
-        {tapes.data?.tapes.map((tape) => <button key={tape.name} className="file-link tape-link"
+        {compact && !!tapes.data?.tapes.length ? <select aria-label="选择记录来源" value={position?.tape ?? ''}
+          onChange={(event) => setPosition({ tape: event.target.value })}>
+          {tapes.data.tapes.map((tape) => <option key={tape.name} value={tape.name}>
+            {tapeLabel(tape.name)} · {tape.entries} 条
+          </option>)}
+        </select> : tapes.data?.tapes.map((tape) => <button key={tape.name} className="file-link tape-link" title={tapeLabel(tape.name)}
           aria-current={position?.tape === tape.name ? 'true' : undefined} onClick={() => setPosition({ tape: tape.name })}>
           <Icon name="records" /><span>{tapeLabel(tape.name)}</span><small>{tape.entries}</small></button>)}
       </aside>

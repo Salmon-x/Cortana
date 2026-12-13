@@ -11,13 +11,13 @@ use std::{
     num::NonZeroU64,
     path::Path,
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use cortana_channel_telegram::Reply;
 use cortana_claude_code::ClaudeCode;
-use cortana_core::{BoxError, TapeStore};
+use cortana_core::{BoxError, EntryKind, Message, TapeStore};
 use cortana_mcp::Mcp;
 use cortana_store_sqlite::{SequencedEntry, SqliteTapeStore, TapeSummary};
 use cortana_topic::RouteHint;
@@ -62,6 +62,7 @@ type Commands = mpsc::UnboundedSender<(String, Value, PendingResponse)>;
 pub(super) struct Desktop {
     frames: mpsc::UnboundedSender<Option<Value>>,
     prompts: Arc<Mutex<prompts::Prompts>>,
+    store: Arc<OnceLock<Arc<SqliteTapeStore>>>,
 }
 
 impl Desktop {
@@ -71,6 +72,7 @@ impl Desktop {
             Self {
                 frames,
                 prompts: Arc::default(),
+                store: Arc::default(),
             },
             receiver,
         )
@@ -86,16 +88,52 @@ impl Desktop {
         self.emit(json!({"event": "message", "kind": "notice", "text": text, "at": now()}))
     }
 
+    pub(super) async fn history_id(&self, tape: &str, entry_id: u64) -> Option<u64> {
+        self.store
+            .get()?
+            .entry_sequence(tape, entry_id)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "Could not identify a desktop message"))
+            .ok()?
+    }
+
+    pub(super) async fn assistant_id(
+        &self,
+        tape: &str,
+        matches: impl Fn(&Value) -> bool + Send + 'static,
+    ) -> Option<u64> {
+        self.store
+            .get()?
+            .latest_sequence(tape, move |entry| {
+                matches!(entry.kind, EntryKind::Message(Message::Assistant(_)))
+                    && matches(&entry.meta)
+            })
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "Could not identify a desktop reply"))
+            .ok()?
+    }
+
+    /// Bind a live bubble to its durable history ID, independently of turn timing.
+    pub(super) fn recorded(&self, role: &str, message_id: &str, history_id: Option<u64>) {
+        if let Some(id) = history_id {
+            let _ = self.emit(json!({"event":"message_saved", "role":role, "message_id":message_id, "history_id":id}));
+        }
+    }
+
     pub(super) fn task_message(
         &self,
         text: &str,
         task: Option<u64>,
         task_reply_id: Option<u64>,
+        history_id: Option<u64>,
     ) -> Result<(), BoxError> {
         let mut frame =
             json!({"event": "message", "kind": "task", "text": text, "at": now(), "task": task});
         if let Some(reply_id) = task_reply_id {
             frame["task_reply_id"] = json!(reply_id);
+        }
+        if let Some(id) = history_id {
+            frame["history_id"] = json!(id);
         }
         self.emit(frame)
     }
@@ -165,6 +203,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
         "model": config.openai.model,
         "tape": DESKTOP_TAPE,
         "features": {
+            "reply_to": true,
             "claude_code": config.claude_code.is_some(),
             "files": config.files.as_ref().map(|_| config.local_policy.file_mode.name()),
             "shell": config.shell.as_ref().map(|shell| shell.approval.mode().name()),
@@ -196,6 +235,7 @@ impl Server {
         mut frames: Frames,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), BoxError> {
+        self.desktop.store.get_or_init(|| self.store.clone());
         self.app.owner_scope.warm(&self.app.topics).await;
         self.app
             .hub
@@ -399,6 +439,7 @@ impl Server {
                     message_id,
                     text,
                     attachments,
+                    reply_to,
                 } = decode(params)?;
                 if text.trim().is_empty() && attachments.is_empty() {
                     return Err("Invalid params: send text or attach a file".into());
@@ -415,7 +456,42 @@ impl Server {
                 {
                     return Ok(attachment_result(files));
                 }
+                let scope = self
+                    .app
+                    .owner_scope
+                    .resolve_desktop(&self.app.topics, self.app.store.as_ref())
+                    .await?;
                 let mut submission = Submission::new(message_id, text, RouteHint::Auto);
+                if let Some(seq) = reply_to {
+                    if attachments.is_empty()
+                        && (submission.caption.trim() == "/stop"
+                            || self.app.is_command(DESKTOP_TAPE, &submission.caption, &[]))
+                    {
+                        return Err("使用应用命令前，请先取消回复。".into());
+                    }
+                    let unavailable = "找不到可回复的原消息，请取消回复或重新选择。";
+                    let tape = self
+                        .store
+                        .tape_for_sequence(seq.get())
+                        .await?
+                        .ok_or(unavailable)?;
+                    let topic = self
+                        .app
+                        .topics
+                        .find_by_tape(&scope.space, &tape)
+                        .await?
+                        .ok_or(unavailable)?;
+                    let entries = self.store.entries_for_tapes(&[tape]).await?;
+                    let row = entries
+                        .iter()
+                        .find(|row| row.seq == seq.get())
+                        .ok_or(unavailable)?;
+                    let deliveries = self.load_task_deliveries(std::slice::from_ref(row)).await?;
+                    let target =
+                        history::reply_target(&entries, &deliveries, row).ok_or(unavailable)?;
+                    submission.hint = RouteHint::Topic(topic.id);
+                    submission.desktop_reply = Some(target);
+                }
                 submission.attachments = self.app.attachments.desktop(attachments).await?;
                 let response = attachment_result(
                     submission
@@ -426,7 +502,7 @@ impl Server {
                 );
                 self.app
                     .hub
-                    .submit(&self.app, DESKTOP_TAPE, submission)
+                    .submit_in_scope(&self.app, scope, submission)
                     .await?;
                 Ok(response)
             }
@@ -846,6 +922,7 @@ fn page_limit(limit: Option<usize>) -> Result<usize, BoxError> {
 #[serde(deny_unknown_fields)]
 struct SendParams {
     message_id: String,
+    reply_to: Option<NonZeroU64>,
     #[serde(default)]
     text: String,
     #[serde(default)]

@@ -1,10 +1,12 @@
 import { turnKey } from '../shared/protocol.js';
-import type { Activity, HistoryItem, OwnerMessage, Prompt, ProtocolEvent, PublicAttachment, Result, StepTrace, StepToolTrace } from '../shared/protocol.js';
+import type { Activity, HistoryItem, OwnerMessage, Prompt, ProtocolEvent, PublicAttachment, ReplyReference, Result, StepTrace, StepToolTrace } from '../shared/protocol.js';
 
 export type ChatItem =
   | { type: 'owner'; key: string; id: string; at: number; text: string; attachments?: PublicAttachment[];
+    historyId?: number; replyTo?: ReplyReference;
     state: 'queued' | 'started' | 'interjected' | 'cancelled' | 'failed'; error?: string }
   | { type: 'turn'; key: string; id: string; at: number; text: string; textStep?: number; steps: StepTrace[];
+      historyId?: number;
       state: 'running' | 'done' | 'cancelled' | 'interrupted' | 'error'; finishedAt?: number; error?: string }
   | { type: 'message'; key: string; at: number; message: OwnerMessage }
   | { type: 'prompt'; key: string; id: string; at: number };
@@ -28,9 +30,53 @@ export const initialConversation: Conversation = {
   lastActivity: 0,
 };
 
+/** Exclude persisted replies that have already arrived through the event stream. */
+export function visibleHistory(history: HistoryPage | undefined, items: ChatItem[]) {
+  const saved = history?.items ?? [];
+  if (!items.length) return saved;
+  const ids = new Set<number>();
+  const legacy = new Set<string>();
+  for (const item of items) {
+    if (item.type === 'prompt') continue;
+    const id = item.type === 'message' ? item.message.history_id : item.historyId;
+    if (id != null) ids.add(id);
+    else if (item.type === 'message') legacy.add(JSON.stringify([item.at, item.message.kind, item.message.text]));
+  }
+  if (!ids.size && !legacy.size) return saved;
+  return saved.filter((item) => !ids.has(item.id) &&
+    (!item.source || !legacy.size || !legacy.has(JSON.stringify([item.at, item.source, item.text]))));
+}
+
+/** Old task replies carry the task number in a text prefix instead of a separate field. */
+export function taskResultText(text: string, task?: number | null) {
+  const prefix = /^\[Task #(\d+)\]\s*/.exec(text);
+  return { body: prefix ? text.slice(prefix[0].length) : text, taskId: task ?? (prefix ? Number(prefix[1]) : null) };
+}
+
+/** Links refer only to task deliveries already visible on the desktop timeline. */
+export function recentResults(chat: Conversation) {
+  const results: { key: string; at: number; body: string; taskId: number | null }[] = [];
+  const max = 5;
+  for (let i = chat.items.length - 1; i >= 0 && results.length < max; i--) {
+    const item = chat.items[i];
+    if (item.type === 'message' && item.message.kind === 'task') {
+      results.push({ key: item.key, at: item.at, ...taskResultText(item.message.text, item.message.task) });
+    }
+  }
+  if (results.length === max) return results;
+  const history = visibleHistory(chat.history, chat.items);
+  for (let i = history.length - 1; i >= 0 && results.length < max; i--) {
+    const item = history[i];
+    if (item.source === 'task' && item.role === 'cortana') {
+      results.push({ key: 'history:' + item.id, at: item.at, ...taskResultText(item.text, item.task) });
+    }
+  }
+  return results;
+}
+
 export type ChatAction =
   | { type: 'reset' }
-  | { type: 'enqueue'; id: string; text: string; at: number; attachments?: PublicAttachment[] }
+  | { type: 'enqueue'; id: string; text: string; at: number; attachments?: PublicAttachment[]; replyTo?: ReplyReference }
   | { type: 'attachments_saved'; id: string; attachments: PublicAttachment[] }
   | { type: 'rejected'; id: string; error: string }
   | { type: 'event'; event: ProtocolEvent; sequence: number; at: number }
@@ -121,6 +167,7 @@ export function conversationReducer(state: Conversation, action: ChatAction): Co
     case 'enqueue': {
       const { id, text, at, attachments } = action;
       return { ...state, items: [...state.items, { type: 'owner', key: ownerKey(id), id, text, at, state: 'queued',
+        ...(action.replyTo && { replyTo: action.replyTo }),
         ...(attachments?.length ? { attachments } : {}) }] };
     }
     case 'attachments_saved':
@@ -167,6 +214,11 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
   switch (event.event) {
     case 'activity':
       return withActivity(state, event, sequence, at);
+    case 'message_saved': {
+      const type = event.role === 'owner' ? 'owner' : 'turn';
+      return { ...state, items: state.items.map((item) => item.type === type && item.id === event.message_id
+        ? { ...item, historyId: event.history_id } : item) };
+    }
     case 'turn_started': {
       const turn = newTurn(event.turn, at);
       const items = withOwner(state.items, event.turn, { state: 'started' });

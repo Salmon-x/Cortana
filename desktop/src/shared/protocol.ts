@@ -15,6 +15,7 @@ export interface Status {
   model: string;
   tape: string;
   features: {
+    reply_to?: boolean;
     claude_code: boolean;
     files: 'auto' | 'ask' | 'allow' | null;
     shell: 'auto' | 'ask' | 'allow' | null;
@@ -160,11 +161,19 @@ export interface TaskActiveRun {
   steps: StepTrace[];
 }
 
+export interface ReplyReference {
+  id: number;
+  role: 'owner' | 'cortana';
+  text: string;
+}
+
 export interface HistoryItem {
   id: number;
   at: number;
   role: 'owner' | 'cortana';
   text: string;
+  reply_to?: ReplyReference;
+  replyable?: boolean;
   attachments?: PublicAttachment[];
   tools?: { name: string; is_error: boolean }[];
   source?: 'reply' | 'task';
@@ -204,6 +213,7 @@ export type OwnerMessage = {
   kind: 'reply' | 'task' | 'notice';
   at: number;
   text: string;
+  history_id?: number;
   turn?: string;
   task?: number | null;
   task_reply_id?: number | null;
@@ -337,6 +347,7 @@ export type ProtocolEvent =
   | ({ event: 'channel' } & Channel)
   | ({ event: 'activity' } & Activity)
   | { event: 'turn_started'; turn: string }
+  | { event: 'message_saved'; message_id: string; role: 'owner' | 'cortana'; history_id: number }
   | { event: 'interjected'; turn: string; message_id: string }
   | { event: 'step_started'; turn: string; step: number; at: number; compacted?: boolean }
   | { event: 'step_updated'; turn: string; step: number; llm_duration_ms?: number; usage?: TokenUsage }
@@ -365,7 +376,7 @@ export function isTaskEvent(event: ProtocolEvent): event is TaskProtocolEvent {
 }
 
 export const eventNames = new Set<string>([
-  'ready', 'fatal', 'channel', 'activity', 'turn_started', 'interjected', 'text', 'reasoning',
+  'ready', 'fatal', 'channel', 'activity', 'turn_started', 'message_saved', 'interjected', 'text', 'reasoning',
   'step_started', 'step_updated', 'step_reset', 'step_finished', 'tool_started', 'tool_finished', 'turn_finished',
   'task_started', 'task_step_started', 'task_step_updated', 'task_step_finished',
   'task_tool_started', 'task_tool_finished', 'task_tool_activity', 'task_phase', 'task_approval', 'task_finished',
@@ -473,7 +484,7 @@ export interface TranscriptPage {
 }
 
 type Methods = {
-  send: [{ message_id: string; text?: string; attachments?: AttachmentInput[] }, { attachments?: PublicAttachment[] }];
+  send: [{ message_id: string; text?: string; attachments?: AttachmentInput[]; reply_to?: number }, { attachments?: PublicAttachment[] }];
   stop: [StopTarget | undefined, { stopped: string[] }];
   history: [{ before?: number; limit?: number } | undefined, { items: HistoryItem[]; more: boolean }];
   answer: [{ prompt_id: string } & Answer, Record<string, never>];
@@ -564,6 +575,7 @@ export function readStatus(value: unknown): Status {
     model: asText(data.model) ?? '',
     tape: asText(data.tape) ?? '',
     features: {
+      ...(features?.reply_to === true ? { reply_to: true } : {}),
       claude_code: features?.claude_code === true,
       files: approvalMode(features?.files),
       shell: approvalMode(features?.shell),

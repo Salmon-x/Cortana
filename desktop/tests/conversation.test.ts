@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Prompt, ProtocolEvent } from '../src/shared/protocol';
-import { conversationReducer, initialConversation, type ChatAction } from '../src/renderer/conversation';
+import { conversationReducer, initialConversation, recentResults, visibleHistory, type ChatAction } from '../src/renderer/conversation';
 
 const at = 1_700_000_000_000;
 const enqueue = (id: string) => ({ type: 'enqueue', id, text: id, at } as const);
@@ -15,6 +15,23 @@ const started = (turn: string) => event({ event: 'turn_started', turn });
 const cancelled = (turn: string) => event({ event: 'turn_finished', turn, cancelled: true, text: null, error: null });
 
 describe('conversation reducer', () => {
+  it('keeps exact owner and reply identities across overlapping live and history delivery', () => {
+    const state = reduce(enqueue('a'), started('a'),
+      event({ event: 'message_saved', message_id: 'a', role: 'owner', history_id: 11 }),
+      event({ event: 'message_saved', message_id: 'a', role: 'cortana', history_id: 13 }),
+      event({ event: 'turn_finished', turn: 'a', text: '相同正文', cancelled: false, error: null }),
+      event({ event: 'message', kind: 'task', at, text: '相同正文', history_id: 17 }),
+      { type: 'history', more: false, items: [
+        { id: 11, at, role: 'owner', text: 'a' },
+        { id: 13, at, role: 'cortana', text: '相同正文' },
+        { id: 16, at, role: 'cortana', text: '相同正文', source: 'task' },
+        { id: 17, at, role: 'cortana', text: '相同正文', source: 'task' },
+      ] });
+    expect(state.items[0]).toMatchObject({ type: 'owner', historyId: 11 });
+    expect(state.items[1]).toMatchObject({ type: 'turn', historyId: 13 });
+    expect(visibleHistory(state.history, state.items).map(item => item.id)).toEqual([16]);
+  });
+
   it('updates LLM metrics before tools finish and retains metrics omitted from the final step event', () => {
     const usage = { input_tokens: 1000, output_tokens: 100 };
     const state = reduce(started('metrics'), event({ event: 'step_started', turn: 'metrics', step: 1, at }),
@@ -208,4 +225,17 @@ describe('conversation reducer', () => {
     expect(state.history?.more).toBe(false);
     expect(state.items[0]).toMatchObject({ key: 'turn:m2', state: 'running' });
   });
+});
+
+it('links recent desktop task deliveries once using their visible keys and persisted numbers', () => {
+  const state = reduce({ type: 'history', more: false, items: [
+    { id: 1, at, text: '[Task #1] 旧结果', role: 'cortana', source: 'task' },
+    { id: 2, at, text: '[Task #2] 普通消息', role: 'owner' },
+    { id: 3, at, text: '刚刚投递', role: 'cortana', task: 3, source: 'task' },
+  ] }, event({ event: 'message', kind: 'task', text: '刚刚投递', task: 3, at }, 7),
+  event({ event: 'message', kind: 'notice', text: '通知', at }, 8));
+  expect(recentResults(state)).toEqual([
+    { key: 'event:7', at, body: '刚刚投递', taskId: 3 },
+    { key: 'history:1', at, body: '旧结果', taskId: 1 },
+  ]);
 });

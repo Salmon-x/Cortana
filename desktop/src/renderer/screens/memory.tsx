@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
-import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useResource, type Notify } from '../components';
+import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useMinWidth, useResource, type Notify } from '../components';
 import { errorText, noteLink, type NoteLocation } from '../format';
 
 type Note = { path: string; bytes: number };
@@ -51,6 +51,7 @@ export interface SleepControl {
 }
 
 export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: boolean; sleep: SleepControl; notify: Notify; actions: HTMLElement | null }) {
+  const compact = !useMinWidth(680);
   const [draft, setDraft] = useState('');
   const [query, setQuery] = useState('');
   const [location, setLocation] = useState<NoteLocation | null>(null);
@@ -61,6 +62,7 @@ export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: b
   const loadNote = useCallback(() => path ? api.memoryRead(path) : Promise.resolve(''), [path]);
   const list = useResource(loadList);
   const note = useResource(loadNote, undefined, !!path);
+  const selectedInList = list.data?.some((item) => item.path === path);
   const wasSleeping = useRef(sleeping || sleep.pending);
   const working = sleeping || sleep.pending;
 
@@ -81,6 +83,11 @@ export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: b
   useEffect(() => {
     if (reader.current) reader.current.scrollTop = 0;
   }, [path]);
+
+  const select = (path: string) => {
+    setLinkError('');
+    setLocation({ path });
+  };
 
   const openLink = useCallback((href: string) => {
     if (!path) return;
@@ -107,17 +114,21 @@ export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: b
     </details>}
     <div className="split surface">
       <aside className="split-nav" aria-label="记忆笔记">
-        <h2>笔记</h2>
+        {!compact && <h2>笔记</h2>}
         <ErrorLine>{list.error}</ErrorLine>
         {list.loading && !list.data && <Empty>载入笔记…</Empty>}
         {list.data && !list.data.length && <Empty>{query ? '没有匹配的笔记。' : '记忆目录中还没有笔记。'}</Empty>}
-        {list.data && <ul className="file-tree">{treeRows(fileTree(list.data), path, (path) => {
-          setLinkError('');
-          setLocation({ path });
-        })}</ul>}
+        {!!list.data?.length && (compact
+          ? <select aria-label="选择记忆笔记" value={selectedInList ? path : ''} onChange={(event) => select(event.target.value)}>
+            {!selectedInList && <option value="" disabled>选择笔记</option>}
+            {list.data.map((note) => <option key={note.path} value={note.path}>
+              {note.path}{note.path === 'SHORT-TERM.md' && ' · 未核实'}
+            </option>)}
+          </select>
+          : <ul className="file-tree">{treeRows(fileTree(list.data), path, select)}</ul>)}
       </aside>
       <section className="split-reader note-reader" ref={reader} aria-label="笔记内容">
-        {path && <header className="reader-title"><span className="path">{path}</span>
+        {path && !(compact && selectedInList) && <header className="reader-title"><span className="path" title={path}>{path}</span>
           {path === 'SHORT-TERM.md' && <Badge tone="warning">未核实</Badge>}</header>}
         <ErrorLine>{note.error || linkError}</ErrorLine>
         {note.loading && note.data === null && <Empty>载入内容…</Empty>}

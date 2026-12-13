@@ -2,6 +2,9 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { Rectangle } from 'electron';
 import type { Preferences } from '../shared/desktop.js';
 
+/** Keep the native resize limits and restored window bounds in sync. */
+export const windowMinimum = { minWidth: 480, minHeight: 540 };
+
 const defaults: Preferences = {
   theme: 'system', notifications: true, globalShortcut: true,
   openAtLogin: false, confirmQuit: true,
@@ -28,7 +31,7 @@ export class PreferenceStore {
       this.values = { ...defaults, ...preferencePatch(data.preferences) };
       const b = data.bounds as Rectangle | undefined;
       if (b && [b.x, b.y, b.width, b.height].every(Number.isSafeInteger) &&
-          b.width >= 760 && b.height >= 540 && b.width <= 10000 && b.height <= 10000) this.bounds = b;
+          b.width >= windowMinimum.minWidth && b.height >= windowMinimum.minHeight && b.width <= 10000 && b.height <= 10000) this.bounds = b;
     } catch {
       // Missing or invalid preferences fall back to the defaults.
     }

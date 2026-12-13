@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use cortana_core::{BoxError, EntryKind, Message, TapeEntry};
-use rusqlite::{Row, Rows, params};
+use rusqlite::{OptionalExtension, Row, Rows, params};
 use serde::Serialize;
 
 use crate::{SqliteTapeStore, decode_entry, validate_name};
@@ -97,6 +97,61 @@ pub struct TranscriptHit {
 }
 
 impl SqliteTapeStore {
+    /// Resolve a tape-local entry to its stable database-wide sequence.
+    pub async fn entry_sequence(&self, tape: &str, id: u64) -> Result<Option<u64>, BoxError> {
+        validate_name(tape)?;
+        let tape = tape.to_owned();
+        let id = i64::try_from(id)?;
+        self.with_connection(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT seq FROM entries WHERE tape = ?1 AND id = ?2",
+                    params![tape, id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .map(u64::try_from)
+                .transpose()?)
+        })
+        .await
+    }
+
+    /// Return the tape holding a global sequence, without reading its payload.
+    pub async fn tape_for_sequence(&self, seq: u64) -> Result<Option<String>, BoxError> {
+        let seq = i64::try_from(seq)?;
+        self.with_connection(move |connection| {
+            Ok(connection
+                .query_row("SELECT tape FROM entries WHERE seq = ?1", [seq], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Find the last matching record on a tape without loading its full history.
+    /// The predicate runs on the connection's blocking worker, newest entry first.
+    pub async fn latest_sequence(
+        &self,
+        tape: &str,
+        matches: impl Fn(&TapeEntry) -> bool + Send + 'static,
+    ) -> Result<Option<u64>, BoxError> {
+        validate_name(tape)?;
+        let tape = tape.to_owned();
+        self.with_connection(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT id, at, kind, meta, payload, seq FROM entries WHERE tape = ?1 ORDER BY id DESC",
+            )?;
+            let mut rows = statement.query([tape])?;
+            while let Some(row) = rows.next()? {
+                if matches(&decode_entry(row)?) {
+                    return Ok(Some(row.get::<_, i64>(5)?.try_into()?));
+                }
+            }
+            Ok(None)
+        }).await
+    }
+
     /// Read records from the selected tapes in database-wide append order.
     pub async fn entries_for_tapes(
         &self,

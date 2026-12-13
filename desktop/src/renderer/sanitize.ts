@@ -146,6 +146,12 @@ export function renderMarkdown(text: string, relativeLinks: boolean, highlight =
       }));
     }
   }
+  for (const table of fragment.querySelectorAll('table')) {
+    const scroller = document.createElement('div');
+    scroller.className = 'table-scroll';
+    table.replaceWith(scroller);
+    scroller.append(table);
+  }
   for (const code of fragment.querySelectorAll('pre > code')) {
     const pre = code.parentElement!;
     const shell = document.createElement('div');

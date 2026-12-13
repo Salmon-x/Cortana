@@ -1,14 +1,25 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { BackendState, Preferences } from '../shared/desktop.js';
-import { isTaskEvent, type Answer, type StopTarget } from '../shared/protocol.js';
-import { encodeAttachment, type DraftAttachment } from './attachments';
+import { isTaskEvent, type Answer, type ReplyReference, type StopTarget } from '../shared/protocol.js';
+import { encodeAttachment, useDraftAttachments, type DraftAttachment } from './attachments';
 import { api } from './api';
 import { channelReducer } from './channels';
 import { conversationReducer, initialConversation } from './conversation';
 import { errorText } from './format';
 import { initialTasksState, tasksReducer } from './tasks';
 
+/** A draft is kept in memory across views, including local files and pending clipboard uploads. */
+export function useMessageDraft() {
+  const [text, setText] = useState('');
+  const [replyTo, setReplyTo] = useState<ReplyReference>();
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const files = useDraftAttachments();
+  return { text, setText, replyTo, setReplyTo, files, sending, setSending, error, setError };
+}
+
 export function useDesktop() {
+  const draft = useMessageDraft();
   const [backend, setBackend] = useState<BackendState | null>(null);
   const [prefs, setPrefs] = useState<Preferences | null>(null);
   const [startupError, setStartupError] = useState('');
@@ -22,6 +33,7 @@ export function useDesktop() {
   const [historyError, setHistoryError] = useState('');
   const [restoreError, setRestoreError] = useState('');
   const [target, setTarget] = useState<{ key: string } | null>(null);
+  const readingPosition = useRef<{ key: string; offset: number } | null>(null);
   const [answering, setAnswering] = useState<string[]>([]);
   const activeAnswers = useRef(new Set<string>());
   const current = useRef<BackendState | null>(null);
@@ -64,6 +76,7 @@ export function useDesktop() {
         activeAnswers.current.clear();
         setAnswering([]);
         paging.current = null;
+        readingPosition.current = null;
         historyReady.current = false;
         tasksLoaded.current = false;
         setChannelError('');
@@ -127,13 +140,13 @@ export function useDesktop() {
     }
     return null;
   }, []);
-  const loadPage = useCallback(async (before?: number) => {
+  const loadPage = useCallback(async (before?: number, limit = 50) => {
     const session = current.current?.generation;
     if (session === undefined || current.current?.phase !== 'ready' || paging.current !== null) return false;
     const connected = () => current.current?.generation === session && current.current.phase === 'ready';
     paging.current = session;
     try {
-      const page = await api.request('history', { before, limit: 50 });
+      const page = await api.request('history', { before, limit });
       if (!connected()) return false;
       historyReady.current = true;
       dispatch({ type: 'history', ...page });
@@ -164,20 +177,21 @@ export function useDesktop() {
   }, [isReady, generation, loadPage, refreshChannels]);
 
   const loadHistory = () => loadPage();
-  const loadOlder = () => history?.more && history.items.length
-    ? loadPage(history.items[0].id) : Promise.resolve(false);
+  const loadOlder = (limit?: number) => history?.more && history.items.length
+    ? loadPage(history.items[0].id, limit) : Promise.resolve(false);
 
-  const send = useCallback(async (text: string, drafts: DraftAttachment[] = []) => {
+  const send = useCallback(async (text: string, drafts: DraftAttachment[] = [], replyTo?: ReplyReference) => {
     if ((!text.trim() && !drafts.length) || current.current?.phase !== 'ready' || !historyReady.current) return false;
     const session = current.current.generation;
     const id = 'm-' + crypto.randomUUID();
-    dispatch({ type: 'enqueue', id, text, at: Date.now(), attachments: drafts.map(({ info }) => info) });
+    dispatch({ type: 'enqueue', id, text, replyTo, at: Date.now(), attachments: drafts.map(({ info }) => info) });
     try {
       const attachments = [];
       for (const draft of drafts) attachments.push(await encodeAttachment(draft));
       if (current.current?.generation !== session) return false;
       const result = await api.request('send', {
         message_id: id, text, ...(attachments.length ? { attachments } : {}),
+        ...(replyTo && { reply_to: replyTo.id }),
       });
       if (result.attachments?.length && current.current?.generation === session) {
         dispatch({ type: 'attachments_saved', id, attachments: result.attachments });
@@ -215,6 +229,7 @@ export function useDesktop() {
     backend, prefs, updatePrefs, loginItemAvailable, channels, channelError, refreshChannels,
     tasksState, tasksError, tasksLoading, refreshTasks,
     chat, history, historyError, restoreError, loadHistory, loadOlder,
-    send, stop, answer, answering, target, clearTarget, startupError,
+    draft, send, stop, answer, answering, target, setTarget, clearTarget, readingPosition, startupError,
+    canReply: backend?.status?.features.reply_to === true,
   };
 }

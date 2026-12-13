@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use cortana_core::{AssistantMessage, EntryKind, Message, TapeEntry, ToolCall, ToolResult, Usage};
 use cortana_store_sqlite::{SequencedEntry, conversation_reply_text};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -18,6 +18,7 @@ use crate::{
     },
     mcp_prompts::{clip, one_line},
     pending_work::RESUME_SOURCE,
+    reply_context::ReplyTo,
     task_progress::{sanitize_error_summary, summarize_task_tool},
 };
 
@@ -460,6 +461,50 @@ pub(super) fn history_for_channel(
     json!({"items": items, "more": more})
 }
 
+/// Resolve through the same projection as history. An ID in a shared tape
+/// alone does not prove the owner saw that particular entry on Desktop.
+pub(super) fn reply_target(
+    entries: &[SequencedEntry],
+    deliveries: &TaskDeliveries,
+    row: &SequencedEntry,
+) -> Option<ReplyTo> {
+    let seq = row.seq;
+    if row.tape.ends_with(LEDGER_SUFFIX) {
+        return None;
+    }
+    let page = history_for_channel(
+        entries,
+        Some(DESKTOP_TAPE),
+        deliveries,
+        Some(seq.checked_add(1)?),
+        1,
+    );
+    let item = &page["items"][0];
+    if item["id"] != seq {
+        return None;
+    }
+    let mut text = item["text"].as_str()?.to_owned();
+    if let Some(files) = item["attachments"].as_array() {
+        for file in files {
+            if let Some(name) = file["name"].as_str() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[附件] {name}"));
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(ReplyTo::desktop(
+        seq.try_into().ok()?,
+        row.entry.id,
+        item["role"] == "cortana",
+        &text,
+    ))
+}
+
 fn default_channel_for_tape(tape: &str) -> &str {
     logical_tape(tape).unwrap_or(tape)
 }
@@ -533,7 +578,9 @@ fn ledger_history(
             }
             _ => None,
         };
-        if let Some(item) = visible {
+        if let Some(mut item) = visible {
+            // Temporary clarification records have no conversation entry to route to.
+            item["replyable"] = json!(false);
             if items.len() > limit {
                 items.pop_front();
             }
@@ -772,7 +819,14 @@ fn tape_history(
             }
             _ => None,
         };
-        if let Some(item) = visible {
+        if let Some(mut item) = visible {
+            if item["role"] == "owner"
+                && let Some(value) = entry.meta.get("reply_to")
+                && let Ok(reply) = ReplyTo::deserialize(value)
+                && let Some(preview) = reply.desktop_preview()
+            {
+                item["reply_to"] = preview;
+            }
             if items.len() > limit {
                 items.pop_front();
             }

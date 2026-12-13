@@ -751,6 +751,38 @@ async fn selected_tapes_share_one_append_sequence() {
         .map(|row| (row.seq, row.tape, row.entry))
         .collect();
     assert_eq!(
+        store.entry_sequence("chat", first.id).await.unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        store.entry_sequence("chat~t2", second.id).await.unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        store.tape_for_sequence(3).await.unwrap().as_deref(),
+        Some("chat~t2")
+    );
+    assert_eq!(store.entry_sequence("chat", 99).await.unwrap(), None);
+    assert_eq!(store.tape_for_sequence(99).await.unwrap(), None);
+    assert_eq!(
+        store.latest_sequence("chat", |_| true).await.unwrap(),
+        Some(4)
+    );
+    assert_eq!(
+        store
+            .latest_sequence("chat", |entry| entry.id < 2)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        store
+            .latest_sequence("chat~t2", |entry| entry.id > 1)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
         rows,
         [
             (1, "chat".into(), first),

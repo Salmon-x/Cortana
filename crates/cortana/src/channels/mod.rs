@@ -215,7 +215,18 @@ impl Outbox for RouterOutbox {
                         .app()
                         .and_then(|app| app.task_progress.latest_reply(id))
                 });
-                desktop.task_message(text, task_id, reply_id)
+                let history_id = if let (Some(task), Some(reply)) = (task_id, reply_id) {
+                    desktop
+                        .assistant_id(thread, move |meta| {
+                            meta["source"] == "task"
+                                && meta["task_id"] == task
+                                && meta["task_reply_id"] == reply
+                        })
+                        .await
+                } else {
+                    None
+                };
+                desktop.task_message(text, task_id, reply_id, history_id)
             }
             CLI_TAPE if self.0.terminal.is_some() => terminal::print_message(text),
             _ => {

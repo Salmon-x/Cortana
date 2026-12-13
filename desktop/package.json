@@ -10,7 +10,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.main.json --noEmit",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.main.json && vite build",
+    "build": "tsc -p tsconfig.main.json && node scripts/build-glass.mjs && vite build",
     "e2e": "npm run build && playwright test desktop.spec.ts",
     "test:real": "tsc -p tsconfig.main.json && node --test e2e/real-backend.node.mjs",
     "e2e:real": "npm run build && playwright test real-backend.spec.ts --grep-invert @package",
@@ -23,6 +23,7 @@
     "appId": "dev.abersheeran.cortana",
     "productName": "Cortana",
     "electronDist": "node_modules/electron/dist",
+    "asarUnpack": ["dist/main/glass.node"],
     "directories": {
       "output": "release",
       "buildResources": "build"

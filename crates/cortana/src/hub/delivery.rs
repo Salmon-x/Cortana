@@ -399,6 +399,18 @@ impl TurnDelivery {
             }
         }
         let target = self.active.lock().unwrap().clone();
+        if let Surface::Desktop(desktop) = &target.surface
+            && let (Ok(text), Some(run_id)) = (&result, &run_id)
+            && !text.trim().is_empty()
+        {
+            let run_id = run_id.clone();
+            let history_id = desktop
+                .assistant_id(self.tape.name(), move |meta| {
+                    meta["run_id"] == run_id && meta["source"] != "task"
+                })
+                .await;
+            desktop.recorded("cortana", &target.turn_id, history_id);
+        }
         if let Surface::Telegram(telegram) = &target.surface {
             let formatted = match &result {
                 Ok(text) if text.trim().is_empty() => return result,
@@ -455,9 +467,10 @@ impl TurnDelivery {
                 .await?
             {
                 CommandReply::Text(text) => {
-                    if matches!(self.job.surface, Surface::Desktop(_)) {
+                    if let Surface::Desktop(desktop) = &self.job.surface {
                         *turn = Some(app.live.turn(self.tape.name()).await);
-                        self.tape
+                        let entry = self
+                            .tape
                             .append(
                                 EntryKind::Event {
                                     name: REPLY_EVENT.into(),
@@ -466,6 +479,8 @@ impl TurnDelivery {
                                 json!({"channel": DESKTOP_TAPE}),
                             )
                             .await?;
+                        let history_id = desktop.history_id(self.tape.name(), entry.id).await;
+                        desktop.recorded("cortana", &self.job.id, history_id);
                     }
                     return Ok((text, None));
                 }
@@ -502,6 +517,9 @@ impl TurnDelivery {
         let mut input_meta = self.job.internal_approval.clone().unwrap_or_default();
         input_meta.insert("channel".into(), json!(self.job.channel));
         if self.job.internal_approval.is_none() {
+            if self.job.channel == DESKTOP_TAPE && !self.job.command {
+                input_meta.insert("message_id".into(), json!(self.job.id));
+            }
             reply_context::input_metadata(
                 &mut input_meta,
                 self.job.tg_message_id,
@@ -872,6 +890,10 @@ impl Conversation for TurnDelivery {
         let target = self.active.lock().unwrap().clone();
         match &target.surface {
             Surface::Desktop(desktop) => {
+                let mut meta = json!({"channel": DESKTOP_TAPE});
+                if let Some(ctx) = ctx {
+                    meta["reply_tool"] = json!(SentTool::new(ctx).await);
+                }
                 let entry = self
                     .tape
                     .append(
@@ -879,13 +901,15 @@ impl Conversation for TurnDelivery {
                             name: REPLY_EVENT.into(),
                             data: json!(text),
                         },
-                        json!({"channel": DESKTOP_TAPE}),
+                        meta,
                     )
                     .await?;
-                desktop.emit(
-                    json!({"event": "message", "kind": "reply", "turn": target.turn_id,
-                    "text": text, "at": entry.at}),
-                )
+                let mut frame = json!({"event": "message", "kind": "reply", "turn": target.turn_id,
+                    "text": text, "at": entry.at});
+                if let Some(id) = desktop.history_id(self.tape.name(), entry.id).await {
+                    frame["history_id"] = json!(id);
+                }
+                desktop.emit(frame)
             }
             Surface::Telegram(telegram) => {
                 let source = match ctx {
@@ -964,13 +988,28 @@ impl Conversation for TurnDelivery {
         };
         self.close_step_for(&desktop, &turn_id, "done", None);
         // The compactor runs first. Only an anchor after the previous model response can mark this step.
-        let compacted = run.tape.entries().await.is_ok_and(|entries| {
-            entries.iter().rev().take_while(|entry| {
-                !matches!(entry.kind, EntryKind::Message(Message::Assistant(_)))
-                    || entry.meta["source"] == "task"
-            }).any(|entry| entry.meta["run_id"] == run.run_id
-                && matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == "compact"))
-        });
+        let mut compacted = false;
+        if let Ok(entries) = run.tape.entries().await {
+            for entry in entries
+                .iter()
+                .rev()
+                .take_while(|entry| {
+                    !matches!(entry.kind, EntryKind::Message(Message::Assistant(_)))
+                        || entry.meta["source"] == "task"
+                })
+                .filter(|entry| entry.meta["run_id"] == run.run_id)
+            {
+                compacted |=
+                    matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == "compact");
+                if matches!(entry.kind, EntryKind::Message(Message::User(_)))
+                    && entry.meta["channel"] == DESKTOP_TAPE
+                    && let Some(id) = entry.meta["message_id"].as_str()
+                {
+                    let history_id = desktop.history_id(run.tape.name(), entry.id).await;
+                    desktop.recorded("owner", id, history_id);
+                }
+            }
+        }
         let mut progress = self.progress.lock().unwrap();
         progress.step = Some(ProgressStep {
             number: run.step,

@@ -1,14 +1,16 @@
 import {
-  Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
-  type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode,
+  Fragment, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+  type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject,
 } from 'react';
-import { maxAttachments, type Answer, type HistoryItem, type PublicAttachment, type TurnTrace } from '../../shared/protocol.js';
+import { maxAttachments, type Answer, type HistoryItem, type PublicAttachment, type ReplyReference, type TurnTrace } from '../../shared/protocol.js';
 import { api } from '../api';
-import { incomingFiles, useDraftAttachments, type DraftAttachment } from '../attachments';
-import { Badge, CopyButton, duringComposition, ErrorLine, Icon, LocalFileContext, Markdown, PresenceMark, PromptHtml, type OpenLocalFile } from '../components';
-import { turnStartedAt, type ChatItem, type Conversation, type HistoryPage, type Owner, type PromptCard, type Turn } from '../conversation';
+import { incomingFiles, type DraftAttachment } from '../attachments';
+import { CopyButton, duringComposition, ErrorLine, Icon, LocalFileContext, Markdown, PresenceMark, PromptHtml, useMinWidth, type OpenLocalFile } from '../components';
+import { promptKey, taskResultText, turnStartedAt, visibleHistory, type ChatItem, type Conversation, type HistoryPage, type Owner, type PromptCard, type Turn } from '../conversation';
 import { errorText, fileSize, localTime } from '../format';
 import { runningTaskCount, type TasksState } from '../tasks';
+import type { useMessageDraft } from '../use-desktop';
+import { TaskStarters } from './work';
 import { ActivityRail, StopRepliesButton } from './activity';
 import { hasProgress, TaskTraceLoader, TurnProgress } from './progress';
 
@@ -20,49 +22,56 @@ const commands = [
   { command: '/stop', label: '停止当前正在进行的回复' },
 ];
 
-const narrowChatQuery = '(max-width: 899px)';
+type MessageDraft = ReturnType<typeof useMessageDraft>;
 
-function useNarrowChat() {
-  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' &&
-    (window.matchMedia?.(narrowChatQuery)?.matches ?? window.innerWidth < 900));
-  useEffect(() => {
-    const media = window.matchMedia?.(narrowChatQuery);
-    const measure = () => setNarrow(media?.matches ?? window.innerWidth < 900);
-    measure();
-    if (media?.addEventListener) {
-      media.addEventListener('change', measure);
-      return () => media.removeEventListener('change', measure);
-    }
-    window.addEventListener('resize', measure);
-    return () => window.removeEventListener('resize', measure);
-  }, []);
-  return narrow;
+const ReplyActions = createContext<{
+  select?: (target: ReplyReference) => void;
+  locate: (id: number) => void;
+  selectedId?: number;
+} | null>(null);
+
+function ReplyButton({ id, role, text, attachments }: {
+  id?: number; role: ReplyReference['role']; text: string; attachments?: PublicAttachment[];
+}) {
+  const actions = useContext(ReplyActions);
+  const select = actions?.select;
+  if (!select || !id || (!text.trim() && !attachments?.length)) return null;
+  const choose = () => {
+    const preview = [text, ...(attachments ?? []).map((file) => '[附件] ' + file.name)].filter(Boolean).join('\n');
+    const limit = 200;
+    const chars = Array.from(preview.slice(0, limit * 2 + 1));
+    select({ id, role, text: chars.length > limit ? chars.slice(0, limit - 1).join('') + '…' : preview });
+  };
+  const selected = actions.selectedId === id;
+  return <button type="button" className="button quiet icon-button reply-button" aria-label="回复此消息"
+    aria-pressed={selected} title={selected ? '取消回复' : '回复此消息'} onClick={choose}><Icon name="reply" /></button>;
 }
 
-function Composer({ busy, disabled, sending, files, onSend }: {
-  busy: boolean; disabled: boolean; sending: boolean; files: ReturnType<typeof useDraftAttachments>;
+function Quote({ target }: { target: ReplyReference }) {
+  const actions = useContext(ReplyActions);
+  const author = target.role === 'owner' ? '你' : 'Cortana';
+  return <button type="button" className="reply-quote" title={'定位原消息 · ' + target.text}
+    aria-label={`定位原消息 · ${author} · ${target.text}`} onClick={() => actions?.locate(target.id)}>
+    <Icon name="reply" /><strong>{author}</strong><span dir="auto">{target.text}</span>
+  </button>;
+}
+
+function Composer({ busy, disabled, value, box, onSend }: {
+  busy: boolean; disabled: boolean; value: MessageDraft; box: RefObject<HTMLTextAreaElement | null>;
   onSend: (text: string, attachments: DraftAttachment[]) => Promise<boolean>;
 }) {
-  const [draft, setDraft] = useState('');
+  const { text: draft, setText: setDraft, replyTo, setReplyTo, files, sending, error: sendError, setError: setSendError } = value;
   const [menuOpen, setMenuOpen] = useState(false);
   const [selection, setSelection] = useState(-1);
-  const [sendError, setSendError] = useState('');
   const composing = useRef(false);
-  const box = useRef<HTMLTextAreaElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const menuId = useId();
   const hasFiles = files.drafts.length > 0;
-  const choices = !hasFiles && draft.startsWith('/') ? commands.filter(({ command }) => command.startsWith(draft)) : [];
+  const choices = !hasFiles && !replyTo && draft.startsWith('/') ? commands.filter(({ command }) => command.startsWith(draft)) : [];
   const showMenu = menuOpen && choices.length > 0 && !disabled && !sending;
   const canSend = !disabled && !sending && !files.importing && (!!draft.trim() || hasFiles);
   const canEditFiles = !disabled && !sending && !files.importing;
-
-  useLayoutEffect(() => {
-    if (!box.current) return;
-    box.current.style.height = 'auto';
-    box.current.style.height = Math.min(144, Math.max(40, box.current.scrollHeight)) + 'px';
-  }, [draft]);
 
   useEffect(() => {
     if (!showMenu) return;
@@ -72,7 +81,7 @@ function Composer({ busy, disabled, sending, files, onSend }: {
     };
     document.addEventListener('pointerdown', outside);
     return () => document.removeEventListener('pointerdown', outside);
-  }, [showMenu]);
+  }, [box, showMenu]);
 
   const useChoice = (index: number) => {
     setDraft(choices[index].command);
@@ -83,15 +92,27 @@ function Composer({ busy, disabled, sending, files, onSend }: {
 
   const clear = () => {
     setDraft('');
+    setReplyTo(undefined);
     setMenuOpen(false);
     setSelection(-1);
+  };
+
+  const cancelReply = () => {
+    setReplyTo(undefined);
+    setMenuOpen(false);
+    setSendError('');
+    box.current?.focus();
   };
 
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
     if (!canSend || files.locked.current || composing.current) return;
     setSendError('');
-    if (!hasFiles) {
+    if (replyTo && !hasFiles && /^\/(?:(?:stop|dream)$|(?:start|mcp|skill)(?:\s|$))/.test(draft.trim())) {
+      setSendError('使用应用命令前，请先取消回复。');
+      return;
+    }
+    if (!hasFiles && !replyTo) {
       clear();
       void onSend(draft, []);
       return;
@@ -101,7 +122,7 @@ function Composer({ busy, disabled, sending, files, onSend }: {
         clear();
         files.clear();
       } else {
-        setSendError('附件发送失败，可以重试。');
+        setSendError(replyTo ? '回复未发送，草稿已保留。' : '附件发送失败，可以重试。');
       }
     });
   };
@@ -111,6 +132,11 @@ function Composer({ busy, disabled, sending, files, onSend }: {
     if (event.key === 'Escape' && showMenu) {
       event.preventDefault();
       setMenuOpen(false);
+      return;
+    }
+    if (event.key === 'Escape' && replyTo) {
+      event.preventDefault();
+      cancelReply();
       return;
     }
     if (showMenu && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
@@ -137,50 +163,60 @@ function Composer({ busy, disabled, sending, files, onSend }: {
         <code>{command}</code><span>{label}</span>
       </button>)}
     </div>}
-    {hasFiles && <ul className="composer-attachments" aria-label="待发送的附件">
-      {files.drafts.map(({ id, info, thumbnail }) => <li className="attachment-draft" key={id}>
-        <AttachmentFace info={info} thumbnail={thumbnail} />
-        <button className="button quiet icon-button attachment-remove" type="button" disabled={!canEditFiles}
-          aria-label={`移除附件 ${info.name}`} title="移除附件" onClick={() => files.remove(id)}><Icon name="close" /></button>
-      </li>)}
-    </ul>}
-    <textarea ref={box} aria-label="消息" placeholder={busy ? '想补充什么？' : '给 Cortana 发消息…'}
-      aria-controls={showMenu ? menuId : undefined}
-      aria-activedescendant={showMenu && selection >= 0 ? menuId + '-' + selection : undefined}
-      value={draft} disabled={disabled || sending} rows={1}
-      onKeyDown={onKeyDown}
-      onPaste={(event) => {
-        const inputs = incomingFiles(event.clipboardData, api.pathForFile, true);
-        if (!inputs.length) return;
-        event.preventDefault();
-        if (canEditFiles) void files.receive(inputs);
-      }}
-      onCompositionStart={() => { composing.current = true; }}
-      onCompositionEnd={() => { composing.current = false; }}
-      onChange={(event) => {
-        const value = event.target.value;
-        setDraft(value);
-        setSendError('');
-        setMenuOpen(value.startsWith('/'));
-        setSelection(-1);
-      }} />
-    <div className="composer-actions">
-      <button type="button" ref={toggle} className="button quiet icon-button" title="应用命令" aria-label="应用命令"
-        aria-expanded={showMenu} aria-controls={showMenu ? menuId : undefined}
-        disabled={!canEditFiles || hasFiles || (!!draft.trim() && !choices.length)} onClick={() => {
-          if (!draft.trim()) setDraft('/');
-          setMenuOpen(!showMenu);
+    <div className={'composer-field' + (hasFiles || draft.includes('\n') ? ' expanded' : '')}>
+      {replyTo && <div className="reply-draft" role="group" aria-label="正在回复" aria-live="polite">
+        <Quote target={replyTo} />
+        <button className="button quiet icon-button" type="button" aria-label="取消回复" title="取消回复 · Esc"
+          disabled={sending} onClick={cancelReply}><Icon name="close" /></button>
+      </div>}
+      {hasFiles && <ul className="composer-attachments" aria-label="待发送的附件">
+        {files.drafts.map(({ id, info, thumbnail }) => <li className="attachment-draft" key={id}>
+          <AttachmentFace info={info} thumbnail={thumbnail} />
+          <button className="button quiet icon-button attachment-remove" type="button" disabled={!canEditFiles}
+            aria-label={`移除附件 ${info.name}`} title="移除附件" onClick={() => files.remove(id)}><Icon name="close" /></button>
+        </li>)}
+      </ul>}
+      <div className="composer-actions">
+        <button type="button" className="button quiet icon-button" title="添加附件" aria-label="添加附件"
+          disabled={!canEditFiles || files.drafts.length >= maxAttachments}
+          onClick={() => void files.pick().then(() => box.current?.focus())}><Icon name="plus" /></button>
+        <button type="button" ref={toggle} className="button quiet icon-button" title="应用命令" aria-label="应用命令"
+          aria-expanded={showMenu} aria-controls={showMenu ? menuId : undefined}
+          disabled={!canEditFiles || !!replyTo || hasFiles || (!!draft.trim() && !choices.length)} onClick={() => {
+            if (!draft.trim()) setDraft('/');
+            setMenuOpen(!showMenu);
+            setSelection(-1);
+            box.current?.focus();
+          }}><Icon name="slash" /></button>
+      </div>
+      <textarea ref={box} autoFocus={!!draft || !!replyTo} aria-label="消息"
+        placeholder={replyTo ? '写下回复…' : busy ? '想补充什么？' : '给 Cortana 发消息…'}
+        title="Enter 发送，Shift+Enter 换行"
+        aria-controls={showMenu ? menuId : undefined}
+        aria-activedescendant={showMenu && selection >= 0 ? menuId + '-' + selection : undefined}
+        value={draft} disabled={disabled || sending} rows={1}
+        onKeyDown={onKeyDown}
+        onPaste={(event) => {
+          const inputs = incomingFiles(event.clipboardData, api.pathForFile, true);
+          if (!inputs.length) return;
+          event.preventDefault();
+          if (canEditFiles) void files.receive(inputs);
+        }}
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
+        onChange={(event) => {
+          const value = event.target.value;
+          setDraft(value);
+          setSendError('');
+          setMenuOpen(value.startsWith('/'));
           setSelection(-1);
-          box.current?.focus();
-        }}><Icon name="slash" /></button>
-      <button type="button" className="button quiet icon-button" title="添加附件" aria-label="添加附件"
-        disabled={!canEditFiles || files.drafts.length >= maxAttachments}
-        onClick={() => void files.pick().then(() => box.current?.focus())}><Icon name="paperclip" /></button>
+        }} />
+      <button className="button primary send-button" type="submit" disabled={!canSend}
+        aria-label={sending ? '发送中…' : replyTo ? '发送回复' : busy ? '插话' : '发送'}
+        title={replyTo ? '发送回复 · Enter' : busy ? '插话 · Enter' : '发送 · Enter'}>
+        <Icon name="send" />
+      </button>
     </div>
-    <span className="composer-help">{busy ? '随时补充，我会接着处理。' : 'Enter 发送 · Shift+Enter 换行 · / 指令'}</span>
-    <button className="button primary send-button" type="submit" disabled={!canSend}>
-      {sending ? '发送中…' : busy ? '插话' : '发送'}<Icon name="send" />
-    </button>
     <ErrorLine>{[...files.errors, sendError].filter(Boolean).join(' ')}</ErrorLine>
   </form>;
 }
@@ -227,16 +263,21 @@ function OwnerAttachment({ info }: { info: PublicAttachment }) {
   </li>;
 }
 
-function OwnerMessage({ text, at, timezone, id, status, error, attachments }: {
+function OwnerMessage({ text, at, timezone, id, status, error, attachments, historyId, replyTo }: {
   text: string; at: number; timezone: string; id: string; status?: string; error?: string; attachments?: PublicAttachment[];
+  historyId?: number; replyTo?: ReplyReference;
 }) {
-  return <article className="message owner" id={id} aria-label="你">
+  const content = <>
     {text.trim() && <p className="owner-text">{text}</p>}
     {!!attachments?.length && <ul className="owner-attachments" aria-label="附件">
       {attachments.map((info, index) => <OwnerAttachment info={info} key={index} />)}
     </ul>}
+  </>;
+  return <article className="message owner" id={id} data-history-id={historyId} aria-label="你">
+    {replyTo ? <div className="owner-reply"><Quote target={replyTo} />{content}</div> : content}
     <footer className="message-meta">
       {text.trim() && <CopyButton text={text} label="复制此消息" iconOnly />}
+      <ReplyButton id={historyId} role="owner" text={text} attachments={attachments} />
       {status && <span role="status">{status}</span>}
       <Time at={at} timezone={timezone} />
     </footer>
@@ -244,48 +285,46 @@ function OwnerMessage({ text, at, timezone, id, status, error, attachments }: {
   </article>;
 }
 
-function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, running, children }: {
+function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, children, historyId }: {
   id: string; at: number; timezone: string; text: string; task?: number | null; taskReplyId?: number | null;
-  taskResult?: boolean; running?: boolean; children?: ReactNode;
+  taskResult?: boolean; children?: ReactNode; historyId?: number;
 }) {
   const onLocalFile = useContext(LocalFileContext);
-  // Task results in history carry their ID in the persisted text or explicit task field.
-  const prefix = taskResult ? /^\[Task #(\d+)\]\s*/.exec(text) : null;
-  const body = prefix ? text.slice(prefix[0].length) : text;
-  const taskId = task ?? (prefix ? Number(prefix[1]) : null);
-  return <article className="message assistant" id={id} aria-label={taskResult ? '后台任务结果' : 'Cortana 回复'}>
-    <header className="message-head">
-      <PresenceMark small state={running ? 'busy' : 'idle'} /><span>Cortana</span>
-      {taskResult && <Badge tone="accent">{taskId == null ? '后台任务' : '后台任务 · #' + taskId}</Badge>}
-      {body && <CopyButton text={body} label="复制此消息" iconOnly />}
-      <Time at={at} timezone={timezone} />
-    </header>
+  const { body, taskId } = taskResult ? taskResultText(text, task) : { body: text, taskId: null };
+  return <article className="message assistant" id={id} data-history-id={historyId} aria-label={taskResult ? '后台任务结果' : 'Cortana 回复'}>
+    {taskResult && <header className="task-origin"><Icon name="result" />
+      {taskId == null ? '后台任务' : '后台任务 · #' + taskId}</header>}
     {children}
     {taskResult && taskId != null && <TaskTraceLoader taskId={taskId} replyId={taskReplyId}
       onlyIfSingle={taskReplyId == null} timezone={timezone} />}
     {body && <Markdown text={body} onLocalFile={onLocalFile} />}
+    <footer className="message-meta">
+      <Time at={at} timezone={timezone} />
+      <ReplyButton id={historyId} role="cortana" text={text} />
+      {body && <CopyButton text={body} label="复制此消息" iconOnly />}
+    </footer>
   </article>;
 }
 
-function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts }: {
-  item: ChatItem; timezone: string; prompt?: PromptCard; hasPendingPrompt: boolean; onOpenPrompts: () => void;
+const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts }: {
+  item: ChatItem; timezone: string; prompt?: PromptCard; hasPendingPrompt: boolean; onOpenPrompts: (id: string) => void;
 }) {
   const onLocalFile = useContext(LocalFileContext);
   switch (item.type) {
     case 'owner': {
       const status = { queued: '排队中', interjected: '已插话', cancelled: '已停止', started: '', failed: '' }[item.state];
       return <OwnerMessage id={item.key} text={item.text} at={item.at} timezone={timezone}
-        status={status} error={item.error} attachments={item.attachments} />;
+        historyId={item.historyId} replyTo={item.replyTo} status={status} error={item.error} attachments={item.attachments} />;
     }
     case 'turn': {
-      const running = item.state === 'running';
       if (item.state === 'done' && !item.text && !hasProgress(item.steps)) return null;
       const startedAt = turnStartedAt(item);
       const status = { running: 'running', done: 'ok', cancelled: 'interrupted', interrupted: 'interrupted', error: 'error' } as const;
       const trace: TurnTrace = { status: status[item.state], steps: item.steps,
         started_at: startedAt, finished_at: item.finishedAt,
         duration_ms: item.finishedAt === undefined ? undefined : Math.max(0, item.finishedAt - startedAt) };
-      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.text} running={running}>
+      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.text}
+        historyId={item.state === 'done' ? item.historyId : undefined}>
         <TurnProgress trace={trace} timezone={timezone} waiting={hasPendingPrompt} replying={!!item.text}
           stopped={item.state === 'cancelled'} />
         <ErrorLine>{item.error}</ErrorLine>
@@ -295,22 +334,22 @@ function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts }: {
       if (item.message.kind === 'notice') {
         return <aside className="chat-notice" role="status" id={item.key}><Markdown text={item.message.text} onLocalFile={onLocalFile} /></aside>;
       }
-      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.message.text}
+      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.message.text} historyId={item.message.history_id}
         task={item.message.task} taskReplyId={item.message.task_reply_id} taskResult={item.message.kind === 'task'} />;
     case 'prompt':
       if (!prompt) return null;
       if (prompt.open) return <button type="button" className="button quiet inline-prompt waiting" id={item.key}
-        onClick={onOpenPrompts}><Icon name="shield" />等待确认 · 见右侧</button>;
+        onClick={() => onOpenPrompts(item.id)}><Icon name="shield" />等待确认 · 查看请求</button>;
       return <details className="inline-prompt" id={item.key} aria-label="已结束的请求">
         <summary><Icon name="check" />{prompt.abandoned ? '请求已结束' : '已处理'}</summary>
         {prompt.html && <PromptHtml html={prompt.html} />}
       </details>;
   }
-}
+});
 
-function HistoryMessage({ item, timezone }: { item: HistoryItem; timezone: string }) {
-  const props = { id: 'history:' + item.id, text: item.text, at: item.at, timezone };
-  if (item.role === 'owner') return <OwnerMessage {...props} attachments={item.attachments} />;
+const HistoryMessage = memo(function HistoryMessage({ item, timezone }: { item: HistoryItem; timezone: string }) {
+  const props = { id: 'history:' + item.id, text: item.text, at: item.at, timezone, historyId: item.replyable === false ? undefined : item.id };
+  if (item.role === 'owner') return <OwnerMessage {...props} attachments={item.attachments} replyTo={item.reply_to} />;
   const legacy: TurnTrace | undefined = item.source !== 'reply' && item.source !== 'task' && item.tools?.length
     ? { status: 'ok', steps: [{ step: 1, status: 'done',
       tools: item.tools.map((tool, index) => ({ ...tool, call_id: String(index), status: tool.is_error ? 'error' : 'done' })),
@@ -319,20 +358,23 @@ function HistoryMessage({ item, timezone }: { item: HistoryItem; timezone: strin
   return <Reply {...props} task={item.task} taskReplyId={item.task_reply_id} taskResult={item.source === 'task'}>
     {trace && <TurnProgress trace={trace} timezone={timezone} />}
   </Reply>;
-}
+});
 
-export function ChatScreen({ chat, timezone, history, historyError, restoreError, loadOlder, loadHistory,
-  send, answer, answering, target, clearTarget, menuButton, featureMenuOpen, sleepPending,
+export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, timezone, history, historyError, restoreError, loadOlder, loadHistory,
+  send, answer, answering, target, clearTarget, readingPosition, menuButton, featureMenuOpen, sleepPending,
   canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory, tasksState, tasksError, refreshTasks,
-  onLocalFile, fileViewerDocked = false }: {
+  onLocalFile, fileViewerDocked = false, canReply = false }: {
+  readingPosition?: RefObject<{ key: string; offset: number } | null>;
+  draft: MessageDraft; presence?: string; presenceLabel?: string; onSearch?: () => void;
   onLocalFile?: OpenLocalFile; fileViewerDocked?: boolean;
   chat: Conversation; timezone: string; history?: HistoryPage; historyError: string; restoreError: string;
-  loadOlder: () => Promise<boolean>; loadHistory: () => Promise<unknown>;
-  send: (text: string, attachments?: DraftAttachment[]) => Promise<boolean>;
+  loadOlder: (limit?: number) => Promise<boolean>; loadHistory: () => Promise<unknown>;
+  canReply?: boolean;
+  send: (text: string, attachments?: DraftAttachment[], replyTo?: ReplyReference) => Promise<boolean>;
   answer: (id: string, value: Answer) => Promise<void>;
   answering: string[]; target: { key: string } | null; clearTarget: () => void;
   menuButton: ReactNode; featureMenuOpen: boolean; sleepPending: boolean; canStop: boolean; stopping: boolean;
-  onStopAll: () => void; onStopTurn: (id: string) => void; onTasks: () => void; onMemory: () => void;
+  onStopAll: () => void; onStopTurn: (id: string) => void; onTasks: (task?: number) => void; onMemory: () => void;
   tasksState?: TasksState; tasksError?: string; refreshTasks?: () => Promise<unknown>;
 }) {
   const scroll = useRef<HTMLElement>(null);
@@ -343,11 +385,13 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
   const [showJump, setShowJump] = useState(false);
   const [dropping, setDropping] = useState(false);
   const dragDepth = useRef(0);
-  const [sending, setSending] = useState(false);
-  const sendingFiles = useRef(false);
-  const files = useDraftAttachments();
+  const box = useRef<HTMLTextAreaElement>(null);
+  const { files, sending, setSending, replyTo, setReplyTo, setError } = draft;
+  const submittingDraft = useRef(false);
+  const [locating, setLocating] = useState<number>();
   const pending = useMemo(() => Object.values(chat.prompts).filter((prompt) => prompt.open), [chat.prompts]);
-  const waitingTurns = new Set(pending.flatMap(({ source }) => source && 'turn' in source ? [source.turn] : []));
+  const waitingTurns = useMemo(() => new Set(pending.flatMap(({ source }) =>
+    source && 'turn' in source ? [source.turn] : [])), [pending]);
   const runningTurns: Turn[] = [];
   const queuedOwners: Owner[] = [];
   const owners = new Map<string, Owner>();
@@ -363,7 +407,7 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
   const organizingMemory = chat.activity.sleeping || sleepPending;
   const busy = chat.activity.busy || runningTurns.length > 0 || queuedCount > 0;
   const hasActivity = pending.length > 0 || runningTurns.length > 0 || queuedCount > 0 || runningTasks > 0 || organizingMemory;
-  const narrow = useNarrowChat() || fileViewerDocked;
+  const narrow = !useMinWidth(900) || fileViewerDocked;
   const [railOverride, setRailOverride] = useState<boolean | null>(null);
   const railOpen = hasActivity && (railOverride ?? (!narrow || pending.length > 0));
   const docked = railOpen && !narrow;
@@ -371,7 +415,7 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
   const previousPrompts = useRef(new Set<string>());
   const promptsRef = useRef<HTMLElement>(null);
   const activityToggle = useRef<HTMLButtonElement>(null);
-  const focusPromptsOnOpen = useRef(false);
+  const focusPromptsOnOpen = useRef<string | null>(null);
   const focusToggleOnClose = useRef(false);
 
   useLayoutEffect(() => {
@@ -379,17 +423,20 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     previousPrompts.current = new Set(pending.map(({ prompt_id }) => prompt_id));
   }, [hasActivity, pending]);
 
-  const focusPrompts = useCallback(() => {
-    promptsRef.current?.focus({ preventScroll: true });
-    promptsRef.current?.scrollIntoView?.({ block: 'start' });
+  const focusPrompts = useCallback((id: string) => {
+    const section = promptsRef.current;
+    const card = section && section.querySelectorAll('.prompt-card').length > 1
+      ? document.getElementById('approval:' + id) : section;
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView?.({ block: 'start' });
   }, []);
-  const openPrompts = () => {
-    if (promptsRef.current) focusPrompts();
+  const openPrompts = useCallback((id: string) => {
+    if (promptsRef.current) focusPrompts(id);
     else {
-      focusPromptsOnOpen.current = true;
+      focusPromptsOnOpen.current = id;
       setRailOverride(true);
     }
-  };
+  }, [focusPrompts]);
   const closeRail = useCallback((restoreFocus = true) => {
     focusToggleOnClose.current = restoreFocus;
     setRailOverride(false);
@@ -397,8 +444,8 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
 
   useLayoutEffect(() => {
     if (railOpen && focusPromptsOnOpen.current) {
-      focusPromptsOnOpen.current = false;
-      focusPrompts();
+      focusPrompts(focusPromptsOnOpen.current);
+      focusPromptsOnOpen.current = null;
     }
     if (!railOpen && focusToggleOnClose.current) {
       focusToggleOnClose.current = false;
@@ -426,14 +473,44 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     syncMetrics(node);
   };
 
-  const earlier = async () => {
+  // Keep a message and its viewport offset, since line wrapping can change between visits.
+  useLayoutEffect(() => {
+    const node = scroll.current;
+    if (!node || !readingPosition) return;
+    const saved = readingPosition.current;
+    const message = saved && document.getElementById(saved.key);
+    if (message && node.contains(message)) {
+      node.scrollTop += message.getBoundingClientRect().top - node.getBoundingClientRect().top - saved.offset;
+      sticky.current = node.scrollHeight - node.clientHeight - node.scrollTop < 64;
+      setShowJump(!sticky.current);
+    }
+    readingPosition.current = null;
+    return () => {
+      if (sticky.current) return;
+      const top = node.getBoundingClientRect().top;
+      const visibleTop = top + (parseFloat(getComputedStyle(node).scrollPaddingTop) || 0);
+      for (const child of node.children) {
+        if (!child.id) continue;
+        const rect = child.getBoundingClientRect();
+        if (rect.bottom > visibleTop) {
+          readingPosition.current = { key: child.id, offset: rect.top - top };
+          break;
+        }
+      }
+    };
+  }, [readingPosition]);
+
+  const earlier = async (limit?: number) => {
     const node = scroll.current;
     const first = history?.items[0]?.id;
     if (!node || !history?.more || first == null || anchor.current || paging) return;
     anchor.current = { first, height: node.scrollHeight, top: node.scrollTop };
     setPaging(true);
-    const loaded = await loadOlder();
-    if (!loaded) anchor.current = null;
+    const loaded = await loadOlder(limit);
+    if (!loaded) {
+      anchor.current = null;
+      setLocating(undefined);
+    }
     setPaging(false);
   };
 
@@ -458,6 +535,8 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     if (!node) return;
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
+      // Keep outgoing bubbles flush with the composer even with always-visible macOS scrollbars.
+      node.style.setProperty('--scrollbar', (node.offsetWidth - node.clientWidth) + 'px');
       if (sticky.current) {
         pinToBottom(node);
         setShowJump(false);
@@ -471,6 +550,12 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
 
   useEffect(() => {
     if (!target || !history) return;
+    const request = pending.find(({ prompt_id }) => promptKey(prompt_id) === target.key);
+    if (request) {
+      openPrompts(request.prompt_id);
+      clearTarget();
+      return;
+    }
     const element = document.getElementById(target.key);
     if (element) {
       sticky.current = false;
@@ -480,9 +565,42 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
       window.setTimeout(() => element.classList.remove('notification-target'), 2000);
       clearTarget();
     }
-  }, [target, chat.items, history, clearTarget]);
+  }, [target, chat.items, history, clearTarget, pending, openPrompts]);
+
+  const replies = useMemo(() => ({
+    selectedId: replyTo?.id,
+    select: canReply && !sending ? (reference: ReplyReference) => {
+      setError('');
+      setReplyTo((current) => current?.id === reference.id ? undefined : reference);
+      box.current?.focus({ preventScroll: true });
+    } : undefined,
+    locate: (id: number) => {
+      if (overlay) closeRail(false);
+      setLocating(id);
+    },
+  }), [canReply, sending, replyTo?.id, setReplyTo, setError, overlay, closeRail]);
+
+  useEffect(() => {
+    if (!locating || !history || paging || !scroll.current) return;
+    const original = scroll.current.querySelector<HTMLElement>(`[data-history-id="${locating}"]`);
+    if (!original && history.more && history.items[0]?.id > locating) {
+      void earlier(200);
+      return;
+    }
+    setLocating(undefined);
+    if (!original) {
+      setError('原消息暂时不可见。');
+      return;
+    }
+    sticky.current = false;
+    original.scrollIntoView({ block: 'center' });
+    syncMetrics(scroll.current);
+    original.classList.add('notification-target');
+    window.setTimeout(() => original.classList.remove('notification-target'), 2000);
+  }, [locating, history, paging, setError]);
 
   const scrollToEnd = () => {
+    setLocating(undefined);
     sticky.current = true;
     if (scroll.current) pinToBottom(scroll.current);
     setShowJump(false);
@@ -490,40 +608,47 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
   const jumpToTurn = (id: string) => {
     const turn = document.getElementById(id);
     if (!turn) return;
+    if (overlay) closeRail(false);
     sticky.current = false;
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
     turn.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
   };
   const submit = async (text: string, attachments: DraftAttachment[]) => {
-    if (!attachments.length && text.trim() === '/stop') {
+    if (!replyTo && !attachments.length && text.trim() === '/stop') {
       onStopAll();
       return true;
     }
-    if (sendingFiles.current) return false;
+    if (sending || submittingDraft.current) return false;
     scrollToEnd();
-    if (!attachments.length) return send(text);
-    sendingFiles.current = true;
+    if (!attachments.length && !replyTo) return send(text);
+    submittingDraft.current = true;
     setSending(true);
     try {
-      return await send(text, attachments);
+      return await send(text, attachments, replyTo);
     } finally {
-      sendingFiles.current = false;
+      submittingDraft.current = false;
       setSending(false);
     }
   };
 
-  const eventSignatures = new Set(chat.items.flatMap((item) => item.type === 'message'
-    ? [JSON.stringify([item.at, item.message.kind, item.message.text])] : []));
-  const visibleHistory = (history?.items ?? []).filter((item) =>
-    !item.source || !eventSignatures.has(JSON.stringify([item.at, item.source, item.text])));
-  const empty = !!history && !visibleHistory.length && !chat.items.length && !historyError && !restoreError;
-  const days = new Set<string>();
-  const dated = (at: number, key: string, content: ReactNode) => {
-    const { day } = localTime(at, timezone);
-    const divider = !days.has(day);
-    days.add(day);
-    return <Fragment key={key}>{divider && <p className="day-divider"><span>{day}</span></p>}{content}</Fragment>;
-  };
+  const saved = useMemo(() => visibleHistory(history, chat.items), [history, chat.items]);
+  const empty = !!history && !saved.length && !chat.items.length && !historyError && !restoreError;
+  const welcome = empty && !overlay;
+  const timeline = useMemo(() => {
+    const days = new Set<string>();
+    const dated = (at: number, key: string, content: ReactNode) => {
+      const { day } = localTime(at, timezone);
+      const divider = !days.has(day);
+      days.add(day);
+      return <Fragment key={key}>{divider && <p className="day-divider"><span>{day}</span></p>}{content}</Fragment>;
+    };
+    return <>
+      {saved.map((item) => dated(item.at, 'history:' + item.id, <HistoryMessage item={item} timezone={timezone} />))}
+      {chat.items.map((item) => dated(item.at, item.key, <Message item={item} timezone={timezone}
+        prompt={item.type === 'prompt' ? chat.prompts[item.id] : undefined}
+        hasPendingPrompt={item.type === 'turn' && waitingTurns.has(item.id)} onOpenPrompts={openPrompts} />))}
+    </>;
+  }, [saved, chat.items, chat.prompts, timezone, waitingTurns, openPrompts]);
 
   const dragFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
   const activityLabel = pending.length > 0 ? `等你确认 ${pending.length}`
@@ -532,17 +657,18 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     ].filter(Boolean).join(' · ')
     : runningTasks > 0 ? `${runningTasks} 项任务运行中` : '整理记忆中';
 
-  return <LocalFileContext value={onLocalFile}><div className={'chat-surface' + (docked ? ' has-rail' : overlay ? ' has-overlay' : '')}
+  return <LocalFileContext value={onLocalFile}><ReplyActions value={replies}><div className={'chat-surface' +
+    (docked ? ' has-rail' : overlay ? ' has-overlay' : '') + (welcome ? ' welcome' : '')}
     onDragEnter={(event) => {
       if (!dragFiles(event)) return;
       event.preventDefault();
       dragDepth.current++;
-      if (history && !sendingFiles.current) setDropping(true);
+      if (history && !sending && !submittingDraft.current) setDropping(true);
     }}
     onDragOver={(event) => {
       if (!dragFiles(event)) return;
       event.preventDefault();
-      event.dataTransfer.dropEffect = history && !sendingFiles.current ? 'copy' : 'none';
+      event.dataTransfer.dropEffect = history && !sending && !submittingDraft.current ? 'copy' : 'none';
     }}
     onDragLeave={() => {
       dragDepth.current = Math.max(0, dragDepth.current - 1);
@@ -553,14 +679,24 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
       event.preventDefault();
       dragDepth.current = 0;
       setDropping(false);
-      if (history && !sendingFiles.current) void files.receive(incomingFiles(event.dataTransfer, api.pathForFile, false));
+      if (history && !sending && !submittingDraft.current) void files.receive(incomingFiles(event.dataTransfer, api.pathForFile, false));
     }}>
     <header className="chat-topbar">
       {menuButton}
+      <div className="chat-title">
+        <PresenceMark small state={presence} /><strong>Cortana</strong>
+        {presenceLabel && <span className="presence-status" data-presence={presence}>{presenceLabel}</span>}
+      </div>
+      <div className="chat-tools">
+        {onSearch && <button className="button quiet icon-button" type="button" aria-label="搜索记录"
+          title="搜索记录 · ⌘F" aria-keyshortcuts="Meta+F" onClick={onSearch}><Icon name="search" /></button>}
+        {menuButton && <button className="button quiet tasks-shortcut" type="button" title="任务 · ⌘2"
+          aria-label="查看任务列表" onClick={() => onTasks()}><Icon name="tasks" /><span>任务</span></button>}
+      </div>
       {hasActivity && !railOpen && <div className="chat-topbar-activity">
         <button type="button" className={'button activity-pill' + (pending.length ? ' warning' : '')}
           ref={activityToggle} aria-label="展开右侧活动栏" aria-description={activityLabel} aria-expanded={false}
-          onClick={() => setRailOverride(true)}><Icon name="panelRight" />{activityLabel}</button>
+          title={activityLabel} onClick={() => setRailOverride(true)}><Icon name="panelRight" /><span>{activityLabel}</span></button>
         {canStop && <StopRepliesButton compact stopping={stopping} onStop={onStopAll} />}
       </div>}
     </header>
@@ -585,19 +721,22 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
       </button>}
       {!history && !historyError && <p className="empty-state" role="status">载入对话…</p>}
       {empty && <header className="chat-empty">
-        <PresenceMark /><h2>我在。</h2><p>想聊些什么？</p>
+        <PresenceMark /><h2>今天想做点什么？</h2>
       </header>}
       {historyError && <div className="actions"><ErrorLine>{historyError}</ErrorLine>
         <button className="button" onClick={() => void loadHistory()}>重新载入记录</button></div>}
       <ErrorLine>{restoreError}</ErrorLine>
-      {visibleHistory.map((item) => dated(item.at, 'history:' + item.id, <HistoryMessage item={item} timezone={timezone} />))}
-      {chat.items.map((item) => dated(item.at, item.key, <Message item={item} timezone={timezone}
-        prompt={item.type === 'prompt' ? chat.prompts[item.id] : undefined}
-        hasPendingPrompt={item.type === 'turn' && waitingTurns.has(item.id)} onOpenPrompts={openPrompts} />))}
+      {timeline}
     </section>
     <footer className="chat-bottom">
-      {showJump && <button className="button jump-latest" onClick={scrollToEnd}>回到底部<Icon name="down" /></button>}
-      <Composer busy={busy} disabled={!history} sending={sending} files={files} onSend={submit} />
+      {locating ? <button className="button jump-latest" aria-label="取消定位原消息" onClick={() => setLocating(undefined)}>
+        正在定位…<Icon name="close" />
+      </button> : showJump && <button className="button jump-latest" onClick={scrollToEnd}>回到底部<Icon name="down" /></button>}
+      <Composer busy={busy} disabled={!history} value={draft} box={box} onSend={submit} />
+      {welcome && !draft.text && !files.drafts.length && <TaskStarters onChoose={(text) => {
+        draft.setText(text);
+        box.current?.focus();
+      }} />}
     </footer>
     <ActivityRail open={railOpen} pending={pending} promptsRef={promptsRef} answer={answer} answering={answering}
       replies={{ runningTurns, queuedOwners, queuedCount, owners, waitingTurns }} runningTasks={runningTasks} organizingMemory={organizingMemory}
@@ -605,5 +744,5 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
       onTasks={onTasks} onMemory={onMemory} onCollapse={() => closeRail()}
       timezone={timezone} tasksState={tasksState} tasksError={tasksError} refreshTasks={refreshTasks} />
     {dropping && <div className="attachment-drop" role="status"><Icon name="paperclip" />释放以添加附件</div>}
-  </div></LocalFileContext>;
+  </div></ReplyActions></LocalFileContext>;
 }

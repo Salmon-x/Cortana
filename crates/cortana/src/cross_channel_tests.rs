@@ -12857,6 +12857,19 @@ async fn r6_pending_prefix_invariant_across_strip_absorption_fallback_and_stop()
 /// `interjected` continue working normally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r7_stale_turn_stop_never_aborts_handed_off_turn() {
+    // The receipt reaction precedes routing. Do not release a held model step
+    // or cancel its turn until the incoming Telegram message has actually queued.
+    async fn wait_for_telegram_queue(h: &Harness) {
+        let channel = format!("telegram:{USER}");
+        time::timeout(TIMEOUT, async {
+            while h.server.app.hub.activity(&h.server.app, &channel)["queued"] == 0 {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected a queued Telegram follow-up");
+    }
+
     let temp = Temp::new();
     let updates: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
     let next_msg_id = Arc::new(AtomicI64::new(7700));
@@ -13015,6 +13028,7 @@ async fn r7_stale_turn_stop_never_aborts_handed_off_turn() {
         c.body["chat_id"] == json!(USER) && c.body["message_id"] == json!(t1_mid)
     })
     .await;
+    wait_for_telegram_queue(&h).await;
     // Release D1 step 1 -> step 2 absorbs T1 and hands off to Telegram (emits turn_finished(d1)).
     step_release.notify_one();
     let d1_fin = h
@@ -13078,6 +13092,7 @@ async fn r7_stale_turn_stop_never_aborts_handed_off_turn() {
         c.body["chat_id"] == json!(USER) && c.body["message_id"] == json!(t2_mid)
     })
     .await;
+    wait_for_telegram_queue(&h).await;
     step_release.notify_one();
     h.find(|f| f["event"] == "turn_finished" && f["turn"] == "h1")
         .await;
@@ -13108,6 +13123,7 @@ async fn r7_stale_turn_stop_never_aborts_handed_off_turn() {
         c.body["chat_id"] == json!(USER) && c.body["message_id"] == json!(t_rescue_mid)
     })
     .await;
+    wait_for_telegram_queue(&h).await;
 
     // Delayed Desktop stop(turn="h1") MUST NOT abort h2 OR cancel h2's open Desktop approval card!
     let stale_h1 = h.result("stop", Some(json!({"turn": "h1"}))).await;
@@ -13185,6 +13201,7 @@ async fn r7_stale_turn_stop_never_aborts_handed_off_turn() {
         c.body["chat_id"] == json!(USER) && c.body["message_id"] == json!(t4_mid)
     })
     .await;
+    wait_for_telegram_queue(&h).await;
     let prev_tg_sends = api.records("sendMessage").len();
     let tg_stop_mid = next_tg_msg.fetch_add(1, Ordering::SeqCst);
     updates.lock().unwrap().push_back(tg_update_msg(

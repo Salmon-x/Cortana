@@ -562,6 +562,9 @@ async fn desktop_restart_replays_pending_interjections_and_inbox_in_order() {
     let (mut gui, _) = Gui::start(&temp, model, false).await;
     gui.send("original", "Start the check").await;
     gui.event("reasoning").await;
+    let original = gui.event("message_saved").await["history_id"]
+        .as_u64()
+        .unwrap();
     gui.send("first", "Check the first report").await;
     gui.send("command", "/mcp").await;
     let attachment = temp.0.join("second-report.txt");
@@ -571,6 +574,7 @@ async fn desktop_restart_replays_pending_interjections_and_inbox_in_order() {
         Some(json!({
             "message_id": "second",
             "text": "Check the second report",
+            "reply_to": original,
             "attachments": [{"path": attachment}],
         })),
     )
@@ -585,6 +589,7 @@ async fn desktop_restart_replays_pending_interjections_and_inbox_in_order() {
     assert_eq!(items[1]["kind"]["text"], "Check the first report");
     assert_eq!(items[2]["kind"]["type"], "queued");
     assert_eq!(items[2]["kind"]["caption"], "Check the second report");
+    assert_eq!(items[2]["reply_to"]["message_id"], original);
     assert_eq!(
         items[2]["kind"]["attachments"][0]["name"],
         "second-report.txt"
@@ -626,7 +631,10 @@ async fn desktop_restart_replays_pending_interjections_and_inbox_in_order() {
     assert!(history["items"].as_array().unwrap().iter().any(|item| {
         item["text"] == "Check the second report"
             && item["attachments"][0]["name"] == "second-report.txt"
+            && item["reply_to"]["id"] == original
     }));
+    assert!(model.requests.lock().unwrap()[2].messages.iter().any(|message|
+        matches!(message, Message::User(text) if text.contains("> Start the check") && text.contains("Check the second report"))));
     gui.close().await;
 }
 
@@ -805,7 +813,7 @@ async fn ready_status_and_request_validation() {
     assert_eq!(
         ready["features"],
         json!({
-            "claude_code": false, "files": "auto", "shell": null, "mcp": false, "sleep_idle_minutes": 0,
+            "claude_code": false, "files": "auto", "shell": null, "mcp": false, "sleep_idle_minutes": 0, "reply_to":true,
         })
     );
     ready.as_object_mut().unwrap().remove("event");
@@ -882,6 +890,283 @@ async fn ready_status_and_request_validation() {
         gui.response(id).await["error"],
         "Invalid request: method must be a string"
     );
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_reply_routes_exact_history_id_and_replays_a_relation_not_quote_text() {
+    let temp = Temp::new();
+    let model = Script::new([
+        Step::Reply("相同回复"),
+        Step::Reply("相同回复"),
+        Step::Reply("继续第一件事"),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    for id in ["first", "other"] {
+        gui.send(id, &format!("subject {id}")).await;
+        gui.event("turn_finished").await;
+    }
+    let history = gui.result("history", None).await;
+    let entries = history["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 4);
+    let owner = entries[0]["id"].as_u64().unwrap();
+    let first = entries[1]["id"].as_u64().unwrap();
+    assert_eq!(entries[3]["text"], entries[1]["text"]);
+    for (role, seq) in [("owner", owner), ("cortana", first)] {
+        let frame = gui
+            .find(|frame| {
+                frame["event"] == "message_saved"
+                    && frame["role"] == role
+                    && frame["message_id"] == "first"
+            })
+            .await;
+        assert_eq!(frame["history_id"], seq);
+    }
+    let before = gui.judge.requests.lock().unwrap().len();
+    let send = json!({"message_id":"follow-up", "text":"就这条", "reply_to":first});
+    gui.result("send", Some(send.clone())).await;
+    assert_eq!(gui.event("turn_finished").await["text"], "继续第一件事");
+    assert_eq!(gui.judge.requests.lock().unwrap().len(), before);
+    {
+        let reqs = model.requests.lock().unwrap();
+        let messages = &reqs[2].messages;
+        assert!(matches!(&messages[0], Message::User(text) if text == "subject first"));
+        assert!(
+            matches!(&messages[1], Message::Assistant(msg) if msg.content == format!("[desktop_msg_id: {first}]\n相同回复"))
+        );
+        assert!(matches!(messages.last().unwrap(), Message::User(text)
+            if text.contains(&format!("Reply to Cortana's message [desktop_msg_id: {first}]"))
+                && text.contains("> 相同回复") && text.ends_with("\n\n就这条")));
+    }
+    gui.result("send", Some(send)).await;
+    gui.close().await;
+
+    let again = Script::new([Step::Reply("已找到第一条提问")]);
+    let (mut gui, _) = Gui::start(&temp, again.clone(), false).await;
+    let page = gui.result("history", Some(json!({"limit":2}))).await;
+    let message = &page["items"][0];
+    assert_eq!(message["text"], "就这条");
+    assert_eq!(
+        message["reply_to"],
+        json!({"id":first,"role":"cortana","text":"相同回复"})
+    );
+    assert!(message.get("entry_id").is_none());
+    assert!(page["items"][1].get("reply_to").is_none());
+    gui.result(
+        "send",
+        Some(json!({"message_id":"back","text":"最初的提问", "reply_to":owner})),
+    )
+    .await;
+    gui.event("turn_finished").await;
+    {
+        let requests = again.requests.lock().unwrap();
+        let messages = &requests[0].messages;
+        assert!(
+            matches!(&messages[0], Message::User(text) if text == &format!("[desktop_msg_id: {owner}]\nsubject first"))
+        );
+        assert!(matches!(messages.last().unwrap(), Message::User(text)
+            if text.contains("an earlier user message") && text.contains("> subject first")));
+    }
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_reply_rejects_hidden_unknown_and_forged_targets_before_submission() {
+    let temp = Temp::new();
+    let model = Script::new([Step::Reply("visible")]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    gui.send("first", "start").await;
+    gui.event("turn_finished").await;
+    let history = gui.result("history", None).await;
+    let visible = history["items"][1]["id"].as_u64().unwrap();
+    let tape = gui.server.app.agent.tape(DESKTOP_TAPE);
+    for (name, entry) in [
+        (
+            DESKTOP_TAPE,
+            tape.event("hidden", json!("hidden")).await.unwrap(),
+        ),
+        (
+            DESKTOP_TAPE,
+            tape.append(
+                EntryKind::Message(Message::User("hidden".into())),
+                json!({"channel":"telegram:7"}),
+            )
+            .await
+            .unwrap(),
+        ),
+        (
+            "cli",
+            gui.server
+                .app
+                .agent
+                .tape("cli")
+                .append(
+                    EntryKind::Message(Message::User("hidden".into())),
+                    Value::Null,
+                )
+                .await
+                .unwrap(),
+        ),
+    ] {
+        let seq = gui
+            .server
+            .store
+            .entry_sequence(name, entry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let response = gui
+            .request(
+                "send",
+                Some(json!({"message_id":"invalid","text":"test","reply_to":seq})),
+            )
+            .await;
+        assert!(response["error"].as_str().unwrap().contains("原消息"));
+    }
+    for invalid in [
+        json!(0),
+        json!(-1),
+        json!(999999),
+        json!({"id":visible,"text":"forged"}),
+    ] {
+        let response = gui
+            .request(
+                "send",
+                Some(json!({"message_id":"invalid","text":"test","reply_to":invalid})),
+            )
+            .await;
+        assert!(response.get("error").is_some());
+    }
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(gui.result("history", None).await, history);
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_reply_uses_the_specific_delivered_task_occurrence() {
+    let temp = Temp::new();
+    let model = Script::new([Step::Reply("开始检查"), Step::Reply("已确认所选结果")]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    gui.send("start", "每天检查备份").await;
+    gui.event("turn_finished").await;
+    let tape = gui.server.app.agent.tape(DESKTOP_TAPE);
+    let task = gui.server.app.agent.tape(cortana_live::task_tape(91));
+    let mut ids = Vec::new();
+    for channel in [DESKTOP_TAPE, DESKTOP_TAPE, "telegram:1"] {
+        let text = "[Task #91] 已备份";
+        let reply = task.event("task_reply", json!(text)).await.unwrap();
+        let entry = tape.append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {content:text.into(), ..Default::default()})),
+            json!({"channel":DESKTOP_TAPE,"source":"task","task_id":91,"task_reply_id":reply.id}),
+        ).await.unwrap();
+        task.append(
+            EntryKind::Event {
+                name: "task_delivered".into(),
+                data: Value::Null,
+            },
+            json!({"channel":channel, "task_reply_id":reply.id}),
+        )
+        .await
+        .unwrap();
+        ids.push(
+            gui.server
+                .store
+                .entry_sequence(DESKTOP_TAPE, entry.id)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let hidden = gui
+        .request(
+            "send",
+            Some(json!({"message_id":"hidden","text":"不可见","reply_to":ids[2]})),
+        )
+        .await;
+    assert!(hidden.get("error").is_some());
+    gui.result(
+        "send",
+        Some(json!({"message_id":"visible","text":"请看这次","reply_to":ids[1]})),
+    )
+    .await;
+    gui.event("turn_finished").await;
+    let history = gui.result("history", None).await;
+    let items = history["items"].as_array().unwrap();
+    assert_eq!(items[4]["reply_to"]["id"], ids[1]);
+    {
+        let requests = model.requests.lock().unwrap();
+        let messages = &requests[1].messages;
+        assert!(
+            matches!(&messages[2],Message::Assistant(answer) if answer.content=="[Task #91] 已备份")
+        );
+        assert!(matches!(&messages[3],Message::Assistant(answer)
+            if answer.content==format!("[desktop_msg_id: {}]\n[Task #91] 已备份",ids[1])));
+    }
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_reply_interjects_into_its_run_and_targets_the_intermediate_reply_tool() {
+    let temp = Temp::new();
+    let release = Arc::new(Notify::new());
+    let model = Script::new([
+        Step::Wait(
+            release.clone(),
+            vec![call("reply", json!({"text":"先同步一条进展"}))],
+        ),
+        Step::Reply("处理完了"),
+        Step::Reply("针对中间进展的补充"),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    gui.send("start", "检查本周的工作").await;
+    gui.event("reasoning").await;
+    let owner_id = gui.event("message_saved").await["history_id"]
+        .as_u64()
+        .unwrap();
+    gui.result(
+        "send",
+        Some(json!({"message_id":"extra","text":"只看周五", "reply_to":owner_id})),
+    )
+    .await;
+    assert_eq!(gui.event("interjected").await["turn"], "start");
+    release.notify_one();
+    let progress = gui.event("message").await;
+    assert_eq!(progress["kind"], "reply");
+    let reply_id = progress["history_id"].as_u64().unwrap();
+    assert_eq!(gui.event("turn_finished").await["text"], "处理完了");
+    gui.result(
+        "send",
+        Some(json!({"message_id":"follow","text":"这条呢", "reply_to":reply_id})),
+    )
+    .await;
+    gui.event("turn_finished").await;
+    let history = gui.result("history", None).await;
+    let items = history["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["text"] == "只看周五" && item["reply_to"]["id"] == owner_id)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["text"] == "这条呢" && item["reply_to"]["text"] == "先同步一条进展")
+    );
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            matches!(requests[1].messages.last().unwrap(), Message::User(text)
+            if text.starts_with(&format!("{INTERJECTION_FRAME}[Desktop reply context."))
+                && text.contains("> 检查本周的工作") && text.ends_with("只看周五"))
+        );
+        assert!(requests[2].messages.iter().any(|message| matches!(message, Message::Tool(result)
+            if result.name == "reply" && result.content == format!("[desktop_msg_id: {reply_id}]\nSent."))));
+        assert!(
+            matches!(requests[2].messages.last().unwrap(), Message::User(text)
+            if text.contains("> 先同步一条进展") && text.ends_with("这条呢"))
+        );
+    }
     gui.close().await;
 }
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { FilePreview } from '../shared/desktop.js';
 import { relativeFileLink } from '../shared/local-files.js';
 import { api } from './api';
-import { CopyButton, Icon, Markdown, type IconName, type Notify, type OpenLocalFile } from './components';
+import { CopyButton, Icon, Markdown, useMinWidth, type IconName, type Notify, type OpenLocalFile } from './components';
 import { errorText, fileSize } from './format';
 
 type Location = { target: string; fragment?: string; basePath?: string };
@@ -22,7 +22,7 @@ function revoke(token?: string) {
 /** Keep navigation and session ownership in App, independent of the layout of the viewer. */
 export function useFileViewer() {
   const [state, setState] = useState<ViewerState | null>(null);
-  const [wide, setWide] = useState(() => window.innerWidth >= 1060);
+  const wide = useMinWidth(1060);
   const sequence = useRef(0);
   const token = useRef<string | undefined>(undefined);
 
@@ -36,14 +36,7 @@ export function useFileViewer() {
     setState(null);
   }, [release]);
 
-  useEffect(() => {
-    const resize = () => setWide(window.innerWidth >= 1060);
-    window.addEventListener('resize', resize);
-    return () => {
-      window.removeEventListener('resize', resize);
-      release();
-    };
-  }, [release]);
+  useEffect(() => release, [release]);
 
   const load = useCallback(async (location: Location, backStack: Location[], mode: ViewerState['mode'] = 'preview') => {
     release();
@@ -192,9 +185,11 @@ export function FileViewer({ viewer, canDock, notify }: {
         <button aria-pressed={mode === 'preview'} onClick={() => setMode('preview')}>预览</button>
         <button aria-pressed={mode === 'source'} onClick={() => setMode('source')}>{preview.kind === 'html' ? '源码' : '原文'}</button>
       </div>}
-      <ToolbarButton label="刷新" icon="refresh" onClick={refresh} />
-      {preview && !directory && <ToolbarButton label="用默认应用打开" icon="external" onClick={external} />}
-      {preview && <ToolbarButton label="在访达中显示" icon="folder" onClick={reveal} />}
+      <div className="toolbar-group">
+        <ToolbarButton label="刷新" icon="refresh" onClick={refresh} />
+        {preview && !directory && <ToolbarButton label="用默认应用打开" icon="external" onClick={external} />}
+        {preview && <ToolbarButton label="在访达中显示" icon="folder" onClick={reveal} />}
+      </div>
       {canDock && <ToolbarButton label={docked ? '全宽预览' : '分栏预览'} icon={docked ? 'expand' : 'panelRight'} onClick={toggleExpanded} />}
       <ToolbarButton label="关闭预览" icon="close" onClick={close} />
     </header>

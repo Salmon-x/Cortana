@@ -1,7 +1,7 @@
-import { useCallback } from 'react';
+import { useCallback, useState } from 'react';
 import type { BackendState, Preferences } from '../../shared/desktop.js';
 import { api } from '../api';
-import { Badge, CopyButton, ErrorLine, Fields, HeaderActions, Icon, useResource, type Notify } from '../components';
+import { Badge, CopyButton, ErrorLine, Fields, HeaderActions, Icon, PresenceMark, useResource, type Notify } from '../components';
 import { errorText, secondsUntil } from '../format';
 
 const loadLogs = () => api.logs();
@@ -16,7 +16,8 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
 }) {
   const loadStatus = useCallback(() => api.request('status'), []);
   const reported = useResource(loadStatus, undefined, backend.phase === 'ready');
-  const logs = useResource(loadLogs, 3500);
+  const [showLogs, setShowLogs] = useState(false);
+  const logs = useResource(loadLogs, 3500, showLogs);
   const status = backend.phase === 'ready' ? reported.data ?? backend.status : backend.status;
   const config = status?.config_path || backend.configPath;
   const action = (work: Promise<unknown>) => void work.catch((error) => notify(errorText(error), true));
@@ -29,35 +30,7 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
         <Icon name="refresh" />{restarting ? '正在重启…' : '重启后端'}
       </button>
     </HeaderActions>
-    <section className="surface settings-group">
-      <header className="row-heading card-header">
-        <span className="item-icon"><Icon name="settings" /></span>
-        <div className="grow"><h2>Cortana 后端</h2><p className="meta">{backend.pid ? `PID ${backend.pid}` : '后端进程未运行'}</p></div>
-        <Badge tone={backend.phase === 'ready' ? 'accent' : backend.phase === 'fatal' ? 'danger' : ''}>{phase}</Badge>
-      </header>
-      <ErrorLine>{backend.error || reported.error}</ErrorLine>
-      {status && <Fields rows={[
-        ['版本', status.version + ' · 协议 ' + status.protocol], ['模型', status.model], ['时区', 'UTC' + status.timezone],
-        ['Claude Code', status.features.claude_code ? '已启用' : '未启用'],
-        ['文件读写', status.features.files ? fileModes[status.features.files] : '未启用'],
-        ['Shell', status.features.shell ? shellModes[status.features.shell] : '未启用'],
-        ['MCP', status.features.mcp ? '已启用' : '未启用'],
-        ['自动整理记忆', status.features.sleep_idle_minutes ? `空闲 ${status.features.sleep_idle_minutes} 分钟后` : '已关闭'],
-      ]} />}
-    </section>
     <div className="settings-grid">
-      <section className="surface settings-group">
-        <h2>配置与数据</h2>
-        <div className="path-section"><h3>配置文件</h3><p className="path">{config}</p>
-          <div className="actions">
-            <button className="button" onClick={() => action(api.openConfig())}>打开配置文件</button>
-            <button className="button quiet" onClick={() => action(api.reveal({ kind: 'config' }))}>在访达中显示</button>
-          </div>
-        </div>
-        {status && <div className="path-section"><h3>数据目录</h3><p className="path">{status.data_dir}</p>
-          <button className="button" onClick={() => action(api.reveal({ kind: 'data' }))}>在访达中显示</button>
-        </div>}
-      </section>
       <section className="surface settings-group">
         <h2>偏好设置</h2>
         <label className="setting-row"><span>外观</span><select aria-label="外观" value={prefs.theme}
@@ -78,14 +51,43 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
           <input type="checkbox" role="switch" checked={prefs.confirmQuit}
             onChange={(event) => action(save({ confirmQuit: event.target.checked }))} /></label>
       </section>
+      <section className="surface settings-group">
+        <h2>配置与数据</h2>
+        <div className="path-section"><h3>配置文件</h3><p className="path">{config}</p>
+          <div className="actions">
+            <button className="button" onClick={() => action(api.openConfig())}>打开配置文件</button>
+            <button className="button quiet" onClick={() => action(api.reveal({ kind: 'config' }))}>在访达中显示</button>
+          </div>
+        </div>
+        {status && <div className="path-section"><h3>数据目录</h3><p className="path">{status.data_dir}</p>
+          <button className="button" onClick={() => action(api.reveal({ kind: 'data' }))}>在访达中显示</button>
+        </div>}
+      </section>
     </div>
-    <section className="surface settings-group">
-      <div className="row-heading wrap"><h2 className="grow">后端日志</h2>
+    <section className={'surface settings-group backend-details' + (backend.phase !== 'ready' || backend.error ? ' unavailable' : '')}>
+      <header className="row-heading card-header">
+        <PresenceMark state={backend.phase === 'ready' ? 'idle' : 'offline'} />
+        <div className="grow"><h2>Cortana 后端</h2><p className="meta">{backend.pid ? `PID ${backend.pid}` : '后端进程未运行'}</p></div>
+        <Badge tone={backend.phase === 'ready' ? 'accent' : backend.phase === 'fatal' ? 'danger' : ''}>{phase}</Badge>
+      </header>
+      <ErrorLine>{backend.error || reported.error}</ErrorLine>
+      {status && <Fields rows={[
+        ['版本', status.version + ' · 协议 ' + status.protocol], ['模型', status.model], ['时区', 'UTC' + status.timezone],
+        ['Claude Code', status.features.claude_code ? '已启用' : '未启用'],
+        ['文件读写', status.features.files ? fileModes[status.features.files] : '未启用'],
+        ['Shell', status.features.shell ? shellModes[status.features.shell] : '未启用'],
+        ['MCP', status.features.mcp ? '已启用' : '未启用'],
+        ['自动整理记忆', status.features.sleep_idle_minutes ? `空闲 ${status.features.sleep_idle_minutes} 分钟后` : '已关闭'],
+      ]} />}
+    </section>
+    <details className="surface settings-group backend-log" onToggle={(event) => setShowLogs(event.currentTarget.open)}>
+      <summary className="row-heading"><h2 className="grow">后端日志</h2><Icon name="down" /></summary>
+      <div className="actions">
+        {logs.data && <p className="grow path meta">{logs.data.path}</p>}
         {!!logs.data?.lines.length && <CopyButton text={logs.data.lines.join('\n')} label="复制日志" />}
         <button className="button quiet" onClick={() => void logs.refresh()} disabled={logs.loading}><Icon name="refresh" /> 刷新</button></div>
-      {logs.data && <p className="path meta">{logs.data.path}</p>}
       <ErrorLine>{logs.error}</ErrorLine>
-      <pre className="log-tail">{logs.data?.lines.join('\n') || '暂无日志'}</pre>
-    </section>
+      <pre className="log-tail">{logs.data?.lines.join('\n') || (logs.loading ? '正在读取…' : '暂无日志')}</pre>
+    </details>
   </section>;
 }

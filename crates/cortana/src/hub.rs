@@ -176,6 +176,7 @@ pub(super) struct Submission {
     pub attachments: Vec<Attachment>,
     pub hint: RouteHint,
     pub external: Option<External>,
+    pub desktop_reply: Option<ReplyTo>,
 }
 
 pub(super) struct External {
@@ -193,6 +194,7 @@ impl Submission {
             attachments: Vec::new(),
             hint,
             external: None,
+            desktop_reply: None,
         }
     }
 }
@@ -682,6 +684,7 @@ impl Hub {
             attachments,
             hint,
             external,
+            desktop_reply,
         } = submission;
         let tg_message_id = external.as_ref().map(|external| external.message_id);
         let trigger_seq = external.as_ref().map_or(0, |external| external.owner_seq);
@@ -766,7 +769,8 @@ impl Hub {
             // Resolve any Telegram quoted message against the active routing space.
             let mut reply_to = quoted
                 .as_ref()
-                .map(|quote| ReplyTo::new(&scope.channel, quote));
+                .map(|quote| ReplyTo::new(&scope.channel, quote))
+                .or_else(|| desktop_reply.clone());
             let mut original_tg_message_id = None;
             let mut quoted_clarification_id: Option<String> = None;
             let resolved_hint = if !command

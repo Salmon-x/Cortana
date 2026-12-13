@@ -57,7 +57,7 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.equal(ready.data_dir, fixture.data);
   assert.equal(ready.tape, 'desktop');
   assert.equal(ready.timezone, '+08:00');
-  assert.deepEqual(ready.features, { shell: 'ask', files: 'auto', claude_code: false, mcp: false, sleep_idle_minutes: 0 });
+  assert.deepEqual(ready.features, { reply_to: true, shell: 'ask', files: 'auto', claude_code: false, mcp: false, sleep_idle_minutes: 0 });
   assert.ok(channels.channels.some(({ name }) => name === 'desktop'));
   const { channels: summaries, ...status } = await backend.request('status');
   assert.deepEqual(status, ready);
@@ -105,9 +105,15 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.match(allowed.output, /exit code: 0\nstdout:\ncortana-e2e\b/);
   assert.equal((await finished('allow')).text, `命令输出：${turns.commandOutput}`);
   assert.deepEqual(steps('allow').map(({ event, step, compacted, status }) => [event, step, compacted, status]), [
-    ['step_started', 1, undefined, undefined], ['step_finished', 1, undefined, 'done'],
+    ['step_started', 1, undefined, undefined], ['step_updated', 1, undefined, undefined],
+    ['step_finished', 1, undefined, 'done'],
     ['step_started', 2, true, undefined], ['step_finished', 2, undefined, 'done'],
   ]);
+
+  const metrics = steps('allow')[1];
+  assert.ok(events.indexOf(metrics) < events.indexOf(startedTool));
+  assert.ok(Number.isInteger(metrics.llm_duration_ms));
+  assert.deepEqual(metrics.usage, { input_tokens: 85, output_tokens: 15 });
 
   await send('deny', turns.deny);
   const deny = await event('prompt', (frame) => frame.prompt_id !== allow.prompt_id);

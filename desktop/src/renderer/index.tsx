@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api } from './api';
 import { channelNeedsAttention } from './channels';
-import { Badge, ErrorLine, Icon, LocalFileContext, PresenceMark, useClock, type IconName, type Notify } from './components';
+import { Badge, ErrorLine, Icon, LocalFileContext, PresenceMark, useClock, useMinWidth, type Notify } from './components';
+import { promptKey } from './conversation';
 import { FileViewer, useFileViewer } from './file-viewer';
+import { GlassFilters } from './glass';
+import { FeatureMenu, Sidebar, presenceLabels, views, type Presence, type View } from './navigation';
 import { errorText, secondsUntil } from './format';
 import { ChannelsScreen } from './screens/channels';
 import { ChatScreen } from './screens/chat';
@@ -15,100 +18,20 @@ import { ClaudeScreen, TasksScreen } from './screens/work';
 import { runningTaskCount } from './tasks';
 import { useDesktop } from './use-desktop';
 import './styles.css';
+import './material.css';
 
 const root = document.getElementById('root')!;
 root.className = 'app-shell';
-
-const views = [
-  { key: 'chat', label: '对话', icon: 'chat' },
-  { key: 'tasks', label: '任务', icon: 'tasks' },
-  { key: 'claude', label: 'Claude Code', icon: 'code' },
-  { key: 'memory', label: '记忆', icon: 'memory' },
-  { key: 'records', label: '记录', icon: 'records' },
-  { key: 'mcp', label: 'MCP', icon: 'mcp' },
-  { key: 'channels', label: '通道', icon: 'channels' },
-  { key: 'settings', label: '设置', icon: 'settings' },
-] as const satisfies readonly { key: string; label: string; icon: IconName }[];
-
-type View = typeof views[number]['key'];
-const presenceLabels = {
-  idle: '在线', busy: '正在思考…', prompt: '等你确认', sleeping: '正在整理记忆…',
-  starting: '正在启动…', working: '正在执行任务…', stopping: '正在停止…', offline: '已断开',
-};
-type Presence = keyof typeof presenceLabels;
-
-function FeatureMenu({ id, view, presence, pending, runningTasks, channelAlerts, trigger, onClose, navigate }: {
-  id: string; view: View; presence: Presence; pending: number; runningTasks: number; channelAlerts: number;
-  trigger: RefObject<HTMLButtonElement | null>; onClose: () => void; navigate: (view: View) => void;
-}) {
-  const menu = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const active = menu.current?.querySelector<HTMLButtonElement>('.menu-item[aria-current="page"]');
-    (active ?? menu.current?.querySelector<HTMLButtonElement>('.menu-item'))?.focus();
-  }, []);
-  useEffect(() => {
-    const outside = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Node && !menu.current?.contains(target) && !trigger.current?.contains(target)) onClose();
-    };
-    document.addEventListener('pointerdown', outside);
-    return () => document.removeEventListener('pointerdown', outside);
-  }, [trigger, onClose]);
-
-  const moveFocus = (event: ReactKeyboardEvent<HTMLElement>) => {
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('.menu-item'));
-    const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    const last = buttons.length - 1;
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
-      : event.key === 'ArrowDown' ? (current + 1) % buttons.length : current <= 0 ? last : current - 1;
-    event.preventDefault();
-    buttons[next]?.focus();
-  };
-
-  const item = (key: View, count = 0, tone?: 'warning' | 'accent' | 'danger', description?: string) => {
-    const index = views.findIndex((entry) => entry.key === key);
-    const { label, icon } = views[index];
-    return <button type="button" className="menu-item" aria-current={view === key ? 'page' : undefined}
-      aria-label={label} aria-description={count ? description : undefined}
-      aria-keyshortcuts={`Meta+${index + 1}${key === 'settings' ? ' Meta+,' : ''}`}
-      onClick={() => {
-        if (view === key) trigger.current?.focus();
-        navigate(key);
-      }}>
-      <Icon name={icon} /><span>{label}</span>
-      {count > 0 && <span className={`nav-badge ${tone}`} aria-hidden="true">{count}</span>}
-      <kbd>{key === 'settings' ? '⌘, / ⌘8' : '⌘' + (index + 1)}</kbd>
-    </button>;
-  };
-
-  return <div className="feature-menu" id={id} ref={menu}>
-    <header className="menu-identity">
-      <PresenceMark small state={presence} /><strong>Cortana</strong>
-      <span className="presence-status" role="status" data-presence={presence}>{presenceLabels[presence]}</span>
-    </header>
-    <nav className="menu-nav" aria-label="功能导航" onKeyDown={moveFocus}>
-      {item('chat', pending, 'warning', `${pending} 项待确认`)}
-      <p className="nav-group-label">工作</p>
-      {item('tasks', runningTasks, 'accent', `${runningTasks} 项任务运行中`)}
-      {item('claude')}
-      <p className="nav-group-label">知识</p>
-      {item('memory')}
-      {item('records')}
-      <p className="nav-group-label">连接</p>
-      {item('mcp')}
-      {item('channels', channelAlerts, 'danger', `${channelAlerts} 个通道异常`)}
-      <hr />
-      {item('settings')}
-    </nav>
-  </div>;
-}
 
 function App() {
   const desktop = useDesktop();
   const { backend, prefs, chat, send, stop, target, channels, channelError, refreshChannels, loginItemAvailable } = desktop;
   const [view, setView] = useState<View>('chat');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [taskFocus, setTaskFocus] = useState<number>();
+  const [collapsed, setCollapsed] = useState(false);
+  const wide = useMinWidth(1080);
+  const recordSearch = useRef<HTMLInputElement>(null);
   const menuId = useId();
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const [headerActions, setHeaderActions] = useState<HTMLDivElement | null>(null);
@@ -117,7 +40,14 @@ function App() {
   const [restarting, setRestarting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [sleep, setSleep] = useState({ pending: false, summary: null as string | null, error: '' });
-  const pending = Object.values(chat.prompts).filter((prompt) => prompt.open).length;
+  const { pending, approvals } = useMemo(() => {
+    const open = Object.values(chat.prompts).filter((prompt) => prompt.open);
+    const approvals = new Map<number, string>();
+    for (const { source, prompt_id } of open) {
+      if (source && 'task' in source && !approvals.has(source.task)) approvals.set(source.task, prompt_id);
+    }
+    return { pending: open.length, approvals };
+  }, [chat.prompts]);
   const channelAlerts = channels?.channels.filter(channelNeedsAttention).length ?? 0;
   const retryAt = backend?.retryAt ?? null;
   const now = useClock(retryAt !== null);
@@ -137,6 +67,9 @@ function App() {
   const viewerOpen = !!viewer.state;
   const canDock = viewer.wide && ready && view === 'chat';
   const fileViewerDocked = viewerOpen && canDock && !viewer.state?.expanded;
+
+  const sidebarAvailable = wide && !fileViewerDocked && ready;
+  const sidebar = sidebarAvailable && !collapsed;
 
   const notify: Notify = useCallback((text, error = false) => {
     window.clearTimeout(toastTimer.current);
@@ -188,11 +121,17 @@ function App() {
     setMenuOpen(false);
     if (restoreFocus) menuTrigger.current?.focus();
   }, []);
-  const navigate = useCallback((next: View) => {
+  const navigate = useCallback((next: View, task?: number) => {
     closeViewer();
     setMenuOpen(false);
+    setTaskFocus(task);
     setView(next);
   }, [closeViewer]);
+  const searchRecords = useCallback(() => {
+    navigate('records');
+    recordSearch.current?.focus();
+    recordSearch.current?.select();
+  }, [navigate]);
   useEffect(() => { if (target) navigate('chat'); }, [target, navigate]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
@@ -213,7 +152,14 @@ function App() {
       }
       if (!event.metaKey || event.shiftKey || event.altKey || event.ctrlKey) return;
       const index = /^[1-8]$/.test(event.key) ? Number(event.key) - 1 : -1;
-      if (event.key.toLowerCase() === 'k') {
+      if (event.key.toLowerCase() === 'f' && ready && !viewerOpen && (view === 'chat' || view === 'records')) {
+        event.preventDefault();
+        searchRecords();
+      } else if (event.key === '\\' && sidebarAvailable && !viewerOpen) {
+        event.preventDefault();
+        closeMenu();
+        setCollapsed((value) => !value);
+      } else if (event.key.toLowerCase() === 'k') {
         event.preventDefault();
         if (menuOpen) closeMenu(true);
         else setMenuOpen(true);
@@ -227,28 +173,57 @@ function App() {
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [canStop, closeMenu, closeViewer, fileViewerDocked, menuOpen, navigate, requestStop, view, viewerOpen]);
+  }, [canStop, closeMenu, closeViewer, fileViewerDocked, menuOpen, navigate, requestStop, view, viewerOpen, ready, searchRecords, sidebarAvailable]);
 
+  const composeTask = (text: string) => {
+    const { draft } = desktop;
+    if (draft.text || draft.replyTo || draft.files.drafts.length || draft.files.importing || draft.sending) {
+      notify('已保留未发送的消息，可在对话中继续编辑。');
+    } else {
+      draft.setText(text);
+      desktop.readingPosition.current = null;
+    }
+    navigate('chat');
+  };
   const command = (text: string) => {
+    desktop.readingPosition.current = null;
     navigate('chat');
     void send(text);
   };
   const openConfig = () => void api.openConfig().catch((error) => notify(errorText(error), true));
 
-  const menuButton = <button type="button" className="button quiet icon-button menu-trigger" ref={menuTrigger}
-    aria-label="功能菜单" aria-haspopup="true" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
-    aria-keyshortcuts="Meta+K" aria-description={channelAlerts ? `${channelAlerts} 个通道异常` : undefined}
-    title="功能菜单 · ⌘K" onClick={() => setMenuOpen(!menuOpen)}>
-    <Icon name="menu" />{channelAlerts > 0 && <span className="menu-alert" aria-hidden="true" />}
-  </button>;
+  const links = { view, pending, runningTasks, channelAlerts, navigate };
+  const controls = <>
+    <button type="button" className="button quiet icon-button menu-trigger" ref={menuTrigger}
+      aria-label="功能菜单" aria-haspopup="true" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
+      aria-keyshortcuts="Meta+K" aria-description={channelAlerts ? `${channelAlerts} 个通道异常` : undefined}
+      title="功能菜单 · ⌘K" onClick={() => setMenuOpen(!menuOpen)}>
+      <Icon name="menu" />{channelAlerts > 0 && <span className="menu-alert" aria-hidden="true" />}
+    </button>
+    {sidebarAvailable && <button className="button quiet icon-button sidebar-toggle" aria-expanded={sidebar}
+      title={sidebar ? '收起侧栏 · ⌘\\' : '展开侧栏 · ⌘\\'} aria-label={sidebar ? '收起侧栏' : '展开侧栏'}
+      aria-keyshortcuts="Meta+Backslash" onClick={() => setCollapsed(!collapsed)}><Icon name="panelLeft" /></button>}
+  </>;
+  const menuGroup = <div className="toolbar-group">{controls}</div>;
+  const menuButton = sidebar ? null : menuGroup;
 
-  return <main className={'workspace' + (fileViewerDocked ? ' has-docked-viewer' : '')}>
+  return <main className={'workspace' + (fileViewerDocked ? ' has-docked-viewer' : '') + (sidebar ? ' has-sidebar' : '')}
+    onScrollCapture={(event) => {
+      const node = event.target;
+      if (node instanceof HTMLElement && node.matches('.pane-scroll, .chat-scroll, .activity-body, .file-viewer')) {
+        node.toggleAttribute('data-scrolled', node.scrollTop > 0);
+      }
+    }}>
+    {sidebar && <Sidebar {...links} controls={menuGroup} chat={chat} timezone={timezone} features={backend.status?.features}
+      onJump={(key) => desktop.setTarget({ key })} />}
     {phase === 'stopping' ? null : connecting ? <header className="chat-topbar">{menuButton}</header> : view !== 'chat' && <header className="view-header">
-      {menuButton}
-      <button type="button" className="button quiet back-button" aria-label="返回对话" aria-keyshortcuts="Meta+1"
-        aria-description={pending ? `${pending} 项待确认` : undefined} onClick={() => navigate('chat')}>
-        <Icon name="back" />对话{pending > 0 && <Badge tone="warning">{pending}</Badge>}
-      </button>
+      <div className="toolbar-group">
+        {!sidebar && controls}
+        <button type="button" className="button quiet back-button" aria-label="返回对话" title="返回对话 · ⌘1" aria-keyshortcuts="Meta+1"
+          aria-description={pending ? `${pending} 项待确认` : undefined} onClick={() => navigate('chat')}>
+          <Icon name="back" />{pending > 0 && <Badge tone="warning">{pending}</Badge>}
+        </button>
+      </div>
       <h1>{views.find(({ key }) => key === view)?.label}</h1>
       <div className="header-actions" ref={setHeaderActions} />
     </header>}
@@ -273,25 +248,27 @@ function App() {
             </div>
           </>}
         </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuButton}
+          presence={presence} presenceLabel={presenceLabels[presence]} onSearch={searchRecords}
           onLocalFile={viewer.open} fileViewerDocked={fileViewerDocked}
           featureMenuOpen={menuOpen} sleepPending={sleep.pending} canStop={canStop} stopping={stopping}
           onStopAll={() => void requestStop()} onStopTurn={(turn) => void stop({ turn }).catch((error) => notify(errorText(error), true))}
-          onTasks={() => navigate('tasks')} onMemory={() => navigate('memory')} />
+          onTasks={(id) => navigate('tasks', id)} onMemory={() => navigate('memory')} />
           : view === 'tasks' ? <LocalFileContext value={viewer.open}><TasksScreen timezone={timezone} notify={notify} actions={headerActions}
             tasksState={desktop.tasksState} tasksError={desktop.tasksError} tasksLoading={desktop.tasksLoading}
+            taskFocus={taskFocus} approvals={approvals} onReview={(id) => desktop.setTarget({ key: promptKey(id) })}
+            onCompose={composeTask}
             refreshTasks={desktop.refreshTasks} ready={ready} /></LocalFileContext>
             : view === 'claude' ? <ClaudeScreen notify={notify} actions={headerActions} />
               : view === 'memory' ? <MemoryScreen sleeping={sleeping} sleep={{ ...sleep, run: () => void runSleep() }}
                 notify={notify} actions={headerActions} />
-                : view === 'records' ? <RecordsScreen timezone={timezone} actions={headerActions} onLocalFile={viewer.open} />
+                : view === 'records' ? <RecordsScreen searchRef={recordSearch} timezone={timezone} actions={headerActions} onLocalFile={viewer.open} />
                   : view === 'mcp' ? <McpScreen command={command} notify={notify} actions={headerActions} />
                     : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={!!backend?.proxyConfigured}
                       timezone={timezone} refresh={refreshChannels} actions={headerActions} />}
     {viewerOpen && <FileViewer viewer={viewer} canDock={canDock} notify={notify} />}
-    {menuOpen && <FeatureMenu id={menuId} view={view} presence={presence} pending={pending} runningTasks={runningTasks}
-      channelAlerts={channelAlerts} trigger={menuTrigger} onClose={closeMenu} navigate={navigate} />}
+    {menuOpen && <FeatureMenu {...links} id={menuId} presence={presence} trigger={menuTrigger} onClose={closeMenu} />}
     {toast && <p className={'toast' + (toast.error ? ' error' : '')} role={toast.error ? 'alert' : 'status'}>{toast.text}</p>}
   </main>;
 }
 
-createRoot(root).render(<App />);
+createRoot(root).render(<><GlassFilters /><App /></>);

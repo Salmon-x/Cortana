@@ -19,7 +19,7 @@ function OpenPromptCard({ prompt, answer, disabled }: {
       if ('text' in value) setText('');
     }).catch((reason) => setError(errorText(reason)));
   };
-  return <article className="prompt-card" aria-label="待确认请求" aria-busy={disabled}>
+  return <article className="prompt-card" id={'approval:' + prompt.prompt_id} tabIndex={-1} aria-label="待确认请求" aria-busy={disabled}>
     {prompt.source && 'task' in prompt.source && <Badge tone="warning">任务 #{prompt.source.task}</Badge>}
     <PromptHtml html={prompt.html} />
     {prompt.buttons.map((row, index) => <div className="actions prompt-options" key={index}>
@@ -65,7 +65,7 @@ export function ActivityRail({ open, pending, promptsRef, answer, answering, rep
     owners: ReadonlyMap<string, Owner>; waitingTurns: ReadonlySet<string> };
   runningTasks: number; organizingMemory: boolean; canStop: boolean; stopping: boolean;
   onStopAll: () => void; onStopTurn: (turn: string) => void; onJump: (id: string) => void;
-  onTasks: () => void; onMemory: () => void; onCollapse: () => void;
+  onTasks: (task?: number) => void; onMemory: () => void; onCollapse: () => void;
   timezone?: string; tasksState?: TasksState; tasksError?: string; refreshTasks?: () => Promise<unknown>;
 }) {
   const { runningTurns, queuedOwners, queuedCount, owners, waitingTurns } = replies;
@@ -145,24 +145,27 @@ export function ActivityRail({ open, pending, promptsRef, answer, answering, rep
       </section>}
       {runningTasks > 0 && <section className="activity-section" aria-label="后台任务">
         <header className="activity-section-head">
-          <div className="grow"><h3>后台任务</h3>{activeTasks.length === 0 && <p className="meta">{runningTasks} 项任务运行中</p>}</div>
-          <button type="button" className="button quiet activity-link" onClick={onTasks}>查看任务</button>
+          <div className="grow"><h3>后台任务{activeTasks.length > 0 && <span> {activeTasks.length}</span>}</h3>{activeTasks.length === 0 && <p className="meta">{runningTasks} 项任务运行中</p>}</div>
+          <button type="button" className="button quiet activity-link" onClick={() => onTasks()}>查看任务</button>
         </header>
         {activeTasks.map((task) => {
           const run = task.active_run;
           const duration = run ? runningDuration(Math.max(0, now - run.started_at)) || '0s' : '';
           const subActivity = taskActivityLine(run);
           return <article className="activity-card activity-task" key={task.id} data-task-id={task.id}>
+            <button className="activity-task-link" type="button" title={task.prompt}
+              aria-label={`查看任务 #${task.id} 详情`} onClick={() => onTasks(task.id)}>
+              <span className="task-preview">{task.prompt}</span><Icon name="arrow" />
+            </button>
             <div className="activity-task-head">
               <h4>任务 #{task.id}</h4>
+              <span className="meta">{originLabel(task.origin)} · {taskKind[task.start]}{run?.resumed ? ' · 中断后继续' : ''}</span>
               {run?.waiting_approval && <Badge tone="warning">等待确认</Badge>}
               {run && !run.waiting_approval && run.delivering && <Badge tone="warning">投递中</Badge>}
               {run && !run.waiting_approval && run.pending_approvals > 0 &&
                 <Badge tone="warning">{run.pending_approvals} 项待确认</Badge>}
               {duration && <span className="activity-duration">{duration}</span>}
             </div>
-            <p className="meta">{originLabel(task.origin)} · {taskKind[task.start]}{run?.resumed ? ' · 中断后继续' : ''}</p>
-            <p className="task-preview">{task.prompt}</p>
             {run && <div className="activity-task-progress">
               {subActivity && <p className="activity-task-sub" title={subActivity}>{subActivity}</p>}
               <TurnProgress

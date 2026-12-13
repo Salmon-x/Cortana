@@ -55,7 +55,7 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
  "timezone": "+08:00",
  "model": "gpt-4.1",
  "tape": "desktop",
- "features": {"claude_code": true, "files": "auto", "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
+ "features": {"reply_to": true, "claude_code": true, "files": "auto", "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
  "channels": [
    {"name": "desktop", "label": "桌面", "configured": true, "enabled": true, "state": "running"},
    {"name": "telegram", "label": "Telegram", "configured": true, "enabled": true, "state": "starting"}
@@ -79,6 +79,14 @@ Supply a nonblank `message_id` and either nonblank `text` or at least one attach
 
 The backend routes the submission automatically. The result is `{}` for text alone or `{"attachments": [...]}` for a submission with files. Each attachment has `name`, `kind`, `mime_type`, and `is_image` fields, with `size` in bytes and `path` when available. An optional `note` describes an unavailable attachment or vision copy. A path for an inline file points to its saved local copy. Attachment results carry metadata only. Resending a recorded message ID does not create another turn.
 
+When `features.reply_to` is true, an ordinary send may include `reply_to`, the positive global `history` ID of one visible desktop message. For example, the following request replies to history item 15.
+
+```json
+{"id": 8, "method": "send", "params": {"message_id": "m-2", "reply_to": 15, "text": "Please expand on this."}}
+```
+
+The backend resolves the original author, text, attachment names and conversation context itself. An unavailable or hidden target fails the request before attachment import. Text-only app commands cannot be sent with a reply target. Older v4 backends omit this feature, so clients must omit the parameter in that case.
+
 A reply can absorb a related message as an interjection before the next step. Each topic runs one turn at a time, with no conversation-wide concurrency limit. Text-only app commands such as `/dream` and `/mcp …` use their own turns. The composer maps a text-only `/stop` to the parameterless `stop` method. An attachment caption is always conversation input.
 
 Version 4 removed the `topics` and `retopic` methods, the `routed` and `topic` events, and topic fields on outgoing frames and incoming request parameters.
@@ -88,11 +96,13 @@ Version 4 removed the `topics` and `retopic` methods, the `routed` and `topic` e
 | Event | Fields | Meaning |
 | --- | --- | --- |
 | `turn_started` | `turn` | The queued message started a turn. `turn` is its `message_id`. |
+| `message_saved` | `message_id`, `role`, `history_id` | Associates a live owner message or a completed Cortana answer with its global history ID. The key is the pair of `message_id` and `role` (`owner` or `cortana`). For a final answer, `message_id` identifies its desktop turn. |
 | `interjected` | `turn`, `message_id` | The message was accepted as an interjection into a running turn. |
 | `step_started` | `turn`, `step`, `at`, optional `compacted` | The next model step started. `step` counts from 1 within the turn. `compacted` is present with value `true` when this run just compacted context before this step. |
 | `text` | `turn`, `delta`, optional `step` | Text from the model. When the step calls tools, text streamed before the first call becomes a note for that step. |
 | `reasoning` | `turn`, `delta`, optional `step` | Model reasoning for the step. |
 | `step_reset` | `turn`, optional `step` | Discard previously streamed text and reasoning for the current step before retrying the model call. |
+| `step_updated` | `turn`, `step`, optional `llm_duration_ms`, `usage` | Model latency and token counts for a step with tool calls, available before the first tool starts. |
 | `tool_started` | `turn`, `call_id`, `name`, `arguments`, optional `step`, `at`, `arguments_truncated` | A tool call. `arguments` is compact JSON text limited to 4,000 Unicode characters. |
 | `tool_finished` | `turn`, `call_id`, `name`, `is_error`, `output`, optional `step`, `at`, `duration_ms`, `output_truncated` | Its result. `output` is limited to 8,000 Unicode characters. |
 | `step_finished` | `turn`, `step`, `at`, `duration_ms`, `status`, optional `llm_duration_ms`, `usage`, `error` | The step ended with `done`, `error`, or `interrupted`. A failed tool is recorded on its own result. `usage` contains `input_tokens` and `output_tokens` when reported. |
@@ -116,6 +126,8 @@ Messages that reach the owner outside a turn's final reply.
 - `task`: a task result delivered to this conversation. `task` contains the task ID or `null` when unavailable, and optional `task_reply_id` binds the message to the exact task reply entry for `task_trace`.
 - `notice`: an MCP notice for this conversation.
 
+An optional `history_id` on `reply` and `task` events identifies the saved message. Use it for replies. A recurring task's `task` and `task_reply_id` identify a different record used for execution traces.
+
 ### `history`
 
 The result is `{"items": [...], "more": bool}` with items from the entire desktop conversation in ascending global SQLite sequence order. Supply `before` as a positive exclusive sequence to fetch older items. `limit` defaults to 50 and accepts 1 to 200. `more` says whether older items exist.
@@ -124,10 +136,12 @@ The result is `{"items": [...], "more": bool}` with items from the entire deskto
 {"id": 12, "at": 1700000000000, "role": "owner", "text": "hello"}
 {"id": 14, "at": 1700000000500, "role": "cortana", "text": "Still checking…", "source": "reply"}
 {"id": 15, "at": 1700000001000, "role": "cortana", "text": "Hi.", "tools": [{"name": "memory", "is_error": false}]}
+{"id": 19, "at": 1700000005000, "role": "owner", "text": "Please expand on this.", "reply_to": {"id": 15, "role": "cortana", "text": "Hi."}}
 ```
 
 - `role` is `owner` or `cortana`. Each ordinary reply appears once. Text on a tool step followed by another model response is stored in the step's `note`. A final recorded text with no later model response can still appear when the run ends early.
 - An owner message read as an interjection appears without the app's interjection frame.
+- An owner's optional `reply_to` holds the original global `id`, `role` and a plain-text preview of up to 200 characters, even if the original is on an earlier page. The message's own `text` remains unchanged. Items without an addressable conversation record, such as clarification ledger entries, set `replyable` to false.
 - An owner message with attachments has an `attachments` array in the same shape as the `send` result. Its `text` holds the original caption, which can be empty.
 - `tools` lists the tool calls Cortana made before an ordinary reply in the same run, in order. It is omitted when empty and on `reply` / `task` items.
 - `source` is `reply` for the `reply` tool, `task` for a delivered task result, and omitted for a normal reply. Task history items may also include `task` (task ID) and `task_reply_id` (reply entry ID on the task tape).

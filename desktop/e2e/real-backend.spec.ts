@@ -176,6 +176,61 @@ async function send(page: Page, text: string) {
   await composer(page).press('Enter');
 }
 
+test('passes the exact desktop reply to the model and keeps file-only replies after reload', async ({ launch }, info) => {
+  test.skip(!existsSync(releaseBinary), releaseMissing);
+  const { app, page, fixture } = await launch();
+  fixture.mock.releasePlain();
+  await send(page, turns.plain);
+  const source = page.locator('.message.assistant').filter({ has: page.getByText(plaintextReply, { exact: true }) });
+  const replyButton = (row: ReturnType<Page['locator']>) => row.getByRole('button', { name: '回复此消息' });
+  await replyButton(source).click();
+  const id = Number(await source.getAttribute('data-history-id'));
+  expect(id).toBeGreaterThan(0);
+  const quote = page.getByRole('group', { name: '正在回复' });
+  await expect(quote).toContainText(plaintextReply);
+  await send(page, '把这个词放在标题里');
+  await expect.poll(() => fixture.mock.replyInputs.length).toBe(1);
+  const request = fixture.mock.replyInputs[0];
+  expect(request.findLast(({ role }) => role === 'user')?.text).toContain(`Reply to Cortana's message [desktop_msg_id: ${id}]`);
+  expect(request.findLast(({ role }) => role === 'user')?.text).toContain('> ' + plaintextReply);
+  expect(request.findLast(({ role }) => role === 'user')?.text).toMatch(/\n\n把这个词放在标题里$/);
+  expect(request.some(({ role, text }) => role === 'assistant' && text === `[desktop_msg_id: ${id}]\n${plaintextReply}`)).toBe(true);
+  await expect(page.getByText('Cortana 已收到消息。', { exact: true })).toBeVisible();
+  await page.reload();
+  const follow = page.locator('.message.owner').filter({ hasText: '把这个词放在标题里' });
+  await expect(follow.locator('.owner-text')).toHaveText('把这个词放在标题里');
+  await expect(follow.locator('.reply-quote')).toContainText(plaintextReply);
+  await expect(page.locator('.chat-scroll')).not.toContainText('desktop_msg_id');
+  await follow.locator('.reply-quote').click();
+  await expect(source).toHaveClass(/notification-target/);
+  await replyButton(follow).click();
+  const ownerId = Number(await follow.getAttribute('data-history-id'));
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(480, 540));
+  await composer(page).evaluate((node) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['# title'], '标题草稿.md', { type: 'text/markdown' }));
+    node.dispatchEvent(new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }));
+  });
+  await expect(page.locator('.attachment-draft')).toBeVisible();
+  await page.screenshot({ path: info.outputPath('reply-with-file.png'), scale: 'css', animations: 'disabled' });
+  await page.getByRole('button', { name: '发送回复' }).click();
+  await expect(page.getByText(turns.mediaReply, { exact: true })).toBeVisible();
+  const received = fixture.mock.attachmentInputs.at(-1)?.text;
+  expect(received).toContain(`[desktop_msg_id: ${ownerId}]`);
+  expect(received).toContain('> 把这个词放在标题里');
+  await page.reload();
+  const files = page.locator('.message.owner').filter({ has: page.locator('.owner-attachments') });
+  await expect(files.locator('.reply-quote')).toContainText('把这个词放在标题里');
+  await expect(files.locator('.owner-text')).toHaveCount(0);
+  await replyButton(files).click();
+  await expect(quote).toContainText('[附件] 标题草稿.md');
+  await send(page, '请参考这个文件');
+  await expect.poll(() => fixture.mock.replyInputs.length).toBe(3);
+  const last = fixture.mock.replyInputs.at(-1)?.findLast(({ role }) => role === 'user')?.text;
+  expect(last).toContain('> [附件] 标题草稿.md');
+  expect(last).not.toContain(fixture.data);
+});
+
 async function appearance(page: Page, theme: Theme) {
   await openView(page, '设置');
   await page.getByRole('combobox', { name: '外观' }).selectOption(theme);
@@ -247,7 +302,7 @@ test('uses the real release backend from conversation through restart', async ({
   await send(page, turns.allow);
   await expect(approvals(page).getByText('Shell 命令请求', { exact: true })).toBeVisible();
   await expect(approvals(page).getByText(turns.command, { exact: true })).toBeVisible();
-  await expect(inline(page).getByText('等待确认 · 见右侧', { exact: true })).toBeVisible();
+  await expect(inline(page).getByText('等待确认 · 查看请求', { exact: true })).toBeVisible();
   await expect(inline(page).getByText('Shell 命令请求', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '允许', exact: true })).toHaveCount(1);
   await menuTrigger(page).click();
@@ -268,7 +323,7 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(approvals(page).getByText('Shell 命令请求', { exact: true })).toBeVisible();
   await page.reload();
   await expect(approvals(page).getByRole('button', { name: '拒绝', exact: true })).toBeVisible();
-  await expect(inline(page).getByText('等待确认 · 见右侧', { exact: true })).toBeVisible();
+  await expect(inline(page).getByText('等待确认 · 查看请求', { exact: true })).toBeVisible();
   const answer = approvals(page).getByRole('textbox');
   await expect(answer).toHaveCount(1);
   await screenshot(page, fixture, 'dark', 'chat-prompt');
@@ -306,6 +361,11 @@ test('uses the real release backend from conversation through restart', async ({
   await send(page, turns.queued);
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
+
+  const navigation = page.getByRole('navigation', { name: '侧栏导航' });
+  await expect(navigation).toBeVisible();
+  await expect(navigation.getByRole('button', { name: 'Claude Code', exact: true })).toHaveCount(0);
+  await expect(navigation.getByRole('button', { name: 'MCP', exact: true })).toHaveCount(0);
 
   // Verify reply-tool progress messages never show a progress bar live or after restart,
   // while the final reply carries the full multi-step trace and closes step 1 right after its tools.
@@ -358,7 +418,6 @@ test('uses the real release backend from conversation through restart', async ({
       if (id === 'chat') await expect(composer(page)).toBeEnabled();
       else await expect(page.getByRole('heading', { name: label, exact: true })).toBeVisible();
       if (id === 'records') await readTranscript(page);
-      // A task card repeats its prompt inside the collapsed details, so check the first, visible copy.
       else await expect(page.getByText(sample, { exact: id !== 'claude' && id !== 'mcp' }).first()).toBeVisible();
       if (id === 'tasks') {
         const card = page.getByRole('article').filter({ has: page.getByRole('heading', { name: `任务 #${taskId}`, exact: true }) });

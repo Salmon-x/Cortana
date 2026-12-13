@@ -66,7 +66,7 @@ function textOf(content) {
   return Array.isArray(content) ? content.filter(({ type }) => type === 'text').map(({ text }) => text).join('\n') : '';
 }
 
-async function complete(request, response, plain, mediaHold, requests, attachmentInputs) {
+async function complete(request, response, plain, mediaHold, requests, attachmentInputs, replyInputs) {
   if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
     response.writeHead(404).end();
     return;
@@ -136,6 +136,9 @@ async function complete(request, response, plain, mediaHold, requests, attachmen
   const owner = messages.findLastIndex(({ role }) => role === 'user');
   const content = messages[owner]?.content;
   const input = textOf(content);
+  if (input.includes('[Desktop reply context.')) {
+    replyInputs.push(messages.map(({ role, content }) => ({ role, text: textOf(content) })));
+  }
   if (input.includes('[Attached files]')) {
     const images = Array.isArray(content) ? content.filter((part) => part.type === 'image_url').map((part) => part.image_url.url) : [];
     attachmentInputs.push({ text: input, images, tools: tools?.map(({ function: spec }) => spec.name) ?? [] });
@@ -223,8 +226,10 @@ export async function startMockOpenAi() {
   /** @type {string[]} */
   const requests = [];
   const attachmentInputs = [];
+  /** @type {{ role: string, text: string }[][]} */
+  const replyInputs = [];
   const server = createServer((request, response) => {
-    void complete(request, response, plain.promise, mediaHold.promise, requests, attachmentInputs).catch(() => {
+    void complete(request, response, plain.promise, mediaHold.promise, requests, attachmentInputs, replyInputs).catch(() => {
       requests.push('invalid');
       if (!response.headersSent) response.writeHead(400);
       response.end();
@@ -238,6 +243,7 @@ export async function startMockOpenAi() {
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
     requests,
     attachmentInputs,
+    replyInputs,
     releaseMediaHold: () => mediaHold.resolve(undefined),
     releasePlain: () => plain.resolve(undefined),
     async close() {

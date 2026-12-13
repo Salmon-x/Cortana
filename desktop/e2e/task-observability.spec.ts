@@ -641,6 +641,9 @@ test('streams real concurrent task steps, redacted Claude Code sub-steps, reload
 
     // Expand on-demand task_trace on the completed [Task #11] message and verify minimal disclosure.
     const alphaArticle = chatScroll.getByRole('article', { name: '后台任务结果' }).filter({ hasText: alphaFinalReply });
+    await expect(alphaArticle.getByRole('button', { name: '回复此消息' })).toBeVisible();
+    const alphaId = await alphaArticle.getAttribute('data-history-id');
+    expect(Number(alphaId)).toBeGreaterThan(0);
     await alphaArticle.locator('.progress-toggle').click();
     await expect(alphaArticle).toContainText('2 步 · 1 次工具调用', { timeout: 10_000 });
     await alphaArticle.locator('.step-toggle').first().click();
@@ -681,6 +684,7 @@ test('streams real concurrent task steps, redacted Claude Code sub-steps, reload
     await expect(rail(page)).toHaveCount(0);
     const restoredAlpha = chatScroll.getByRole('article', { name: '后台任务结果' }).filter({ hasText: alphaFinalReply });
     await expect(restoredAlpha).toBeVisible({ timeout: 10_000 });
+    await expect(restoredAlpha).toHaveAttribute('data-history-id', alphaId!);
     await restoredAlpha.locator('.progress-toggle').click();
     await expect(restoredAlpha).toContainText('2 步 · 1 次工具调用', { timeout: 10_000 });
     await expect(restoredAlpha).toContainText('claude_code');

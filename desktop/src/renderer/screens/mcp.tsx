@@ -11,15 +11,20 @@ const serverStates: Record<string, string> = {
   starting: '启动中', failed: '连接失败', backoff: '等待重试', disabled: '已停用', unknown: '待发现',
 };
 
-function Server({ server, command }: { server: McpServer; command: (text: string) => void }) {
+function needsAttention(server: McpServer) {
+  return server.denied || !!server.last_error || server.state === 'failed';
+}
+
+function Server({ server, command, compact }: { server: McpServer; compact: boolean; command: (text: string) => void }) {
   const oauth = server.logged_in === null ? '未启用' : server.logged_in ? '已登录' : '待登录';
   const interval = (ms: number) => Math.ceil(ms / 1000) + ' 秒';
-  return <article className="surface server-card">
-    <header className="row-heading card-header">
+  return <details className="surface server-card" open={!compact || needsAttention(server)}>
+    <summary className="row-heading card-header">
       <span className="item-icon"><Icon name="mcp" /></span>
-      <div className="grow"><h2>{server.name}</h2>{server.description && <p className="meta">{server.description}</p>}</div>
-      <Badge tone={server.last_error || server.denied ? 'danger' : server.state === 'ready' || server.state === 'connected' ? 'accent' : server.state === 'backoff' || server.state === 'connecting' ? 'warning' : ''}>{serverStates[server.state] ?? server.state}</Badge>
-    </header>
+      <div className="grow"><h2 title={server.name}>{server.name}</h2>{server.description && <p className="meta">{server.description}</p>}</div>
+      <Badge tone={needsAttention(server) ? 'danger' : server.state === 'ready' || server.state === 'connected' ? 'accent' : server.state === 'backoff' || server.state === 'connecting' ? 'warning' : ''}>{serverStates[server.state] ?? server.state}</Badge>
+      <Icon name="down" />
+    </summary>
     <Fields rows={[
       ['传输', server.transport], ['工具', `${server.tools} / ${server.tools_total}`],
       ['常驻工具', server.always_loaded], ['提示词', server.prompts],
@@ -37,7 +42,7 @@ function Server({ server, command }: { server: McpServer; command: (text: string
     <ErrorLine>{server.last_error}</ErrorLine>
     {server.logged_in !== null && <button className="button" onClick={() => command('/mcp login ' + server.name)}>
       {server.logged_in ? '重新登录' : '登录'}<Icon name="arrow" /></button>}
-  </article>;
+  </details>;
 }
 
 function PromptForm({ prompt, command }: { prompt: McpPrompt; command: (text: string) => void }) {
@@ -71,7 +76,15 @@ export function McpScreen({ command, notify, actions }: {
   const [server, setServer] = useState('');
   const [confirmation, setConfirmation] = useState<{ key?: string } | null>(null);
   const [revoking, setRevoking] = useState(false);
+  const [filter, setFilter] = useState('');
+  const [showAll, setShowAll] = useState(false);
   const mcp = status.data?.enabled ? status.data : null;
+  const term = filter.trim().toLocaleLowerCase();
+  const servers = mcp?.servers.filter(({ name, description }) => !term ||
+    [name, description].some((field) => field?.toLocaleLowerCase().includes(term)))
+    .sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a))) ?? [];
+  const compact = (mcp?.servers.length ?? 0) > 4;
+  const visible = showAll ? servers : servers.slice(0, 6);
 
   async function discover() {
     setDiscovery({ active: true, error: '' });
@@ -102,13 +115,21 @@ export function McpScreen({ command, notify, actions }: {
     <HeaderActions target={actions}>
       <button className="button" disabled={status.loading} onClick={() => void status.refresh()}><Icon name="refresh" />刷新</button>
     </HeaderActions>
-    {mcp && <p className="meta">{mcp.enabled_servers} 台已启用 · {mcp.configured} 台已配置</p>}
+    {mcp && <div className="list-toolbar">
+      <p className="meta">{mcp.enabled_servers} 台已启用 · {mcp.configured} 台已配置</p>
+      {(compact || filter) && <label className="search-input"><Icon name="search" /><input type="search"
+        aria-label="搜索服务器" placeholder="搜索服务器名称或描述" value={filter}
+        onChange={(event) => { setFilter(event.target.value); setShowAll(false); }} /></label>}
+    </div>}
     <ErrorLine>{status.error}</ErrorLine>
     {status.loading && !status.data && <Empty>载入 MCP 状态…</Empty>}
     {status.data && !status.data.enabled && <Empty>MCP 尚未启用。在配置文件中添加 [mcp] 后重启后端即可使用。</Empty>}
     {mcp && <>
-      {mcp.servers.length ? <div className="server-grid">{mcp.servers.map((server) =>
-        <Server key={server.name} server={server} command={command} />)}</div> : <Empty>没有已启用的 MCP 服务器。</Empty>}
+      {visible.length ? <div className="server-grid">{visible.map((server) =>
+        <Server key={server.name} server={server} compact={compact} command={command} />)}</div>
+        : <Empty>{term ? '没有匹配的服务器。' : '没有已启用的 MCP 服务器。'}</Empty>}
+      {servers.length > 6 && <button type="button" className="button quiet show-servers" aria-expanded={showAll}
+        onClick={() => setShowAll(!showAll)}>{showAll ? '收起服务器列表' : `查看全部 ${servers.length} 台服务器`}</button>}
       <section className="surface settings-group">
         <h2>当前对话已加载的工具</h2>
         {mcp.mounted.length ? <div className="tags">{mcp.mounted.map((name) => <code className="chip" key={name}>{name}</code>)}</div>

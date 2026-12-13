@@ -13,7 +13,7 @@ import { FileViewer, useFileViewer } from '../src/renderer/file-viewer';
 import { McpScreen } from '../src/renderer/screens/mcp';
 import { RecordsScreen } from '../src/renderer/screens/records';
 import { TasksScreen } from '../src/renderer/screens/work';
-import { useDesktop } from '../src/renderer/use-desktop';
+import { useDesktop, useMessageDraft } from '../src/renderer/use-desktop';
 
 const bridge = vi.hoisted(() => ({
   request: vi.fn(), subscribe: vi.fn(), snapshot: vi.fn(), copy: vi.fn(),
@@ -30,13 +30,13 @@ const prompt = {
 const open = conversationReducer(initialConversation, { type: 'prompts', prompts: [prompt], at: 1700000000000 });
 
 function render(chat: Conversation) {
-  const html = renderToStaticMarkup(createElement(ChatScreen, {
-    chat, timezone: '+00:00', history: { items: [], more: false }, historyError: '', restoreError: '',
+  const html = renderToStaticMarkup(createElement(() => createElement(ChatScreen, {
+    draft: useMessageDraft(), chat, timezone: '+00:00', history: { items: [], more: false }, historyError: '', restoreError: '',
     loadOlder: vi.fn(), loadHistory: vi.fn(), send: vi.fn(),
     answer: vi.fn(), answering: [], target: null, clearTarget: vi.fn(),
     menuButton: null, featureMenuOpen: false, sleepPending: false, canStop: false, stopping: false,
     onStopAll: vi.fn(), onStopTurn: vi.fn(), onTasks: vi.fn(), onMemory: vi.fn(),
-  }));
+  })));
   return new DOMParser().parseFromString(html, 'text/html');
 }
 
@@ -49,7 +49,7 @@ it('keeps the activity rail and activity controls out of an idle conversation', 
 
 it('renders a restored prompt with one answer form in the right rail and a marker in the conversation', () => {
   const document = render(open);
-  expect(document.querySelector('button.inline-prompt')?.textContent).toBe('等待确认 · 见右侧');
+  expect(document.querySelector('button.inline-prompt')?.textContent).toBe('等待确认 · 查看请求');
   expect(document.querySelectorAll('.prompt-card')).toHaveLength(1);
   expect(document.querySelectorAll('.prompt-answer')).toHaveLength(1);
   const rail = document.querySelector('.activity-rail');
@@ -152,6 +152,40 @@ async function submit(text: string) {
 
 const key = (input: HTMLElement, key: string, extra: KeyboardEventInit = {}) =>
   act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra })); });
+
+it('retains the selected original and text on failed replies, transmits only its ID and respects IME Escape', async () => {
+  bridge.snapshot.mockResolvedValue({
+    preferences: null, backend: { phase: 'ready', generation: 1, status: { features: { reply_to: true } } },
+  });
+  await act(async () => root.render(createElement(DesktopChat)));
+  const input = await draft('补充说明');
+  const source = container.querySelector<HTMLButtonElement>('[id="history:9"] .reply-button')!;
+  await act(async () => source.click());
+  expect(document.activeElement).toBe(input);
+  await key(input, 'Escape', { isComposing: true });
+  const quote = () => container.querySelector('.reply-draft');
+  expect(quote()?.textContent).toContain('先前的备份检查');
+  bridge.request.mockRejectedValueOnce(new Error('原消息不可用'));
+  await key(input, 'Enter');
+  expect(bridge.request).toHaveBeenLastCalledWith('send', {
+    message_id: expect.any(String), text: '补充说明', reply_to: 9,
+  });
+  expect(input.value).toBe('补充说明');
+  expect(quote()?.textContent).toContain('先前的备份检查');
+  expect(container.querySelector('.message.owner:last-of-type .reply-quote')?.textContent).toContain('先前的备份检查');
+  expect(container.querySelector('.composer .error-line')?.textContent).toContain('草稿已保留');
+  await key(input, 'Escape');
+  expect(quote()).toBeNull();
+  expect(input.value).toBe('补充说明');
+  await key(input, 'Enter');
+  expect(bridge.request).toHaveBeenLastCalledWith('send', { message_id: expect.any(String), text: '补充说明' });
+});
+
+it('does not offer replies with an older desktop backend', async () => {
+  await act(async () => root.render(createElement(DesktopChat)));
+  expect(container.querySelectorAll('.message')).toHaveLength(2);
+  expect(container.querySelector('.reply-button')).toBeNull();
+});
 
 it('loads the unified history and displays concurrent streams in their original positions', async () => {
   await act(async () => root.render(createElement(DesktopChat)));
@@ -279,7 +313,8 @@ it('polls running tasks while the rail is collapsed, recovers from a failed requ
   await act(async () => container.querySelector<HTMLButtonElement>('.activity-pill')!.click());
   const tasks = rail()!.querySelector('[aria-label="后台任务"]')!;
   expect(tasks.querySelectorAll('.activity-task')).toHaveLength(1);
-  expect(tasks.textContent).toContain('任务 #4桌面 · 后台整理文件');
+  expect(tasks.querySelector('.activity-task-head')?.textContent).toContain('任务 #4桌面 · 后台');
+  expect(tasks.querySelector('.activity-task-link')?.textContent).toBe('整理文件');
   const memory = rail()!.querySelector('[aria-label="记忆整理"]')!;
   expect(memory.textContent).toContain('核对近期记录并更新长期笔记');
   await act(async () => {

@@ -23,3 +23,17 @@ it('reads legacy preferences and filters out sidebarCollapsed on load and update
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it('restores the narrowest supported window without accepting smaller saved bounds', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cortana-compact-'));
+  try {
+    const path = join(directory, 'preferences.json');
+    const bounds = { x: 30, y: 40, width: 480, height: 540 };
+    new PreferenceStore(path).remember(bounds);
+    expect(new PreferenceStore(path).bounds).toEqual(bounds);
+    new PreferenceStore(path).remember({ ...bounds, width: 479 });
+    expect(new PreferenceStore(path).bounds).toBeUndefined();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

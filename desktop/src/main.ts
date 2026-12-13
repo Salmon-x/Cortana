@@ -2,6 +2,7 @@ import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeI
 import type { MessageBoxOptions, Rectangle } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -9,7 +10,7 @@ import { Backend } from './main/backend.js';
 import { attachmentPreview, inspectFiles, isAttachmentPath } from './main/attachments.js';
 import { FilePreviewService } from './main/files.js';
 import { MemoryNotes } from './main/memory.js';
-import { PreferenceStore } from './main/preferences.js';
+import { PreferenceStore, windowMinimum } from './main/preferences.js';
 import { backendEnvironment, DiagnosticLog } from './main/system.js';
 import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type InspectedFiles, type Preferences, type RevealItem } from './shared/desktop.js';
 import { rpcFailure, turnKey, type Params, type Result } from './shared/protocol.js';
@@ -22,8 +23,6 @@ const dist = dirname(fileURLToPath(import.meta.url));
 const entry = join(dist, 'renderer/index.html');
 const entryUrl = pathToFileURL(entry).href;
 const hotkey = 'Control+Option+Space';
-const minWidth = 760;
-const minHeight = 540;
 const loginItemAvailable = app.isPackaged && process.platform === 'darwin';
 
 let window: BrowserWindow | null = null;
@@ -175,20 +174,29 @@ function visibleBounds(bounds?: Rectangle) {
   }) ? bounds : undefined;
 }
 
+function applyWindowMaterial(win: BrowserWindow) {
+  if (process.platform !== 'darwin') return;
+  try {
+    const install: (handle: Buffer) => boolean = createRequire(import.meta.url)('./main/glass.node');
+    if (install(win.getNativeWindowHandle())) return;
+  } catch {
+    log.add('原生玻璃材质不可用，使用系统侧栏材质');
+  }
+  win.setVibrancy('sidebar');
+}
+
 function createWindow() {
   window = new BrowserWindow({
     width: 1120,
     height: 760,
     ...visibleBounds(preferences.bounds),
-    minWidth,
-    minHeight,
+    ...windowMinimum,
     show: false,
     paintWhenInitiallyHidden: true,
     focusable: !testMode,
     titleBarStyle: 'hiddenInset',
-    vibrancy: 'sidebar',
-    visualEffectState: 'followWindow',
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#131716' : '#fbfaf7',
+    // Only the navigation and frame reveal the system material.
+    backgroundColor: '#00000000',
     webPreferences: {
       preload: join(dist, 'preload.cjs'),
       contextIsolation: true,
@@ -200,6 +208,7 @@ function createWindow() {
       backgroundThrottling: !testMode,
     },
   });
+  applyWindowMaterial(window);
   const content = window.webContents;
   content.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   content.setWindowOpenHandler(({ url }) => {

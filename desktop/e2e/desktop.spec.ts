@@ -1,10 +1,10 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { _electron, expect, test as base, type ElectronApplication, type Page } from '@playwright/test';
+import { _electron, expect, test as base, type ElectronApplication, type Locator, type Page } from '@playwright/test';
 
 type Session = { app: ElectronApplication; page: Page; data: string; config: string; close: () => Promise<void> };
-type Launch = (options?: { invalid?: boolean; worker?: boolean; taskSubsteps?: boolean }) => Promise<Session>;
+type Launch = (options?: { invalid?: boolean; worker?: boolean; taskSubsteps?: boolean; scene?: 'empty' | 'small' | 'large' }) => Promise<Session>;
 
 function running(pid: number) {
   try {
@@ -39,7 +39,7 @@ const test = base.extend<{ launch: Launch }>({
         writeFile(join(data, 'memory/主题/备份.md'), '# 每周备份\n\n## 核对清单\n\n检查文件同步是否完成，以及离线副本是否可读。\n'),
         writeFile(join(data, 'memory/主题/阅读.txt'), '阅读主题：工具、习惯和工作流程。\n'),
       ]);
-      await use(async ({ invalid = false, worker = false, taskSubsteps = false } = {}) => {
+      await use(async ({ invalid = false, worker = false, taskSubsteps = false, scene = '' } = {}) => {
         await writeFile(config, invalid ? '# invalid fixture\n' : '# isolated test config\n');
         app = await _electron.launch({
           args: [resolve('.')],
@@ -54,6 +54,7 @@ const test = base.extend<{ launch: Launch }>({
             CORTANA_BIN: resolve('e2e/fake-backend.mjs'),
             CORTANA_CONFIG: config,
             CORTANA_FAKE_DATA: data,
+            CORTANA_FAKE_SCENE: scene,
             CORTANA_FAKE_WORKER: worker ? '1' : '0',
             CORTANA_FAKE_TASK_SUBSTEPS: taskSubsteps ? '1' : '0',
             https_proxy: 'http://fixture-proxy.invalid:9000',
@@ -94,6 +95,14 @@ async function openMenu(page: Page) {
   await expect(trigger).toBeVisible();
   if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
   await expect(featureNav(page)).toBeVisible();
+}
+
+async function menuBounds(page: Page) {
+  const menu = page.locator('.feature-menu');
+  await menu.evaluate(async (node) => {
+    await Promise.all(node.getAnimations().map((animation) => animation.finished));
+  });
+  return menu.boundingBox();
 }
 
 async function openView(page: Page, view: string) {
@@ -141,7 +150,8 @@ async function workspaceGeometry(page: Page) {
     };
     const elements = [...workspace.querySelectorAll('*')].filter((element) => !element.closest('.prose, svg'));
     const scrollers = [document.documentElement, workspace, ...workspace.querySelectorAll(
-      '.pane-scroll, .split-nav, .split-reader, .chat-scroll, .progress, .step-io, .step-text, .activity-body, .feature-menu',
+      '.pane-scroll, .split-nav, .split-reader, .chat-scroll, .progress, .step-io, .step-text, .activity-body, .feature-menu, ' +
+      '.sidebar-body, .view-header, .chat-topbar, .composer, .work-toolbar, .task-card, .activity-task, .file-toolbar',
     )];
     const stepIndexOffset = Math.max(0, ...[...workspace.querySelectorAll('.progress[data-open="true"]')].map((card) => {
       const lefts = [...card.querySelectorAll('.step-index')].map((node) => node.getBoundingClientRect().left);
@@ -151,6 +161,11 @@ async function workspaceGeometry(page: Page) {
       workspace: Math.max(...elements.map(depth)),
       progress: Math.max(0, ...elements.filter((element) => element.closest('.progress')).map(depth)),
       overflow: Math.max(...scrollers.map((element) => element.scrollWidth - element.clientWidth)),
+      overflowing: scrollers.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => ({
+        name: el.className, width: el.clientWidth, content: el.scrollWidth,
+        children: [...el.children].filter((c) => c.getBoundingClientRect().right > el.getBoundingClientRect().right)
+          .slice(0, 3).map((c) => [c.className, c.getBoundingClientRect().right]),
+      })),
       stepIndexOffset,
       frame: { left: frame.left, width: frame.width, bottom: frame.bottom },
       header: { height: bar.height, firstButtonLeft: button.left, border: getComputedStyle(header).borderBottomWidth,
@@ -259,7 +274,9 @@ async function expectRailPlacement(page: Page, mode: 'docked' | 'overlay') {
     const box = node.getBoundingClientRect();
     const conversation = chat.querySelector('.chat-scroll')!.getBoundingClientRect();
     const input = chat.querySelector('.composer')!.getBoundingClientRect();
+    const header = chat.querySelector('.chat-topbar')!.getBoundingClientRect();
     return {
+      titleGap: Math.abs(box.top - header.bottom),
       chatWidth: surface.width, railWidth: box.width, conversationWidth: conversation.width,
       leftEdge: Math.abs(conversation.left - surface.left), rightEdge: Math.abs(box.right - surface.right),
       topEdge: Math.abs(box.top - surface.top), bottomEdge: Math.abs(box.bottom - surface.bottom),
@@ -267,16 +284,36 @@ async function expectRailPlacement(page: Page, mode: 'docked' | 'overlay') {
       composerGap: box.left - input.right, composerTopGap: input.top - box.bottom,
     };
   });
-  expect(Math.max(size.leftEdge, size.rightEdge, size.topEdge)).toBeLessThanOrEqual(0.5);
+  const sheet = mode === 'overlay' && size.chatWidth < 680;
+  expect(size.leftEdge).toBeLessThanOrEqual(0.5);
   expect(size.conversationHeight).toBeGreaterThan(0);
   if (mode === 'docked') {
-    expect(size.bottomEdge).toBeLessThanOrEqual(0.5);
+    expect(Math.max(size.topEdge, size.bottomEdge, size.rightEdge)).toBeLessThanOrEqual(0.5);
     expect(size.railWidth).toBe(304);
     expect(Math.abs(size.gap)).toBeLessThanOrEqual(0.5);
     expect(size.composerGap).toBeGreaterThan(0);
   } else {
-    expect(size.railWidth).toBe(320);
-    expect(size.conversationWidth).toBe(size.chatWidth);
+    expect(size.rightEdge).toBe(8);
+    expect(size.railWidth).toBe(sheet ? size.chatWidth - 16 : 312);
+    const heading = (await rail(page).locator('.activity-header').boundingBox())!;
+    const body = (await rail(page).locator('.activity-body').boundingBox())!;
+    expect(Math.abs(body.y - heading.y - heading.height)).toBeLessThanOrEqual(.5);
+    const timeline = page.locator('.chat-scroll');
+    if (sheet) {
+      expect(size.titleGap).toBeLessThanOrEqual(0.5);
+      expect(size.conversationWidth).toBe(size.chatWidth);
+      await expect(timeline).toHaveCSS('interactivity', 'inert');
+      expect(await timeline.evaluate((node) => {
+        node.focus({ preventScroll: true });
+        const rect = node.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.x + 4, rect.y + rect.height / 2);
+        return node.contains(document.activeElement) || node.contains(hit);
+      })).toBe(false);
+    } else {
+      expect(size.topEdge).toBe(6);
+      expect(Math.abs(size.gap)).toBeLessThanOrEqual(0.5);
+      await expect(timeline).toHaveCSS('interactivity', 'auto');
+    }
     expect(size.composerTopGap).toBeGreaterThanOrEqual(4);
   }
   await expectComposerAccessible(page);
@@ -369,10 +406,10 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   const geometry = await workspaceGeometry(page);
   expect(geometry.workspace).toBeLessThanOrEqual(10);
   expect(geometry.progress).toBeLessThanOrEqual(9);
-  expect(geometry.overflow).toBeLessThanOrEqual(1);
+  expect(geometry.overflow, JSON.stringify(geometry.overflowing)).toBeLessThanOrEqual(1);
   expect(geometry.stepIndexOffset).toBeLessThanOrEqual(0.5);
   await live.scrollIntoViewIfNeeded();
-  await page.screenshot({ path: info.outputPath('progress-680.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('progress-680.png'), animations: 'disabled', scale: 'css' });
   await expect(page.getByRole('button', { name: '复制代码' })).toBeVisible();
   await expect(page.getByText('后台任务 · #4', { exact: true })).toBeVisible();
   await expect(page.getByText('我找到了相关记录。', { exact: true })).toBeVisible();
@@ -406,7 +443,7 @@ test('shows live reply detail and keeps the expanded timeline aligned at all win
   await expect(preview).toContainText('思考中');
   await expect(preview.locator('.progress-live-text')).toContainText('先检查 服务端入口。');
   await expect(railDetail).toHaveText('先检查 服务端入口。');
-  await page.screenshot({ path: info.outputPath('progress-live-light.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('progress-live-light.png'), animations: 'disabled', scale: 'css' });
 
   await expect(preview).toContainText('src/checks');
   await expect(railDetail).toHaveText('src/checks');
@@ -453,12 +490,12 @@ test('shows live reply detail and keeps the expanded timeline aligned at all win
     const geometry = await workspaceGeometry(page);
     expect(geometry.workspace).toBeLessThanOrEqual(10);
     expect(geometry.progress).toBeLessThanOrEqual(9);
-    expect(geometry.overflow).toBeLessThanOrEqual(1);
+    expect(geometry.overflow, JSON.stringify(geometry.overflowing)).toBeLessThanOrEqual(1);
     expect(geometry.stepIndexOffset).toBeLessThanOrEqual(0.5);
     measurements.push({ width, height, state: 'expanded', ...geometry });
   }
   await progress.locator('.step-tool-head').scrollIntoViewIfNeeded();
-  await page.screenshot({ path: info.outputPath('progress-expanded-dark-680.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('progress-expanded-dark-680.png'), animations: 'disabled', scale: 'css' });
   await info.attach('progress-geometry', { body: JSON.stringify(measurements, null, 2), contentType: 'application/json' });
 });
 
@@ -473,7 +510,7 @@ test('keeps expanded background task substeps inside the progress geometry budge
   const geometry = await workspaceGeometry(page);
   expect(geometry.workspace).toBeLessThanOrEqual(10);
   expect(geometry.progress).toBeLessThanOrEqual(9);
-  expect(geometry.overflow).toBeLessThanOrEqual(1);
+  expect(geometry.overflow, JSON.stringify(geometry.overflowing)).toBeLessThanOrEqual(1);
 });
 
 test('streams four replies, queues a same-context command, and stops from the rail, keyboard and composer', async ({ launch }) => {
@@ -520,7 +557,7 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
   await expect(approvals(page).getByText('归档前需要确认')).toBeVisible();
   await expect(approvals(page).getByText('任务 #4', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '允许', exact: true })).toHaveCount(1);
-  await expect(inline.getByRole('button', { name: '等待确认 · 见右侧', exact: true })).toBeVisible();
+  await expect(inline.getByRole('button', { name: '等待确认 · 查看请求', exact: true })).toBeVisible();
   await expect(inline.getByText('归档前需要确认')).toHaveCount(0);
   await openMenu(page);
   await expect(nav(page, '对话').locator('.nav-badge.warning')).toHaveText('1');
@@ -535,7 +572,7 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
   await expect(page.locator('.jump-latest')).toHaveCount(0);
   await page.reload();
   await expect(page.getByRole('button', { name: '允许', exact: true })).toHaveCount(1);
-  await expect(inline.getByRole('button', { name: '等待确认 · 见右侧', exact: true })).toBeVisible();
+  await expect(inline.getByRole('button', { name: '等待确认 · 查看请求', exact: true })).toBeVisible();
   await approvals(page).getByRole('button', { name: '允许', exact: true }).click();
   await expect(approvals(page)).toHaveCount(0);
   await openMenu(page);
@@ -569,7 +606,7 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
   await expect(page.getByRole('alert')).toHaveText('测试回复失败。');
 });
 
-test('keeps idle chat full-width and fits all eight views in both themes at both window sizes', async ({ launch }, info) => {
+test('fits all eight views with wide navigation and compact chat in both themes', async ({ launch }, info) => {
   test.setTimeout(90_000);
   const { app, page } = await launch();
   await expect(composer(page)).toBeEnabled();
@@ -594,39 +631,49 @@ test('keeps idle chat full-width and fits all eight views in both themes at both
   ] as const;
   for (const theme of ['light', 'dark'] as const) {
     await setTheme(page, theme);
-    for (const [width, height] of [[1120, 760], [760, 540]] as const) {
+    for (const [width, height] of [[1120, 760], [760, 540], [480, 540]] as const) {
       await resize(app, page, width, height);
       for (const [id, label, example] of examples) {
         await openView(page, label);
         if (id === 'chat') await expect(composer(page)).toBeEnabled();
         else await expect(page.getByRole('heading', { name: label, exact: true })).toBeVisible();
-        await expect(page.getByText(example, { exact: true }).first()).toBeVisible();
-        await expect(page.locator('.sidebar, .window-header')).toHaveCount(0);
+        if (id === 'records' && width < 680) {
+          await expect(page.getByLabel('选择记录来源')).toContainText(example);
+        } else await expect(page.getByText(example, { exact: true }).first()).toBeVisible();
+        const sidebar = page.getByRole('navigation', { name: '侧栏导航' });
+        await expect(sidebar).toHaveCount(width >= 1080 ? 1 : 0);
+        if (width >= 1080) {
+          await expect(sidebar.getByRole('button', { name: label, exact: true })).toHaveAttribute('aria-current', 'page');
+          expect((await sidebar.boundingBox())?.x).toBe(0);
+        }
         const geometry = await workspaceGeometry(page);
-        expect(geometry.header.height).toBe(id === 'chat' ? 40 : 48);
+        expect(geometry.header.height).toBe(48);
         expect(geometry.header.border).toBe(id === 'chat' ? '0px' : '1px');
         expect(geometry.header.firstButtonLeft).toBeGreaterThanOrEqual(76);
         expect(geometry.header.centerOffset).toBeLessThanOrEqual(0.5);
         expect(geometry.frame).toEqual({ left: 0, width, bottom: height });
-        expect(geometry.overflow).toBeLessThanOrEqual(1);
+        expect(geometry.overflow, JSON.stringify(geometry.overflowing)).toBeLessThanOrEqual(1);
         expect(geometry.workspace).toBeLessThanOrEqual(10);
         expect(geometry.progress).toBeLessThanOrEqual(9);
 
         const screenshot = (name: string) => page.screenshot({
-          path: info.outputPath(theme, `${width}x${height}`, `${name}.png`), animations: 'disabled',
+          path: info.outputPath(theme, `${width}x${height}`, `${name}.png`), animations: 'disabled', scale: 'css',
         });
         if (id === 'chat') {
           await expect(rail(page)).toHaveCount(0);
           await expect(page.locator('.chat-topbar-activity')).toHaveCount(0);
           await expect(page.getByRole('heading', { name: '对话', exact: true })).toHaveCount(0);
-          await expect(page.locator('.chat-scroll')).toHaveCSS('width', `${width}px`);
+          const sideWidth = width >= 1080 ? (await sidebar.boundingBox())!.width : 0;
+          const timeline = (await page.locator('.chat-scroll').boundingBox())!;
+          expect(Math.abs(timeline.x - sideWidth)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(timeline.width + sideWidth - width)).toBeLessThanOrEqual(0.5);
           await screenshot('chat-idle');
           await openMenu(page);
           await expect(featureNav(page).getByRole('button')).toHaveCount(8);
-          const menu = await page.locator('.feature-menu').boundingBox();
+          const menu = await menuBounds(page);
           const settings = await nav(page, '设置').boundingBox();
           expect(menu?.x).toBe(80);
-          expect(menu?.y).toBe(42);
+          expect(menu?.y).toBe(50);
           expect(settings!.y + settings!.height).toBeLessThanOrEqual(height);
           await screenshot('feature-menu');
           await page.keyboard.press('Escape');
@@ -678,9 +725,9 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   expect(docked.workspace).toBeLessThanOrEqual(10);
   expect(docked.progress).toBeLessThanOrEqual(9);
   expect(docked.overflow).toBeLessThanOrEqual(1);
-  await page.screenshot({ path: info.outputPath('activity-docked-light-1120x760.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('activity-docked-light-1120x760.png'), animations: 'disabled', scale: 'css' });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
-  await page.screenshot({ path: info.outputPath('activity-docked-dark-1120x760.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('activity-docked-dark-1120x760.png'), animations: 'disabled', scale: 'css' });
 
   await resize(app, page, 1440, 900);
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
@@ -690,7 +737,7 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   expect(wide.workspace).toBeLessThanOrEqual(10);
   expect(wide.progress).toBeLessThanOrEqual(9);
   expect(wide.overflow).toBeLessThanOrEqual(1);
-  await page.screenshot({ path: info.outputPath('activity-docked-light-1440x900.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('activity-docked-light-1440x900.png'), animations: 'disabled', scale: 'css' });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
 
   await resize(app, page, 760, 540);
@@ -700,9 +747,9 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   expect(overlay.overflow).toBeLessThanOrEqual(1);
   expect(overlay.header.firstButtonLeft).toBeGreaterThanOrEqual(76);
   await expect(approvals(page).getByRole('textbox', { name: '文字答复' })).toBeVisible();
-  await page.screenshot({ path: info.outputPath('activity-approval-dark-760x540.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('activity-approval-dark-760x540.png'), animations: 'disabled', scale: 'css' });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
-  await page.screenshot({ path: info.outputPath('activity-approval-light-760x540.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('activity-approval-light-760x540.png'), animations: 'disabled', scale: 'css' });
 
   await page.locator('.chat-scroll').evaluate((node) => { node.scrollTop = 0; });
   const jumpButton = page.getByRole('button', { name: '回到底部' });
@@ -741,12 +788,12 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   await expect(activityPill(page)).toHaveClass(/warning/);
   await expect(activityPill(page)).toHaveText('等你确认 1');
   await expect(stopAll(page)).toHaveCount(1);
-  await page.screenshot({ path: info.outputPath('activity-collapsed-760x540.png'), animations: 'disabled' });
+  await page.screenshot({ path: info.outputPath('activity-collapsed-760x540.png'), animations: 'disabled', scale: 'css' });
   await activityPill(page).click();
   await expect(approvals(page)).toBeVisible();
   await rail(page).getByRole('button', { name: '收起活动栏' }).click();
   await expect(activityPill(page)).toBeFocused();
-  await page.getByRole('button', { name: '等待确认 · 见右侧' }).click();
+  await page.getByRole('button', { name: '等待确认 · 查看请求' }).click();
   await expect(approvals(page)).toBeFocused();
 
   await replies.getByRole('button', { name: '取消排队', exact: true }).click();
@@ -785,7 +832,7 @@ test('opens the feature menu with click or Command+K and navigates with focus, s
 
   await openMenu(page);
   await expect(nav(page, '任务')).toBeFocused();
-  expect(await page.locator('.feature-menu').boundingBox()).toMatchObject({ x: 80, y: 50 });
+  expect(await menuBounds(page)).toMatchObject({ x: 80, y: 50 });
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();
   await expect(back).toBeVisible();
@@ -901,7 +948,7 @@ test('shows an automatic retry, recovers from backend exit and supports immediat
   const { page, app, close, data, config } = await launch({ invalid: true, worker: true });
   await expect(page.getByRole('heading', { name: 'Cortana 启动失败' })).toBeVisible();
   await expect(page.getByRole('button', { name: '打开配置文件' })).toBeVisible();
-  await expect(page.locator('.chat-topbar')).toHaveCSS('height', '40px');
+  await expect(page.locator('.chat-topbar')).toHaveCSS('height', '48px');
   await openView(page, '设置');
   await expect(page.locator('.view-header').getByRole('heading', { name: '设置', exact: true })).toBeVisible();
   await expect(page.locator('.view-header').getByRole('button', { name: '重启后端', exact: true })).toBeEnabled();
@@ -1196,7 +1243,14 @@ test('previews local Markdown and isolated interactive HTML without granting unr
   await expect(frame.locator('h1')).toHaveCSS('color', 'rgb(27, 101, 93)');
   await expect(frame.locator('button')).toHaveCSS('font-size', '19px');
   await expect(frame.locator('output')).toHaveText('SecurityError');
-  await frame.locator('button').click();
+  // A hidden window can expose the iframe DOM before it routes pointer events to the child.
+  // Confirm the child actually receives the pointer, then issue exactly one click.
+  const counter = frame.locator('button');
+  await expect.poll(async () => {
+    await counter.hover();
+    return counter.evaluate((button) => button.matches(':hover'));
+  }).toBe(true);
+  await counter.click();
   await expect(frame.locator('button')).toHaveText('计数 1');
   await expectComposerAccessible(page);
   await expect(activityPill(page)).toBeVisible();
@@ -1218,6 +1272,11 @@ test('previews local Markdown and isolated interactive HTML without granting unr
   await expectViewerGeometry(false);
   await expect(frame.locator('button')).toHaveText('计数 1');
   await page.screenshot({ path: info.outputPath('file-viewer-full.png') });
+  await resize(app, page, 480, 540);
+  await expect(viewer).toHaveClass(/overlay/);
+  await expect(action('关闭预览')).toBeInViewport();
+  await expect(frame.locator('button')).toHaveText('计数 1');
+  expect(await viewer.locator('.file-toolbar').evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0);
   await resize(app, page, 1060, 680);
   await expect(viewer).toHaveClass(/docked/);
   await expectViewerGeometry(true);
@@ -1233,4 +1292,454 @@ test('previews local Markdown and isolated interactive HTML without granting unr
     return responses.map((result) => result.status === 'rejected' ? String(result.reason) : 'unexpected access');
   }, secret);
   for (const error of failures) expect(error).toContain('仅支持打开对话中出现的文件。');
+});
+
+test('offers editable task starters on an empty timeline and switches navigation at the width boundary', async ({ launch }, info) => {
+  const { app, page } = await launch({ scene: 'empty' });
+  await expect(composer(page)).toBeEnabled();
+  const sidebar = page.getByRole('navigation', { name: '侧栏导航' });
+  await expect(sidebar).toBeVisible();
+  await expect(sidebar.locator('.result-link')).toHaveCount(0);
+  await page.getByRole('button', { name: '收起侧栏' }).click();
+  await expect(sidebar).toHaveCount(0);
+  await page.keyboard.press('Meta+Backslash');
+  await expect(sidebar).toBeVisible();
+  for (const [width, height] of [[1440, 900], [1080, 640], [1079, 640], [760, 540], [480, 540]]) {
+    await resize(app, page, width, height);
+    await expect(sidebar).toHaveCount(width >= 1080 ? 1 : 0);
+    await expect(page.getByRole('button', { name: '定时提醒' })).toBeInViewport();
+    const mark = (await page.locator('.chat-empty .presence-mark').boundingBox())!;
+    const field = (await page.locator('.composer-field').boundingBox())!;
+    const starters = (await page.locator('.task-starters').boundingBox())!;
+    expect(mark.y + mark.height).toBeLessThan(field.y);
+    expect(field.y + field.height).toBeLessThan(starters.y);
+    expect(Math.abs(field.y + field.height / 2 - height / 2)).toBeLessThan(height * .09);
+    await expectComposerAccessible(page);
+    expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+    await page.screenshot({ path: info.outputPath('empty-' + width + '.png'), animations: 'disabled', scale: 'css' });
+  }
+  await page.getByRole('button', { name: '定时提醒' }).click();
+  await expect(composer(page)).toHaveValue('明天上午 9 点提醒我');
+  await expect(composer(page)).toBeFocused();
+  await expect(page.locator('.message')).toHaveCount(0);
+  await composer(page).fill('');
+  await page.getByRole('button', { name: '查看任务列表' }).click();
+  await expect(page.locator('.work-empty')).toBeVisible();
+  await page.getByRole('button', { name: '新任务' }).click();
+  await page.getByRole('button', { name: '每日安排' }).click();
+  await expect(composer(page)).toHaveValue('每天早上 9 点帮我');
+  await expect(composer(page)).toBeFocused();
+  await expect(page.locator('.message')).toHaveCount(0);
+});
+
+test('uses one glass field from the first draft through the conversation', async ({ launch }) => {
+  const { app, page } = await launch({ scene: 'empty' });
+  await resize(app, page, 480, 540);
+  const input = composer(page);
+  await expect(input).toBeEnabled();
+  for (const selector of ['.chat-empty', '.chat-title']) {
+    const mark = page.locator(selector + ' .presence-mark');
+    await expect(mark.locator('svg path')).toHaveCount(2);
+    await expect(mark.locator('svg circle')).toBeVisible();
+    await expect(mark.locator('img, defs, filter')).toHaveCount(0);
+    await expect(mark).toHaveCSS('background-image', 'none');
+    await expect(mark).toHaveCSS('backdrop-filter', 'none');
+    await expect(mark).toHaveCSS('box-shadow', 'none');
+  }
+  await input.fill('/');
+  const commands = page.getByRole('listbox', { name: '应用命令' });
+  await expect(commands).toBeInViewport({ ratio: 1 });
+  expect((await commands.boundingBox())!.y).toBeGreaterThan((await input.boundingBox())!.y);
+  await input.press('Escape');
+  await input.fill('检查备份状态\n并给出摘要');
+  const actions = page.locator('.composer-actions');
+  const draft = (await input.boundingBox())!;
+  expect(draft.y + draft.height).toBeLessThan((await actions.boundingBox())!.y);
+  await expectComposerAccessible(page);
+  await input.press('Enter');
+  await expect(page.locator('.chat-empty')).toHaveCount(0);
+  await expect(page.locator('.message.owner')).toContainText('检查备份状态');
+  await expect(page.getByText('一切正常', { exact: true })).toBeVisible();
+  await expect(input).toHaveValue('');
+  const field = (await page.locator('.composer-field').boundingBox())!;
+  expect(field.y + field.height).toBeGreaterThan(520);
+  await expectComposerAccessible(page);
+});
+
+test('preserves drafts with ten attachments across search, navigation and compact approvals', async ({ launch }, info) => {
+  const { app, page } = await launch({ scene: 'small' });
+  await expect(page.locator('.message')).toHaveCount(2);
+  await expect(page.locator('.chat-empty')).toHaveCount(0);
+  await send(page, '并行 长内容需要确认');
+  await expect(approvals(page)).toBeVisible();
+  const draft = '先核对附件\n' + '这是一条尚未发送的补充消息。'.repeat(24);
+  await composer(page).fill(draft);
+  await composer(page).evaluate((node) => {
+    const files = new DataTransfer();
+    for (let i = 0; i < 10; i++) files.items.add(new File(['fixture'], '笔记'.repeat(15) + i + '.txt', { type: 'text/plain' }));
+    node.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: files }));
+  });
+  await expect(page.locator('.attachment-draft')).toHaveCount(10);
+  const expanded = (await page.locator('.composer-field').boundingBox())!;
+  const draftBox = (await composer(page).boundingBox())!;
+  const actionBox = (await page.locator('.composer-actions').boundingBox())!;
+  expect(draftBox.width).toBeGreaterThan(expanded.width - 24);
+  expect(draftBox.y + draftBox.height).toBeLessThan(actionBox.y);
+  const firstFile = (await page.locator('.attachment-draft').first().boundingBox())!;
+  const textInset = await composer(page).evaluate((node) => parseFloat(getComputedStyle(node).paddingLeft));
+  expect(Math.abs(firstFile.x - draftBox.x - textInset)).toBeLessThanOrEqual(.5);
+  await page.keyboard.press('Meta+f');
+  await expect(page.getByRole('textbox', { name: '搜索记录' })).toBeFocused();
+  await page.keyboard.press('Meta+2');
+  await page.getByRole('button', { name: '新任务' }).click();
+  await page.getByRole('button', { name: '后台任务' }).click();
+  await expect(composer(page)).toHaveValue(draft);
+  await expect(page.locator('.attachment-draft')).toHaveCount(10);
+  await expect(page.locator('.toast')).toHaveCount(0);
+  for (const width of [1120, 900, 899, 760, 680, 679, 480]) {
+    await resize(app, page, width, 540);
+    await expectRailPlacement(page, width >= 900 ? 'docked' : 'overlay');
+    await expect(page.getByRole('button', { name: '搜索记录' })).toBeInViewport();
+    await page.getByRole('button', { name: '搜索记录' }).click({ trial: true });
+    await expect(composer(page)).toHaveValue(draft);
+    expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+  }
+  await page.screenshot({ path: info.outputPath('pending-with-files.png'), animations: 'disabled', scale: 'css' });
+  await page.keyboard.press('Escape');
+  await expect(rail(page)).toHaveCount(0);
+  await expect(page.getByLabel('对话消息')).toBeVisible();
+  await page.getByRole('button', { name: '等待确认 · 查看请求' }).click();
+  await expect(approvals(page)).toBeFocused();
+  await approvals(page).getByRole('button', { name: '拒绝' }).click();
+  await expect(approvals(page)).toHaveCount(0);
+  await expect(page.locator('.attachment-draft')).toHaveCount(10);
+});
+
+test('jumps between the matching active task, pending approval and delivered result', async ({ launch }) => {
+  const { page } = await launch();
+  await expect(composer(page)).toBeEnabled();
+  await send(page, '并行 长内容需要确认');
+  await expect(approvals(page).locator('.prompt-card')).toHaveCount(1);
+  await send(page, '并行 任务需要确认');
+  await expect(approvals(page).locator('.prompt-card')).toHaveCount(2);
+  await rail(page).getByRole('button', { name: '查看任务 #4 详情' }).click();
+  await expect(page.getByLabel('搜索任务')).toHaveValue('#4');
+  await page.getByRole('button', { name: /^需关注/ }).click();
+  await expect(page.locator('.task-card')).toHaveCount(1);
+  await expect(page.locator('.task-prompt .markdown')).toBeVisible();
+  await page.getByRole('button', { name: '查看待确认请求' }).click();
+  const card = approvals(page).locator('.prompt-card').filter({ hasText: '任务 #4' });
+  await expect(card).toBeFocused();
+  await expect(card).toBeInViewport();
+  await card.getByRole('button', { name: '拒绝' }).click();
+  await expect(approvals(page).locator('.prompt-card')).toHaveCount(1);
+  await expect(approvals(page)).toContainText('项目归档说明');
+  await stopAll(page).click();
+  await expect(rail(page).locator('.prompt-card')).toHaveCount(0);
+  await page.keyboard.press('Meta+4');
+  await page.getByRole('region', { name: '最近任务结果' }).getByRole('button').first().click();
+  await expect(page.locator('.message.notification-target')).toContainText('已完成本周备份检查');
+  await expect(page.locator('.message.notification-target')).toBeInViewport();
+});
+
+test('paginates a long conversation and searches large task, session and source lists without clipping', async ({ launch }, info) => {
+  const { app, page } = await launch({ scene: 'large' });
+  await expect(composer(page)).toBeEnabled();
+  await expect(page.locator('.result-link')).toHaveCount(5);
+  await expect(page.locator('.activity-task')).toHaveCount(8);
+  await expect(page.locator('.chat-scroll .message')).toHaveCount(50);
+  await page.locator('.chat-scroll').evaluate((node) => { node.scrollTop = 0; });
+  await expect(page.locator('.chat-scroll .message')).toHaveCount(100);
+  const message = page.locator('[id="history:191"]');
+  await message.evaluate((node) => node.scrollIntoView({ block: 'start' }));
+  await expect(message).toBeInViewport();
+  await expect(page.getByRole('button', { name: '回到底部' })).toBeVisible();
+  const offset = (await message.boundingBox())!.y;
+  await page.keyboard.press('Meta+4');
+  await expect(page.getByLabel('记忆浏览')).toBeVisible();
+  await resize(app, page, 760, 540);
+  await page.keyboard.press('Meta+1');
+  await expect(message).toBeInViewport();
+  expect(Math.abs((await message.boundingBox())!.y - offset)).toBeLessThanOrEqual(1);
+  await resize(app, page, 1120, 760);
+  await page.getByRole('button', { name: '回到底部' }).click();
+  await expect(page.locator('.assistant table')).toBeInViewport();
+  await page.getByRole('navigation', { name: '侧栏导航' }).getByRole('button', { name: '任务', exact: true }).click();
+  const cards = page.locator('.task-card');
+  await expect(cards).toHaveCount(40);
+  await expect(cards.first()).toContainText('待投递');
+  await expect(cards.nth(1)).toContainText('等待重试');
+  await page.getByRole('button', { name: /显示更多任务/ }).click();
+  await expect(cards).toHaveCount(80);
+  await page.getByRole('button', { name: /^需关注/ }).click();
+  await expect(cards).toHaveCount(2);
+  await page.getByRole('button', { name: /^进行中/ }).click();
+  await expect(cards).toHaveCount(8);
+  await page.getByRole('button', { name: /^已安排/ }).click();
+  await page.getByLabel('搜索任务').fill('#219');
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toHaveAttribute('data-task-id', '219');
+  await page.getByLabel('搜索任务').fill('不存在的任务');
+  await page.getByRole('button', { name: '查看全部任务' }).click();
+  await expect(cards).toHaveCount(40);
+  await resize(app, page, 480, 540);
+  await cards.nth(1).locator('summary').click();
+  await expect(cards.nth(1).locator('.markdown')).toContainText('LongIdentifier');
+  expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+  await page.keyboard.press('Meta+3');
+  await expect(page.locator('.session-card')).toHaveCount(40);
+  await page.getByLabel('搜索会话').fill('other-59');
+  await expect(page.locator('.session-card')).toHaveCount(1);
+  await page.locator('.session-card summary').click();
+  await expect(page.getByRole('button', { name: '复制继续命令' })).toBeVisible();
+  expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+  await page.keyboard.press('Meta+4');
+  await page.getByLabel('搜索记忆').fill('离线副本');
+  await expect(page.getByLabel('选择记忆笔记')).toHaveValue('');
+  await page.getByLabel('选择记忆笔记').selectOption('主题/备份.md');
+  await expect(page.getByRole('heading', { name: '核对清单' })).toBeVisible();
+  await page.keyboard.press('Meta+5');
+  const sources = page.getByLabel('选择记录来源');
+  await expect(sources.locator('option')).toHaveCount(95);
+  await sources.selectOption('cortana:task:189');
+  await expect(page.getByRole('region', { name: '记录内容' })).toContainText('任务 #189');
+  await page.getByRole('textbox', { name: '搜索记录' }).fill('历史记录');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(page.locator('.hit')).toHaveCount(50);
+  await page.locator('.hit').last().click();
+  await expect(page.locator('.highlight-entry mark')).toBeInViewport();
+  await page.screenshot({ path: info.outputPath('compact-search.png'), animations: 'disabled', scale: 'css' });
+  expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+});
+
+test('keeps server discovery and diagnostics accessible in compact layouts', async ({ launch }) => {
+  const { app, page } = await launch({ scene: 'large' });
+  await expect(composer(page)).toBeEnabled();
+  await resize(app, page, 480, 540);
+  await page.keyboard.press('Meta+6');
+  const servers = page.locator('.server-card');
+  await expect(servers).toHaveCount(6);
+  await page.getByRole('button', { name: '查看全部 20 台服务器' }).click();
+  await expect(servers).toHaveCount(20);
+  const query = page.getByLabel('搜索服务器');
+  await query.fill('server_17');
+  await expect(servers).toHaveCount(1);
+  await servers.locator('summary').click();
+  await expect(servers.locator('.fields')).toBeVisible();
+  await page.getByLabel('提示词服务器').selectOption('notes');
+  await page.getByRole('button', { name: '发现提示词' }).click();
+  await expect(page.getByText('工作小结')).toBeVisible();
+  expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+  await page.keyboard.press('Meta+,');
+  await expect(page.getByLabel('外观')).toBeInViewport();
+  await expect(page.locator('.log-tail')).toBeHidden();
+  await page.locator('.backend-log summary').click();
+  await expect(page.locator('.log-tail')).toContainText('Fake Cortana backend ready.');
+  await expect(page.getByRole('button', { name: '复制日志' })).toBeVisible();
+  expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+});
+
+test('scrolls wide Markdown tables locally without moving the conversation or composer', async ({ launch }, info) => {
+  const { app, page } = await launch({ scene: 'small' });
+  await resize(app, page, 480, 540);
+  await send(page, '查看多列报表');
+  const table = page.locator('.chat-scroll .table-scroll');
+  await expect(table.getByRole('columnheader')).toHaveCount(9);
+  await expect(table.getByText('核对后发布')).not.toBeInViewport();
+  await table.evaluate((node) => { node.scrollLeft = node.scrollWidth; });
+  await expect(table.getByText('核对后发布')).toBeInViewport();
+  await expectComposerAccessible(page);
+  expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+  await page.screenshot({ path: info.outputPath('wide-table.png'), scale: 'css' });
+});
+
+// Chromium serializes color-mix as color(srgb …), even for fully opaque colors.
+const fillAlpha = (element: Locator, pseudo?: string) => element.evaluate((node, pseudo) => {
+  const context = new OffscreenCanvas(1, 1).getContext('2d')!;
+  context.fillStyle = getComputedStyle(node, pseudo).backgroundColor;
+  context.fillRect(0, 0, 1, 1);
+  return context.getImageData(0, 0, 1, 1).data[3] / 255;
+}, pseudo);
+
+test('keeps the document opaque and separates the scrolled toolbar and floating controls from the content', async ({ launch }) => {
+  const { app, page } = await launch({ scene: 'large' });
+  await expect(composer(page)).toBeEnabled();
+  const media = await page.context().newCDPSession(page);
+  const setMedia = (transparency: string, motion: string, contrast = 'no-preference') =>
+    media.send('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-reduced-transparency', value: transparency },
+      { name: 'prefers-reduced-motion', value: motion },
+      { name: 'prefers-contrast', value: contrast },
+    ] });
+  try {
+    await setMedia('no-preference', 'no-preference');
+    const input = page.locator('.composer-field');
+    const title = page.locator('.chat-topbar');
+    const timeline = page.locator('.chat-scroll');
+    const bubble = page.locator('.owner-text').last();
+    await expect(input).toHaveCSS('backdrop-filter', /blur\(.+url\(.+glass-input/);
+    await expect(title).toHaveCSS('backdrop-filter', /blur/);
+    await expect(page.locator('.message.assistant > .prose').last()).toHaveCSS('backdrop-filter', 'none');
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+      await expect(page.locator('.workspace')).toHaveCSS('background-image', /linear-gradient.*rgb\(/);
+      await expect(page.locator('.sidebar')).toHaveCSS('background-color', /rgba\(/);
+      // Keep the document itself free of gradients, filters and luminous outlines.
+      await expect(bubble).toHaveCSS('background-image', 'none');
+      await expect(bubble).toHaveCSS('box-shadow', 'none');
+      await expect(bubble).toHaveCSS('backdrop-filter', 'none');
+      const alpha = await fillAlpha(bubble);
+      expect(alpha).toBeGreaterThan(0);
+      expect(alpha).toBeLessThanOrEqual(.24);
+    }
+
+    // Ensure the scroll edges cover the document without hiding the first or last row.
+    const end = await timeline.evaluate((node) => {
+      const last = node.lastElementChild!.getBoundingClientRect();
+      const form = document.querySelector('.composer')!.getBoundingClientRect();
+      return { below: node.getBoundingClientRect().bottom - form.top, gap: form.top - last.bottom };
+    });
+    expect(end.below).toBeGreaterThan(0);
+    expect(end.gap).toBeGreaterThan(0);
+    await timeline.evaluate((node) => { node.scrollTop -= 140; });
+    await expect(page.getByRole('button', { name: '回到底部' })).toBeVisible();
+    await expectComposerAccessible(page);
+
+    await page.keyboard.press('Meta+2');
+    const newTask = page.getByRole('button', { name: '新任务', exact: true });
+    expect(await fillAlpha(newTask)).toBeLessThanOrEqual(.25);
+    await expect(newTask).toHaveCSS('background-image', /gradient/);
+    const segment = page.locator('.task-filters');
+    expect(await fillAlpha(segment, '::before')).toBeCloseTo(await fillAlpha(newTask));
+    await expect.poll(() => segment.evaluate((node) => getComputedStyle(node, '::before').backgroundImage))
+      .toContain('gradient');
+    for (const width of [1120, 480]) {
+      await resize(app, page, width, 540);
+      await page.locator('.work-list').evaluate((node) => { node.scrollTop = 0; });
+      const toolbar = page.locator('.work-toolbar');
+      await expect(page.locator('.view-header')).toHaveCSS('backdrop-filter', 'none');
+      const bar = (await toolbar.boundingBox())!;
+      const first = (await page.locator('.task-card').first().boundingBox())!;
+      const header = (await page.locator('.view-header').boundingBox())!;
+      expect(Math.abs(bar.y - header.y - header.height)).toBeLessThanOrEqual(.5);
+      expect(first.y).toBeGreaterThanOrEqual(bar.y + bar.height - .5);
+      await page.locator('.work-list').evaluate((node) => { node.scrollTop = 240; });
+      await expect(page.locator('.view-header')).toHaveCSS('backdrop-filter', /blur/);
+      await expect(toolbar).toHaveCSS('backdrop-filter', /blur/);
+      expect(Math.abs((await toolbar.boundingBox())!.y - bar.y)).toBeLessThanOrEqual(.5);
+    }
+    await page.keyboard.press('Meta+1');
+    await setMedia('reduce', 'reduce');
+    await expect(input).toHaveCSS('backdrop-filter', 'none');
+    await expect(title).toHaveCSS('backdrop-filter', 'none');
+    await expect.poll(() => fillAlpha(input)).toBe(1);
+    await expect.poll(() => fillAlpha(bubble)).toBe(1);
+    await expect(bubble).not.toHaveCSS('background-image', /gradient/);
+    await expect(page.locator('.chat-title .presence-mark circle')).toHaveCSS('animation-name', 'none');
+    // The buttons share the same glass as the message field.
+    await input.getByRole('button', { name: '应用命令' }).hover();
+    await page.mouse.down();
+    try {
+      await expect.poll(() => fillAlpha(input)).toBe(1);
+      await expect(input).toHaveCSS('backdrop-filter', 'none');
+    } finally {
+      await page.mouse.move(4, 125);
+      await page.mouse.up();
+    }
+    await openMenu(page);
+    await expect(page.locator('.feature-menu')).toHaveCSS('backdrop-filter', 'none');
+    await expect(page.locator('.feature-menu')).toHaveCSS('animation-name', 'none');
+    await page.keyboard.press('Escape');
+    await setMedia('no-preference', 'no-preference', 'more');
+    await expect(input).toHaveCSS('backdrop-filter', 'none');
+    await expect.poll(() => fillAlpha(bubble)).toBe(1);
+    await expectComposerAccessible(page);
+    await page.keyboard.press('Meta+2');
+    await expect.poll(() => fillAlpha(newTask)).toBe(1);
+    await expect.poll(() => fillAlpha(segment, '::before')).toBe(1);
+    await expect(newTask).not.toHaveCSS('background-image', /gradient/);
+    await expect.poll(() => segment.evaluate((node) => getComputedStyle(node, '::before').backgroundImage))
+      .not.toContain('gradient');
+  } finally {
+    await media.detach();
+  }
+});
+
+test('keeps the command menu interactive above a compact approval sheet', async ({ launch }) => {
+  const { app, page } = await launch();
+  await resize(app, page, 480, 540);
+  await expect(composer(page)).toBeEnabled();
+  await send(page, '需要确认');
+  await expect(approvals(page)).toBeInViewport();
+  await expectRailPlacement(page, 'overlay');
+  await expect(rail(page)).toHaveCSS('backdrop-filter', /glass-popover/);
+  await composer(page).fill('/');
+  await page.getByRole('option', { name: /整理记忆/ }).click();
+  await expect(composer(page)).toHaveValue('/dream');
+  await expect(approvals(page)).toBeVisible();
+  await expect(page.locator('.command-menu')).toHaveCount(0);
+});
+
+test('replies to a chosen bubble, preserves the draft and follows the reference across history pages', async ({ launch }, info) => {
+  const { app, page } = await launch({ scene: 'large' });
+  const input = composer(page);
+  const draft = page.getByRole('group', { name: '正在回复' });
+  const item = (id: number) => page.locator(`.chat-scroll [data-history-id="${id}"]`);
+  const pick = (id: number) => item(id).getByRole('button', { name: '回复此消息' }).click();
+  await expect(input).toBeEnabled();
+  await input.fill('明天再提醒我一次');
+  await pick(259);
+  await expect(draft).toContainText('周二那篇');
+  await expect(input).toBeFocused();
+  await pick(260);
+  await expect(draft).toContainText('这周有哪些需要我跟进的事');
+  await expect(draft).not.toContainText('周二那篇');
+  await input.press('Escape');
+  await expect(draft).toHaveCount(0);
+  await expect(input).toHaveValue('明天再提醒我一次');
+  await pick(257);
+  await expect(draft).toContainText('本周阅读清单已整理');
+  await page.keyboard.press('Meta+2');
+  await page.keyboard.press('Meta+1');
+  await expect(draft).toContainText('本周阅读清单已整理');
+  await expect(input).toHaveValue('明天再提醒我一次');
+  for (const [width, height] of [[1120, 760], [760, 540], [480, 540]]) {
+    await resize(app, page, width, height);
+    await expectComposerAccessible(page);
+    await expect(draft.getByRole('button', { name: '取消回复' })).toBeInViewport();
+    expect((await workspaceGeometry(page)).overflowing).toEqual([]);
+    await page.screenshot({ path: info.outputPath(`quote-${width}.png`), scale: 'css', animations: 'disabled' });
+  }
+  await draft.getByRole('button', { name: '取消回复' }).click();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue('明天再提醒我一次');
+  await pick(259);
+  await input.fill('/stop');
+  await input.press('Enter');
+  await expect(page.locator('.composer .error-line')).toContainText('取消回复');
+  await expect(draft).toBeVisible();
+  await input.fill('我说的是这篇文章。');
+  await input.press('Enter');
+  const sent = page.locator('.message.owner').filter({ hasText: '我说的是这篇文章。' });
+  await expect(sent.locator('.reply-quote')).toContainText('周二那篇');
+  await expect(sent.locator('.owner-text')).toHaveText('我说的是这篇文章。');
+  await expect(draft).toHaveCount(0);
+  await expect(sent.getByRole('button', { name: '回复此消息' })).toBeVisible();
+  await expect(page.getByText('一切正常', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(sent.locator('.reply-quote')).toContainText('周二那篇');
+  await sent.locator('.reply-quote').click();
+  await expect(item(259)).toHaveClass(/notification-target/);
+  await page.locator('.chat-scroll').evaluate((node) => { node.scrollTop = 0; });
+  await pick(178);
+  await input.fill('针对之前的阅读笔记再补充一点。');
+  await input.press('Enter');
+  await expect(page.getByText('一切正常', { exact: true })).toHaveCount(2);
+  await page.reload();
+  const quoted = page.locator('.message.owner').filter({ hasText: '针对之前的阅读笔记' }).locator('.reply-quote');
+  await expect(quoted).toContainText('阅读笔记 178');
+  await expect(item(178)).toHaveCount(0);
+  await quoted.click();
+  await expect(item(178)).toBeInViewport();
+  await expect(item(178)).toHaveClass(/notification-target/);
 });

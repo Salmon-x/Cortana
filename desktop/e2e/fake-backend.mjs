@@ -27,7 +27,7 @@ async function run() {
   const status = {
     protocol: Number(process.env.CORTANA_FAKE_PROTOCOL ?? 4), version: '0.1.0-test', config_path: config, data_dir: data,
     timezone: '+08:00', model: 'cortana-test-model', tape: 'desktop',
-    features: { claude_code: true, files: 'auto', shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
+    features: { reply_to: true, claude_code: true, files: 'auto', shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
   };
   const desktop = {
     name: 'desktop', label: '桌面', configured: true, enabled: true, state: 'running', detail: '桌面对话可用。',
@@ -118,6 +118,8 @@ async function run() {
     id: index + 1, at: ago(1560 - index), role: index % 2 ? 'cortana' : 'owner',
     text: index === 0 ? '最早的测试消息' : '归档对话样例 ' + (index + 1),
   }));
+  history[52].text = '把昨天的会议记录留一份备份。';
+  history[53].text = '已备份，原文件也保留了。';
   history.push(
     { id: 55, at: ago(35), role: 'owner', text: '帮我回顾一下今天的记录。' },
     { id: 56, at: ago(34), role: 'cortana', text: '今天的笔记已经归档。还有两件事可以留到明天：核对备份和更新阅读清单。',
@@ -141,6 +143,49 @@ async function run() {
     { id: 58, at: ago(4), role: 'owner', text: '好，明天上午提醒我看阅读清单。' },
     { id: 59, at: ago(3), role: 'cortana', text: '已记下。我会在明天上午提醒你。' },
   );
+  // Alternate offline datasets exercise startup, pagination and long, mixed-width content.
+  const scene = process.env.CORTANA_FAKE_SCENE;
+  if (scene === 'empty' || scene === 'small') {
+    history.length = tasks.length = sessions.length = 0;
+    if (scene === 'small') {
+      history.push({ id: 1, at: ago(2), role: 'owner', text: '到家了。' },
+        { id: 2, at: ago(1), role: 'cortana', text: '好，早点休息。' });
+    }
+  } else if (scene === 'large') {
+    const summaries = ['整理了周会笔记。', '备份核对完成。', '本周阅读清单已整理，共 6 篇。', '更新了项目清单。', '报告已生成。'];
+    history.length = 0;
+    const recent = {
+      254: '下周有几场评审？', 255: '两场，分别在周一和周四。',
+      256: '帮我把这周读过的文章整理成一份清单。',
+      258: '哪一篇值得重读？', 259: '周二那篇《城市与河流》。你在第三节做了好几处批注。',
+    };
+    for (let id = 1; id < 260; id++) {
+      history.push({ id, at: ago(262 - id), role: id % 2 ? 'cortana' : 'owner',
+        ...(id % 6 === 5 ? { source: 'task', task: id, text: summaries[id % 5] } : { text: recent[id] ?? '阅读笔记 ' + id }) });
+    }
+    history.push({ id: 260, at: ago(2), role: 'owner', text: '这周有哪些需要我跟进的事？' },
+      { id: 261, at: ago(1), role: 'cortana',
+        text: '还有 **两件事** 需要你确认。\n\n| 事项 | 时间 | 进度 |\n| --- | --- | --- |\n| 产品评审 | 周一上午 | 等待反馈 |\n| 整理月报 | 周三下午 | 初稿完成 |\n\n我把资料分别整理好了。' });
+    const requests = [
+      '整理客户反馈，标记需要产品团队跟进的条目。', '提醒我查看下周的行程。', '汇总最近一次发布的检查结果。',
+      '整理周一评审要用的材料。', '核对本月差旅发票。', '检查本周备份是否完整。',
+      '整理相册中的重复照片。', '对比两份设计稿中的文字改动。', '把客户访谈归类，合并相似的建议。',
+    ];
+    for (let i = 0; i < 120; i++) {
+      const prompt = requests[i % requests.length];
+      tasks.push({ ...tasks[1], id: 100 + i, next: now + (i + 1) * hour,
+        prompt: i === 1 ? '对比版本 ' + 'LongIdentifier'.repeat(32) : prompt,
+        ...(i === 0 ? { pending_delivery: true } : {}),
+        ...(i === 1 ? { retry: { attempts: 2, max_attempts: 5, next_retry: now + hour, error: '连接超时' } } : {}),
+        ...(i >= 2 && i < 9 ? { start: 'now', running: true, every_minutes: null, origin: 'desktop' } : {}),
+      });
+    }
+    for (let i = 0; i < 60; i++) {
+      sessions.push({ ...sessions[1], id: 'other-' + i, title: '审查 ' + i + ' ' + '项目'.repeat(32),
+        cwd: '/tmp/' + 'component-'.repeat(28) + i });
+    }
+    for (let i = 0; i < 18; i++) servers.push({ ...server, name: 'long_server_'.repeat(5) + i });
+  }
   const transcript = Array.from({ length: 58 }, (_, index) => ({
     id: index + 1, at: ago(80 - index), kind: 'message', role: 'user', name: null,
     text: '历史记录 ' + (index + 1), is_error: false,
@@ -153,6 +198,7 @@ async function run() {
     { id: 62, at: ago(10), kind: 'event', role: null, name: 'run', text: '{"status":"ok","steps":2}', is_error: false },
   );
   const names = ['desktop', 'cli', 'telegram:sample', 'cortana:task:4', 'cortana:dream'];
+  if (scene === 'large') names.push(...Array.from({ length: 90 }, (_, i) => 'cortana:task:' + (i + 100)));
   const transcripts = new Map(names.map((name, index) => [
     name, name === 'desktop' ? transcript.sort((a, b) => a.id - b.id).map((entry) => ({ ...entry, id: entry.id * 3 }))
       : Array.from({ length: 3 }, (_, row) => ({
@@ -165,7 +211,7 @@ async function run() {
     const records = entries(name);
     return { name, entries: records.length, first_at: records[0].at, last_at: records.at(-1).at };
   }).sort((a, b) => b.last_at - a.last_at);
-  let nextEntry = transcript.at(-1).id * 3;
+  let nextEntry = Math.max(transcript.at(-1).id * 3, history.at(-1)?.id ?? 0);
   const prompts = new Map();
   const timers = new Set();
   const queue = [];
@@ -193,10 +239,12 @@ async function run() {
     event('activity', activity());
   }
 
-  function save(role, text, source) {
+  function save(role, text, source, turn) {
     const at = Date.now();
     const id = ++nextEntry;
-    history.push({ id, at, role, text, ...(source ? { source } : {}) });
+    history.push({ id, at, role, text, ...(source ? { source } : {}),
+      ...(role === 'owner' && turn?.reply_to ? { reply_to: turn.reply_to } : {}) });
+    if (turn) event('message_saved', { message_id: turn.id, role, history_id: id });
     entries('desktop').push({ id, at, kind: 'message', role: role === 'owner' ? 'user' : 'assistant',
       name: null, text, is_error: false });
     return at;
@@ -211,7 +259,7 @@ async function run() {
       }
     }
     finishStep(turn, cancelled ? 'interrupted' : error ? 'error' : 'done', error ? { error } : {});
-    if (text) save('cortana', text);
+    if (text) save('cortana', text, undefined, turn);
     event('turn_finished', { turn: turn.id, text, error, cancelled });
     active.delete(turn.context);
     announce();
@@ -288,7 +336,7 @@ async function run() {
     let index;
     while ((index = queue.findIndex(({ context }) => context === turn.context)) !== -1 && !queue[index].command) {
       const [message] = queue.splice(index, 1);
-      save('owner', message.text);
+      save('owner', message.text, undefined, message);
       event('interjected', { turn: turn.id, message_id: message.id });
     }
     announce();
@@ -312,7 +360,7 @@ async function run() {
 
   function startTurn(turn) {
     active.set(turn.context, turn);
-    save('owner', turn.text);
+    save('owner', turn.text, undefined, turn);
     event('turn_started', { turn: turn.id });
     announce();
     if (turn.text === '模拟连接中断') {
@@ -337,6 +385,14 @@ async function run() {
     }
     if (turn.text === '查看实时处理过程') {
       streamDetailedProgress(turn);
+      return;
+    }
+    if (turn.text === '查看多列报表') {
+      finish(turn, [
+        '| 项目 | 日期 | 负责人 | 计划 | 状态 | 完成量 | 备注 | 进度 | 下一步 |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+        '| 整理周报 | 下周一 | 我 | 周报 | 待审批 | 3 份 | 需要补充 | 80% | 核对后发布 |',
+      ].join('\n'));
       return;
     }
     if (turn.text === '查看输出文件') {
@@ -376,7 +432,7 @@ async function run() {
       interject(turn);
       const text = '我找到了相关记录。';
       const at = save('cortana', text, 'reply');
-      event('message', { kind: 'reply', turn: turn.id, text, at });
+      event('message', { kind: 'reply', turn: turn.id, text, at, history_id: nextEntry });
       finishStep(turn, 'done', metrics);
       startStep(turn, 2, true);
       event('reasoning', { turn: turn.id, step: 2, delta: '根据备份笔记总结。' });
@@ -389,7 +445,7 @@ async function run() {
         finish(turn, '已查到备份' + end);
         const taskText = '[Task #4] 今天的工作记录已归档，明天需要跟进两项。';
         const taskAt = save('cortana', taskText, 'task');
-        event('message', { kind: 'task', task: 4, text: taskText, at: taskAt });
+        event('message', { kind: 'task', task: 4, text: taskText, at: taskAt, history_id: nextEntry });
         event('message', { kind: 'notice', text: '笔记服务器的目录缓存已刷新。', at: Date.now() });
       }, 650);
     }, 440);
@@ -402,7 +458,7 @@ async function run() {
 
   const handlers = {
     send(params) {
-      validateParams(params, ['message_id', 'text']);
+      validateParams(params, ['message_id', 'text', 'reply_to']);
       if (typeof params?.text !== 'string' || !params.text.trim() || typeof params.message_id !== 'string') throw new Error('消息不能为空。');
       if (params.text.startsWith('fake channels ')) {
         const { state, ...options } = JSON.parse(params.text.slice('fake channels '.length));
@@ -412,7 +468,10 @@ async function run() {
       const { message_id: id, text } = params;
       const command = /^\s*\/(?:start|dream|mcp|skill)(?:\s|$)/.test(text);
       const context = text.startsWith('并行 ') ? id : 'desktop';
-      queue.push({ id, text, context, command });
+      const target = history.find((item) => item.id === params.reply_to);
+      if (params.reply_to != null && !target) throw new Error('原消息不可用。');
+      const reply_to = target && { id: target.id, role: target.role, text: target.text.slice(0, 200) };
+      queue.push({ id, text, context, command, reply_to });
       announce();
       pump();
       return {};

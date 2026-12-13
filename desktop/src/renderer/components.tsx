@@ -1,4 +1,4 @@
-import { createContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { createContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { externalUrl } from '../shared/desktop.js';
 import { api } from './api';
@@ -7,7 +7,14 @@ import { renderMarkdown, sanitizePrompt } from './sanitize';
 
 const iconPaths = {
   chat: <path d="M20 11.5a7.6 7.6 0 0 1-8 7.4 9 9 0 0 1-2.7-.4L5 20l1.1-3.7A7 7 0 0 1 4 11.5a7.6 7.6 0 0 1 8-7.4 7.6 7.6 0 0 1 8 7.4Z"/>,
-  tasks: <><circle cx="12" cy="12" r="8"/><path d="M12 7.5v5h3.5"/></>,
+  tasks: <path d="m3 6.5 1.7 1.7L8 4.9M11 6.5h10M3 13l1.7 1.7L8 11.4M11 13h10M4 19h1m6 0h10"/>,
+  clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5l3 2"/></>,
+  active: <><circle cx="12" cy="12" r="8.5" opacity=".28"/><path d="M12 3.5a8.5 8.5 0 0 1 7.36 12.75"/><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"/></>,
+  attention: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5.2M12 16v.1"/></>,
+  repeat: <path d="m14 3 3 3-3 3M4 11v-1a4 4 0 0 1 4-4h9m-7 15-3-3 3-3m10-2v1a4 4 0 0 1-4 4H7"/>,
+  panelLeft: <><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9 4.5v15" /></>,
+  plus: <path d="M12 5v14M5 12h14"/>,
+  result: <><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m0 9 2.7 2.5L16 11"/><rect x="8" y="3" width="8" height="4" rx="1.5"/></>,
   code: <><path d="M7.5 7 3 12l4.5 5M16.5 7l4.5 5-4.5 5M14 5.5l-4 13"/></>,
   memory: <><path d="M12 6.5c-2.7-1.8-5.7-2-8.3-.8v12c2.7-1.2 5.6-1 8.3.8 2.7-1.8 5.6-2 8.3-.8v-12c-2.6-1.2-5.6-1-8.3.8Zm0 0v12"/></>,
   records: <><rect x="5" y="4.5" width="14" height="15" rx="2"/><path d="M9 9h6m-6 3.5h6M9 16h4"/></>,
@@ -31,6 +38,7 @@ const iconPaths = {
   search: <><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/></>,
   refresh: <><path d="M19.5 12a7.5 7.5 0 1 1-2-5.1L19.5 9m0-4v4h-4"/></>,
   arrow: <path d="M6 12h12m-5-5 5 5-5 5"/>,
+  reply: <path d="m10 5-7 6 7 6v-4c5.3 0 8.3 1.5 11 5.6C20.5 11.8 16.8 8.7 10 8.7Z"/>,
   shield: <path d="M12 3.8 19 7v5c0 4.1-2.8 6.7-7 8.4-4.2-1.7-7-4.3-7-8.4V7l7-3.2Zm-2.7 8.4 1.7 1.7 3.7-3.8"/>,
   check: <path d="m6 12 4 4 8-8"/>,
   down: <path d="m6 9 6 6 6-6"/>,
@@ -201,6 +209,16 @@ export function Confirm({ title, children, action, cancelLabel = '返回', onCan
       <button className="button danger" onClick={onConfirm}>{action}</button>
     </div>
   </dialog>;
+}
+
+function onWindowResize(update: () => void) {
+  window.addEventListener('resize', update);
+  return () => window.removeEventListener('resize', update);
+}
+
+/** Sample all panel thresholds from the same window size during resize. */
+export function useMinWidth(width: number) {
+  return useSyncExternalStore(onWindowResize, () => window.innerWidth >= width, () => true);
 }
 
 export function useClock(active: boolean) {
