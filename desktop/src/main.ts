@@ -200,7 +200,9 @@ function createWindow() {
     paintWhenInitiallyHidden: true,
     focusable: !testMode,
     titleBarStyle: 'hiddenInset',
-    // Only the navigation and frame reveal the system material.
+    // Chromium must create a translucent widget before AppKit installs the glass.
+    // A clear background alone lets the previous frame bleed into transparent areas.
+    transparent: process.platform === 'darwin',
     backgroundColor: '#00000000',
     webPreferences: {
       preload: join(dist, 'preload.cjs'),

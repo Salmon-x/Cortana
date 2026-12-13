@@ -15,8 +15,6 @@ static bool attachGlass(void *handle) {
             glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             // The window owns the clipping shape and the lifetime of the view.
             glass.cornerRadius = 0;
-            window.opaque = NO;
-            window.backgroundColor = NSColor.clearColor;
             [root addSubview:glass positioned:NSWindowBelow relativeTo:nil];
             return glass.superview == root;
         }

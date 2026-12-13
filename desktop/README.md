@@ -95,6 +95,8 @@ npm run e2e
 
 `npm run e2e` 使用 `e2e/fake-backend.mjs`，截图按主题和窗口尺寸写入 Playwright 输出目录。可以用 `npm run e2e -- --output /tmp/cortana-e2e` 指定临时目录。
 
+macOS 的窗口透明度须在创建 `BrowserWindow` 时声明。隐藏窗口的 `capturePage` 只能检查 Chromium 画面，无法检查系统合成后的玻璃层。改动窗口材质时，在可见的独立测试窗口中分别检查浅色和深色外观。窗口宽度至少为 1080 像素，展开侧栏，连续用 ⌘K 和 Esc 开关菜单六次，再从「Claude Code」切到「记忆」。不移动窗口或强制刷新，确认侧栏上没有菜单图标、短标题右侧没有旧字样，再收放侧栏并缩放窗口复查。
+
 签名集成测试在 macOS 上使用独立临时钥匙串。真实后端测试需要支持协议 v4 的可执行文件。以下命令从仓库根目录开始，在独立目录构建和打包。离线验证或 CI 没有证书时，可显式指定 `CORTANA_SIGN_IDENTITY=-` 使用 ad-hoc 签名。
 
 ```sh

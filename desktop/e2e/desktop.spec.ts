@@ -807,15 +807,23 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   await expect(stopAll(page)).toHaveCount(0);
 });
 
-test('clears both menu surfaces on dismissal, even when changing menus during the first frame', async ({ launch }) => {
+test('clears both menu surfaces in the renderer, even when changing menus during the first frame', async ({ launch }) => {
   const { app, page } = await launch({ scene: 'small' });
   await expect(composer(page)).toBeEnabled();
+  if (process.platform === 'darwin') {
+    // A transparent macOS window still needs native resizing, zoom and a shadow.
+    expect(await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      return { resizable: win.isResizable(), maximizable: win.isMaximizable(), fullscreenable: win.isFullScreenable(),
+        shadow: win.hasShadow() };
+    })).toEqual({ resizable: true, maximizable: true, fullscreenable: true, shadow: true });
+  }
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   const commands = page.getByRole('listbox', { name: '应用命令' });
   const frame = () => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() =>
     requestAnimationFrame(() => resolve()))));
-  // Sample the previous popup footprint. This catches retained pixels even when
-  // the DOM has unmounted. Never show the window or invalidate it to force a pass.
+  // capturePage samples Chromium before the macOS window compositor. For the
+  // separate native glass check see desktop/README.md. Don't force a repaint here.
   const sample = async (rect: { x: number; y: number; width: number; height: number }) =>
     app.evaluate(async ({ BrowserWindow }, bounds) => {
       const window = BrowserWindow.getAllWindows()[0];
