@@ -100,8 +100,13 @@ export function FeatureMenu({ id, presence, trigger, onClose, ...links }: Naviga
       const target = event.target;
       if (target instanceof Node && !menu.current?.contains(target) && !trigger.current?.contains(target)) onClose();
     };
+    const blur = () => onClose();
     document.addEventListener('pointerdown', outside);
-    return () => document.removeEventListener('pointerdown', outside);
+    window.addEventListener('blur', blur);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      window.removeEventListener('blur', blur);
+    };
   }, [trigger, onClose]);
 
   const moveFocus = (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -115,7 +120,10 @@ export function FeatureMenu({ id, presence, trigger, onClose, ...links }: Naviga
     buttons[next]?.focus();
   };
 
-  return <div className="feature-menu" id={id} ref={menu}>
+  return <div className="feature-menu" id={id} ref={menu} onBlur={(event) => {
+    const next = event.relatedTarget;
+    if (next instanceof Node && !event.currentTarget.contains(next) && !trigger.current?.contains(next)) onClose();
+  }}>
     <header className="menu-identity">
       <PresenceMark small state={presence} /><strong>Cortana</strong>
       <span className="presence-status" role="status" data-presence={presence}>{presenceLabels[presence]}</span>

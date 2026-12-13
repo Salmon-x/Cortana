@@ -56,8 +56,8 @@ function Quote({ target }: { target: ReplyReference }) {
   </button>;
 }
 
-function Composer({ busy, disabled, value, box, onSend }: {
-  busy: boolean; disabled: boolean; value: MessageDraft; box: RefObject<HTMLTextAreaElement | null>;
+function Composer({ busy, disabled, featureMenuOpen, value, box, onSend }: {
+  busy: boolean; disabled: boolean; featureMenuOpen: boolean; value: MessageDraft; box: RefObject<HTMLTextAreaElement | null>;
   onSend: (text: string, attachments: DraftAttachment[]) => Promise<boolean>;
 }) {
   const { text: draft, setText: setDraft, replyTo, setReplyTo, files, sending, error: sendError, setError: setSendError } = value;
@@ -69,9 +69,13 @@ function Composer({ busy, disabled, value, box, onSend }: {
   const menuId = useId();
   const hasFiles = files.drafts.length > 0;
   const choices = !hasFiles && !replyTo && draft.startsWith('/') ? commands.filter(({ command }) => command.startsWith(draft)) : [];
-  const showMenu = menuOpen && choices.length > 0 && !disabled && !sending;
+  const showMenu = menuOpen && choices.length > 0 && !disabled && !sending && !featureMenuOpen;
   const canSend = !disabled && !sending && !files.importing && (!!draft.trim() || hasFiles);
   const canEditFiles = !disabled && !sending && !files.importing;
+
+  useEffect(() => {
+    if (featureMenuOpen) setMenuOpen(false);
+  }, [featureMenuOpen]);
 
   useEffect(() => {
     if (!showMenu) return;
@@ -79,9 +83,18 @@ function Composer({ busy, disabled, value, box, onSend }: {
       const target = event.target as Node;
       if (!menu.current?.contains(target) && !toggle.current?.contains(target) && target !== box.current) setMenuOpen(false);
     };
+    const blur = () => setMenuOpen(false);
     document.addEventListener('pointerdown', outside);
-    return () => document.removeEventListener('pointerdown', outside);
+    window.addEventListener('blur', blur);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      window.removeEventListener('blur', blur);
+    };
   }, [box, showMenu]);
+
+  useLayoutEffect(() => {
+    if (showMenu && selection >= 0) menu.current?.children[selection]?.scrollIntoView?.({ block: 'nearest' });
+  }, [showMenu, selection]);
 
   const useChoice = (index: number) => {
     setDraft(choices[index].command);
@@ -360,6 +373,12 @@ const HistoryMessage = memo(function HistoryMessage({ item, timezone }: { item: 
   </Reply>;
 });
 
+function dated(days: Set<string>, day: string, key: string, content: ReactNode) {
+  const divider = !days.has(day);
+  days.add(day);
+  return <Fragment key={key}>{divider && <p className="day-divider"><span>{day}</span></p>}{content}</Fragment>;
+}
+
 export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, timezone, history, historyError, restoreError, loadOlder, loadHistory,
   send, answer, answering, target, clearTarget, readingPosition, menuButton, featureMenuOpen, sleepPending,
   canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory, tasksState, tasksError, refreshTasks,
@@ -634,21 +653,19 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
   const saved = useMemo(() => visibleHistory(history, chat.items), [history, chat.items]);
   const empty = !!history && !saved.length && !chat.items.length && !historyError && !restoreError;
   const welcome = empty && !overlay;
-  const timeline = useMemo(() => {
+  // Streaming a reply must not rebuild every saved row or format every historic date.
+  const earlierRows = useMemo(() => {
     const days = new Set<string>();
-    const dated = (at: number, key: string, content: ReactNode) => {
-      const { day } = localTime(at, timezone);
-      const divider = !days.has(day);
-      days.add(day);
-      return <Fragment key={key}>{divider && <p className="day-divider"><span>{day}</span></p>}{content}</Fragment>;
-    };
-    return <>
-      {saved.map((item) => dated(item.at, 'history:' + item.id, <HistoryMessage item={item} timezone={timezone} />))}
-      {chat.items.map((item) => dated(item.at, item.key, <Message item={item} timezone={timezone}
-        prompt={item.type === 'prompt' ? chat.prompts[item.id] : undefined}
-        hasPendingPrompt={item.type === 'turn' && waitingTurns.has(item.id)} onOpenPrompts={openPrompts} />))}
-    </>;
-  }, [saved, chat.items, chat.prompts, timezone, waitingTurns, openPrompts]);
+    const rows = saved.map((item) => dated(days, localTime(item.at, timezone).day,
+      'history:' + item.id, <HistoryMessage item={item} timezone={timezone} />));
+    return { days, rows };
+  }, [saved, timezone]);
+  const liveRows = useMemo(() => {
+    const days = new Set(earlierRows.days);
+    return chat.items.map((item) => dated(days, localTime(item.at, timezone).day, item.key,
+      <Message item={item} timezone={timezone} prompt={item.type === 'prompt' ? chat.prompts[item.id] : undefined}
+        hasPendingPrompt={item.type === 'turn' && waitingTurns.has(item.id)} onOpenPrompts={openPrompts} />));
+  }, [earlierRows, chat.items, chat.prompts, timezone, waitingTurns, openPrompts]);
 
   const dragFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
   const activityLabel = pending.length > 0 ? `等你确认 ${pending.length}`
@@ -658,7 +675,7 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
     : runningTasks > 0 ? `${runningTasks} 项任务运行中` : '整理记忆中';
 
   return <LocalFileContext value={onLocalFile}><ReplyActions value={replies}><div className={'chat-surface' +
-    (docked ? ' has-rail' : overlay ? ' has-overlay' : '') + (welcome ? ' welcome' : '')}
+    (docked ? ' has-rail' : overlay ? ' has-overlay' : '') + (welcome ? ' welcome' : '') + (replyTo ? ' has-reply' : '')}
     onDragEnter={(event) => {
       if (!dragFiles(event)) return;
       event.preventDefault();
@@ -726,13 +743,14 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
       {historyError && <div className="actions"><ErrorLine>{historyError}</ErrorLine>
         <button className="button" onClick={() => void loadHistory()}>重新载入记录</button></div>}
       <ErrorLine>{restoreError}</ErrorLine>
-      {timeline}
+      {earlierRows.rows}
+      {liveRows}
     </section>
     <footer className="chat-bottom">
       {locating ? <button className="button jump-latest" aria-label="取消定位原消息" onClick={() => setLocating(undefined)}>
         正在定位…<Icon name="close" />
       </button> : showJump && <button className="button jump-latest" onClick={scrollToEnd}>回到底部<Icon name="down" /></button>}
-      <Composer busy={busy} disabled={!history} value={draft} box={box} onSend={submit} />
+      <Composer busy={busy} disabled={!history} featureMenuOpen={featureMenuOpen} value={draft} box={box} onSend={submit} />
       {welcome && !draft.text && !files.drafts.length && <TaskStarters onChoose={(text) => {
         draft.setText(text);
         box.current?.focus();

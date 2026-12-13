@@ -15,7 +15,9 @@ function needsAttention(server: McpServer) {
   return server.denied || !!server.last_error || server.state === 'failed';
 }
 
-function Server({ server, command, compact }: { server: McpServer; compact: boolean; command: (text: string) => void }) {
+function Server({ server, command, compact, configure }: {
+  server: McpServer; compact: boolean; command: (text: string) => void; configure: (server?: string) => void;
+}) {
   const oauth = server.logged_in === null ? '未启用' : server.logged_in ? '已登录' : '待登录';
   const interval = (ms: number) => Math.ceil(ms / 1000) + ' 秒';
   return <details className="surface server-card" open={!compact || needsAttention(server)}>
@@ -40,8 +42,11 @@ function Server({ server, command, compact }: { server: McpServer; compact: bool
       {server.denied && <Badge tone="danger">凭据被拒绝</Badge>}
     </div>
     <ErrorLine>{server.last_error}</ErrorLine>
-    {server.logged_in !== null && <button className="button" onClick={() => command('/mcp login ' + server.name)}>
-      {server.logged_in ? '重新登录' : '登录'}<Icon name="arrow" /></button>}
+    <div className="actions server-actions">
+      <button className="button" onClick={() => configure(server.name)}><Icon name="edit" />编辑配置</button>
+      {server.logged_in !== null && <button className="button quiet" onClick={() => command('/mcp login ' + server.name)}>
+        {server.logged_in ? '重新登录' : '登录'}<Icon name="arrow" /></button>}
+    </div>
   </details>;
 }
 
@@ -67,8 +72,8 @@ function PromptForm({ prompt, command }: { prompt: McpPrompt; command: (text: st
   </details>;
 }
 
-export function McpScreen({ command, notify, actions }: {
-  command: (text: string) => void; notify: Notify; actions: HTMLElement | null;
+export function McpScreen({ command, notify, actions, configure }: {
+  command: (text: string) => void; notify: Notify; actions: HTMLElement | null; configure: (server?: string) => void;
 }) {
   const status = useResource(loadStatus, 10_000);
   const [prompts, setPrompts] = useState<McpPrompt[] | null>(null);
@@ -113,6 +118,7 @@ export function McpScreen({ command, notify, actions }: {
 
   return <section className="pane-scroll" aria-label="MCP 状态">
     <HeaderActions target={actions}>
+      <button className="button quiet icon-button" title="配置 MCP 服务器" aria-label="配置 MCP 服务器" onClick={() => configure()}><Icon name="settings" /></button>
       <button className="button" disabled={status.loading} onClick={() => void status.refresh()}><Icon name="refresh" />刷新</button>
     </HeaderActions>
     {mcp && <div className="list-toolbar">
@@ -123,10 +129,11 @@ export function McpScreen({ command, notify, actions }: {
     </div>}
     <ErrorLine>{status.error}</ErrorLine>
     {status.loading && !status.data && <Empty>载入 MCP 状态…</Empty>}
-    {status.data && !status.data.enabled && <Empty>MCP 尚未启用。在配置文件中添加 [mcp] 后重启后端即可使用。</Empty>}
+    {status.data && !status.data.enabled && <div className="work-empty"><Icon name="mcp" /><h2>MCP 尚未启用</h2>
+      <button className="button primary" onClick={() => configure()}>配置服务器</button></div>}
     {mcp && <>
       {visible.length ? <div className="server-grid">{visible.map((server) =>
-        <Server key={server.name} server={server} compact={compact} command={command} />)}</div>
+        <Server key={server.name} server={server} compact={compact} command={command} configure={configure} />)}</div>
         : <Empty>{term ? '没有匹配的服务器。' : '没有已启用的 MCP 服务器。'}</Empty>}
       {servers.length > 6 && <button type="button" className="button quiet show-servers" aria-expanded={showAll}
         onClick={() => setShowAll(!showAll)}>{showAll ? '收起服务器列表' : `查看全部 ${servers.length} 台服务器`}</button>}

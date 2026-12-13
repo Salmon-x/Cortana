@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { createRoot } from 'react-dom/client';
 import { api } from './api';
 import { channelNeedsAttention } from './channels';
+import type { SettingsTarget } from './configuration';
 import { Badge, ErrorLine, Icon, LocalFileContext, PresenceMark, useClock, useMinWidth, type Notify } from './components';
 import { promptKey } from './conversation';
 import { FileViewer, useFileViewer } from './file-viewer';
@@ -13,12 +14,13 @@ import { ChatScreen } from './screens/chat';
 import { McpScreen } from './screens/mcp';
 import { MemoryScreen } from './screens/memory';
 import { RecordsScreen } from './screens/records';
-import { SettingsScreen } from './screens/settings';
+import { SettingsScreen, type LeaveSettings } from './screens/configuration-editor';
 import { ClaudeScreen, TasksScreen } from './screens/work';
 import { runningTaskCount } from './tasks';
 import { useDesktop } from './use-desktop';
 import './styles.css';
 import './material.css';
+import './screens/configuration.css';
 
 const root = document.getElementById('root')!;
 root.className = 'app-shell';
@@ -27,6 +29,9 @@ function App() {
   const desktop = useDesktop();
   const { backend, prefs, chat, send, stop, target, channels, channelError, refreshChannels, loginItemAvailable } = desktop;
   const [view, setView] = useState<View>('chat');
+  const [settingsEntry, setSettingsEntry] = useState<SettingsTarget>({ page: 'general' });
+  const [savedGeneration, setSavedGeneration] = useState<number>();
+  const settingsGuard = useRef<LeaveSettings | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [taskFocus, setTaskFocus] = useState<number>();
   const [collapsed, setCollapsed] = useState(false);
@@ -121,11 +126,16 @@ function App() {
     setMenuOpen(false);
     if (restoreFocus) menuTrigger.current?.focus();
   }, []);
-  const navigate = useCallback((next: View, task?: number) => {
-    closeViewer();
+  const navigate = useCallback((next: View, task?: number, entry?: SettingsTarget) => {
     setMenuOpen(false);
-    setTaskFocus(task);
-    setView(next);
+    const proceed = () => {
+      closeViewer();
+      setTaskFocus(task);
+      if (next === 'settings' || next === 'channels') setSettingsEntry(entry ?? { page: 'general' });
+      setView(next);
+    };
+    if (next !== 'settings' && settingsGuard.current) settingsGuard.current(proceed);
+    else proceed();
   }, [closeViewer]);
   const searchRecords = useCallback(() => {
     navigate('records');
@@ -207,7 +217,7 @@ function App() {
   const menuGroup = <div className="toolbar-group">{controls}</div>;
   const menuButton = sidebar ? null : menuGroup;
 
-  return <main className={'workspace' + (fileViewerDocked ? ' has-docked-viewer' : '') + (sidebar ? ' has-sidebar' : '')}
+  return <main className={'workspace' + (fileViewerDocked ? ' has-docked-viewer' : viewerOpen ? ' has-viewer' : '') + (sidebar ? ' has-sidebar' : '')}
     onScrollCapture={(event) => {
       const node = event.target;
       if (node instanceof HTMLElement && node.matches('.pane-scroll, .chat-scroll, .activity-body, .file-viewer')) {
@@ -228,6 +238,8 @@ function App() {
       <div className="header-actions" ref={setHeaderActions} />
     </header>}
     {showSettings ? <SettingsScreen backend={backend} prefs={prefs}
+      guard={settingsGuard} entry={settingsEntry} needsRestart={savedGeneration === backend.generation}
+      saved={() => setSavedGeneration(backend.generation)} openChannels={(field) => navigate('channels', undefined, { page: 'channels', field })}
       save={desktop.updatePrefs} restart={() => void restart()} restarting={restarting} notify={notify}
       loginItemAvailable={loginItemAvailable} now={now} actions={headerActions} />
       : phase === 'stopping' ? <section className="connection-screen" role="status">
@@ -241,7 +253,8 @@ function App() {
           {(phase === 'fatal' || phase === 'exited') && <>
             {backend?.configPath && <p className="path meta">{backend.configPath}</p>}
             <div className="actions">
-              <button className="button" onClick={openConfig}>打开配置文件</button>
+              <button className="button" onClick={() => navigate('settings', undefined, { page: 'model' })}>编辑设置</button>
+              <button className="button quiet" onClick={openConfig}>打开配置文件</button>
               <button className="button primary" disabled={restarting} onClick={() => void restart()}>
                 <Icon name="refresh" />{restarting ? '正在重连…' : phase === 'fatal' ? '重试' : '重新连接'}
               </button>
@@ -258,13 +271,14 @@ function App() {
             taskFocus={taskFocus} approvals={approvals} onReview={(id) => desktop.setTarget({ key: promptKey(id) })}
             onCompose={composeTask}
             refreshTasks={desktop.refreshTasks} ready={ready} /></LocalFileContext>
-            : view === 'claude' ? <ClaudeScreen notify={notify} actions={headerActions} />
+            : view === 'claude' ? <ClaudeScreen notify={notify} actions={headerActions} configure={() => navigate('settings', undefined, { page: 'claude_code' })} />
               : view === 'memory' ? <MemoryScreen sleeping={sleeping} sleep={{ ...sleep, run: () => void runSleep() }}
                 notify={notify} actions={headerActions} />
                 : view === 'records' ? <RecordsScreen searchRef={recordSearch} timezone={timezone} actions={headerActions} onLocalFile={viewer.open} />
-                  : view === 'mcp' ? <McpScreen command={command} notify={notify} actions={headerActions} />
+                  : view === 'mcp' ? <McpScreen command={command} notify={notify} actions={headerActions}
+                    configure={(server) => navigate('settings', undefined, { page: 'mcp', server })} />
                     : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={!!backend?.proxyConfigured}
-                      timezone={timezone} refresh={refreshChannels} actions={headerActions} />}
+                      timezone={timezone} refresh={refreshChannels} actions={headerActions} focusField={settingsEntry.field} />}
     {viewerOpen && <FileViewer viewer={viewer} canDock={canDock} notify={notify} />}
     {menuOpen && <FeatureMenu {...links} id={menuId} presence={presence} trigger={menuTrigger} onClose={closeMenu} />}
     {toast && <p className={'toast' + (toast.error ? ' error' : '')} role={toast.error ? 'alert' : 'status'}>{toast.text}</p>}

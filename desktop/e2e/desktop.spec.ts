@@ -807,6 +807,63 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   await expect(stopAll(page)).toHaveCount(0);
 });
 
+test('clears both menu surfaces on dismissal, even when changing menus during the first frame', async ({ launch }) => {
+  const { app, page } = await launch({ scene: 'small' });
+  await expect(composer(page)).toBeEnabled();
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const commands = page.getByRole('listbox', { name: '应用命令' });
+  const frame = () => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() =>
+    requestAnimationFrame(() => resolve()))));
+  // Sample the previous popup footprint. This catches retained pixels even when
+  // the DOM has unmounted. Never show the window or invalidate it to force a pass.
+  const sample = async (rect: { x: number; y: number; width: number; height: number }) =>
+    app.evaluate(async ({ BrowserWindow }, bounds) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const image = await window.webContents.capturePage(bounds, { stayHidden: true });
+      return [...image.resize({ width: 48, height: 48 }).toBitmap()];
+    }, rect);
+  const distance = (a: number[], b: number[]) => a.reduce((sum, v, i) => sum + Math.abs(v - b[i]), 0) / a.length;
+  for (const [width, theme] of [[480, 'light'], [1120, 'dark']] as const) {
+    await resize(app, page, width, 620);
+    await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
+    await composer(page).fill('/');
+    await expect(commands).toBeVisible();
+    await page.keyboard.press('Meta+k');
+    await expect(commands).toHaveCount(0);
+    await expect(featureNav(page)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.command-menu, .feature-menu')).toHaveCount(0);
+    await expect(composer(page)).toHaveValue('/');
+    for (const mode of ['feature', 'command']) {
+      const open = () => mode === 'feature' ? page.keyboard.press('Meta+k')
+        : page.getByRole('button', { name: '应用命令', exact: true }).evaluate((el) => (el as HTMLElement).click());
+      const menu = page.locator('.' + mode + '-menu');
+      await open();
+      await expect(menu).toHaveCSS('animation-name', 'none');
+      await frame();
+      const box = (await menu.boundingBox())!;
+      const rect = { x: Math.ceil(box.x + 3), y: Math.ceil(box.y + 3),
+        width: Math.floor(box.width - 6), height: Math.floor(box.height - 6) };
+      const visible = await sample(rect);
+      await page.keyboard.press('Escape');
+      await expect(menu).toHaveCount(0);
+      await frame();
+      const clean = await sample(rect);
+      expect(distance(visible, clean)).toBeGreaterThan(2);
+      for (const byMouse of [false, true, false]) {
+        await open();
+        await expect(menu).toHaveCount(1);
+        if (byMouse) await page.mouse.click(width - 4, 610);
+        else await page.keyboard.press('Escape');
+        await expect(menu).toHaveCount(0);
+        await frame();
+        expect(distance(await sample(rect), clean)).toBeLessThan(.7);
+      }
+    }
+    await composer(page).fill('');
+  }
+});
+
 test('opens the feature menu with click or Command+K and navigates with focus, shortcuts and back', async ({ launch }) => {
   const { page } = await launch();
   const trigger = menuTrigger(page);

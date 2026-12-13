@@ -4,6 +4,8 @@ body {
   --canvas: light-dark(#fbfaf7, #131716);
   --surface: light-dark(#ffffff, #1a201f);
   --field: light-dark(#f8f7f3, #161b1a);
+  --control: light-dark(#f4f5f2, #242c2a);
+  --switch-off: light-dark(#d7dcd8, #48514f);
   --text: light-dark(#18211f, #eaf0ed);
   --secondary: light-dark(#4c5955, #9aa8a3);
   --muted: light-dark(#586561, #91a09a);
@@ -82,6 +84,12 @@ body {
   box-shadow: var(--lift);
 }
 .chat-surface.has-overlay > .activity-rail { background-color: var(--sheet); }
+/* Keep transient menus at their final bounds. Never scale or fade a live backdrop
+   through the translucent window as the menu is mounted or dismissed. */
+.feature-menu, .command-menu {
+  contain: layout paint;
+  backdrop-filter: var(--frost);
+}
 .has-overlay .activity-header:has(+ .activity-body[data-scrolled]) { border-bottom-color: var(--line); }
 .has-overlay .activity-body { mask-image: linear-gradient(#000 calc(100% - 14px), transparent); }
 :is(.toolbar-group, .chat-tools, .composer-field, .file-modes, .task-filters),
@@ -121,7 +129,7 @@ body {
   pointer-events: none;
 }
 :is(.view-header, .activity-header, .file-toolbar, .sidebar-bar, .chat-topbar, .composer, .task-starters, .task-filters) button,
-.feature-menu, .command-menu, .confirm {
+.confirm {
   transition: transform var(--spring), background-color .16s, box-shadow .16s, color .16s;
 }
 :is(.view-header, .activity-header, .file-toolbar, .sidebar-bar, .chat-topbar, .composer, .task-starters, .task-filters) button:not(:disabled):active {
@@ -155,11 +163,9 @@ body {
 }
 :is(.task-filters, .file-modes) > button { position: relative; }
 @media (prefers-reduced-motion: no-preference) {
-  .feature-menu, .command-menu, .confirm[open] {
+  .confirm[open] {
     animation: expand-glass .19s cubic-bezier(.2, .88, .32, 1.15);
   }
-  .feature-menu { transform-origin: 20% 0; }
-  .command-menu { transform-origin: 15% 100%; }
 }
 @media (prefers-reduced-motion: no-preference) and (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) {
   .setting-row input[role="switch"]:active:not(:disabled)::before {
@@ -184,6 +190,8 @@ body {
     --raised: var(--surface);
     --sheet: var(--field);
     --edge: var(--outline);
+    --control: var(--field);
+    --switch-off: var(--outline);
     --glaze: none;
     --rim: inset 0 0 0 1px var(--outline);
     --lens: none;
@@ -209,6 +217,7 @@ body {
   }
 }
 @media (forced-colors: active) {
+  select { appearance: auto; background: Field; padding-inline: 10px; }
   .setting-row input[role="switch"] { appearance: auto; }
   .setting-row input[role="switch"]::before, :is(.task-filters, .file-modes)::before { display: none; }
   button[aria-pressed="true"], button[aria-current] { outline: 2px solid Highlight; }

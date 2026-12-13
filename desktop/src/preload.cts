@@ -7,12 +7,16 @@ if (!process.sandboxed || !process.contextIsolated) {
 const api: DesktopBridge = {
   snapshot: () => ipcRenderer.invoke('desktop:snapshot'),
   subscribe(listener) {
-    const handler = (_event: Electron.IpcRendererEvent, update: DesktopUpdate) => listener(update);
+    const handler = (_event: Electron.IpcRendererEvent, updates: DesktopUpdate[]) => {
+      for (const update of updates) listener(update);
+    };
     ipcRenderer.on('desktop:update', handler);
     return () => ipcRenderer.removeListener('desktop:update', handler);
   },
   request: (method, ...[params]) => ipcRenderer.invoke('desktop:request', method, params),
   restart: () => ipcRenderer.invoke('desktop:restart'),
+  configuration: (request) => ipcRenderer.invoke('desktop:configuration', request),
+  pickDirectory: () => ipcRenderer.invoke('desktop:pick-directory'),
   logs: () => ipcRenderer.invoke('desktop:logs'),
   preferences: (patch) => ipcRenderer.invoke('desktop:preferences', patch),
   memoryList: (query) => ipcRenderer.invoke('desktop:memory-list', query),

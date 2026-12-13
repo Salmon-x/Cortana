@@ -753,7 +753,7 @@ it('shows the loaded tools returned by a parameterless MCP status request', asyn
     enabled: true, enabled_servers: 0, configured: 0, servers: [],
     mounted: ['notes__backup_status', 'notes__search'], approvals: [], sites: [],
   });
-  await act(async () => root.render(createElement(McpScreen, { command: vi.fn(), notify: vi.fn(), actions: null })));
+  await act(async () => root.render(createElement(McpScreen, { command: vi.fn(), notify: vi.fn(), actions: null, configure: vi.fn() })));
   expect(bridge.request).toHaveBeenLastCalledWith('mcp_status');
   expect(container.textContent).toContain('当前对话已加载的工具');
   expect([...container.querySelectorAll('.chip')].map((node) => node.textContent)).toEqual(['notes__backup_status', 'notes__search']);

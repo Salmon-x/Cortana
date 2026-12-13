@@ -25,6 +25,7 @@ function currentValue(channel: Channel, field: ChannelField): SettingValue {
     case 'url': return typeof value === 'string' ? value : null;
     case 'bool': return value === true;
     case 'integer': return typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
+    case 'decimal': return typeof value === 'number' && Number.isFinite(value) ? value : null;
     case 'integer_list':
     case 'string_list': return Array.isArray(value) ? value : [];
     default: return null;
@@ -68,6 +69,7 @@ export function settingsPatch(channel: Channel, draft: ChannelDraft): Record<str
         }
         if (!after && required) throw new Error(`请输入${label}。`);
         break;
+      case 'decimal':
       case 'integer': {
         const text = input.entry?.trim() ?? (typeof after === 'number' ? String(after) : '');
         if (!text) {
@@ -75,7 +77,9 @@ export function settingsPatch(channel: Channel, draft: ChannelDraft): Record<str
           continue;
         }
         const value = Number(text);
-        if (!/^-?\d+$/.test(text) || !Number.isSafeInteger(value)) throw new Error(`${label}必须是整数。`);
+        if (kind === 'integer' && (!/^-?\d+$/.test(text) || !Number.isSafeInteger(value))) throw new Error(`${label}必须是整数。`);
+        if (kind === 'decimal' && !Number.isFinite(value)) throw new Error(`请输入有效的${label}。`);
+        if (key === 'min_confidence' && (value < 0 || value > 1)) throw new Error('最低置信度应在 0 到 1 之间。');
         after = value;
         break;
       }

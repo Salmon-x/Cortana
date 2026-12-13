@@ -1,0 +1,238 @@
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+use super::*;
+use crate::test_support::Temp;
+
+fn change(path: &Path, base: &Json, edits: Json) -> Result<Json, Error> {
+    let request = json!({"action":"save", "revision":base["revision"], "edits":edits});
+    handle(path, serde_json::from_value(request).unwrap())
+}
+
+#[test]
+fn create_at_first_launch_and_validate_before_overwriting() {
+    let temp = Temp::new();
+    let path = temp.0.join(".cortana/config.toml");
+    let missing = handle(&path, Request::Read).unwrap();
+    assert_eq!(missing["revision"], MISSING);
+    assert!(!path.exists());
+    assert!(change(&path, &missing, json!([{"path":["max_steps"], "value":1}])).is_err());
+    assert!(!path.exists());
+    let edits = json!([
+        {"path":["model", "name"], "value":"offline"},
+        {"path":["model", "base_url"], "value":"http://127.0.0.1:1024/v1"},
+        {"path":["model", "api_key"], "value":"fixture-private"},
+        {"path":["model", "extra", "options"], "value":{"candidates":[1,true,{"text":"x"}]}},
+        {"path":["topic", "compact", "timeout_secs"], "value":20},
+        {"path":["sleep","idle_minutes"], "value":0},
+        {"path":["system_prompt"], "value":"第一行\n第二行"},
+        {"path":["files", "enabled"], "value":false},
+        {"path":["shell"], "value":{}},
+        {"path":["claude_code"], "value":{}},
+        {"path":["mcp"], "value":{}}
+    ]);
+    let current = change(&path, &missing, edits.clone()).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!current.to_string().contains("fixture-private"));
+    assert_eq!(current["settings"]["model"]["api_key"], Json::Null);
+    assert_eq!(
+        current["settings"]["model"]["extra"]["options"]["candidates"][2]["text"],
+        "x"
+    );
+    assert_eq!(
+        change(&path, &missing, edits).unwrap_err().code,
+        "revision_conflict"
+    );
+    let original = fs::read(&path).unwrap();
+    for (target, value) in [
+        (json!(["model", "name"]), json!(" ")),
+        (
+            json!(["model", "base_url"]),
+            json!("http://user:fixture-private@example.invalid/"),
+        ),
+        (json!(["model", "extra", "messages"]), json!([])),
+        (json!(["model", "api_key"]), json!("fixture-private\n")),
+        (json!(["topic", "compact", "timeout_secs"]), json!(0)),
+        (json!(["topic", "context_tokens"]), json!(0)),
+        (json!(["max_steps"]), json!(1)),
+        (json!(["timezone"]), json!("+25:00")),
+        (json!(["files", "enabled"]), json!("fixture-private")),
+        (json!(["files", "unknown"]), json!(true)),
+        (
+            json!(["mcp", "servers", "bad"]),
+            json!({"type":"http","url":"broken"}),
+        ),
+        (json!(["telegram", "token"]), json!("fixture-private")),
+        (json!(["lark", "auto_reply"]), json!(true)),
+        (
+            json!(["shell", "env", "A"]),
+            json!("${CORTANA_MISSING_SETTING_FOR_TEST}"),
+        ),
+    ] {
+        let error = change(&path, &current, json!([{"path":target, "value":value}])).unwrap_err();
+        assert!(!error.message.contains("fixture-private"));
+        assert_eq!(fs::read(&path).unwrap(), original, "target {target}");
+    }
+}
+
+#[test]
+fn credentials_and_comments_survive_targeted_updates_and_renames() {
+    let temp = Temp::new();
+    let path = temp.0.join("current.toml");
+    let real = temp.0.join("config.toml");
+    let original = r#"# file comment
+timezone = "+00:00"
+[model] # keep section comment
+name   = 'alpha'  # keep value comment
+api_key = 'fixture-private-model'
+[model.extra]
+max_tokens = 512
+nested = { token = 'fixture-private-extra' }
+[topic]
+judge_model = 'alternate'
+[telegram]
+enabled = false
+api_base = 'http://127.0.0.1:1111'
+[claude_code]
+args = ['--api-key', 'fixture-private-arg']
+[shell.env]
+LOCAL = 'fixture-private-env'
+[mcp.servers.env]
+type = 'http'
+url = 'https://example.invalid/mcp'
+headers = { Authorization = 'Bearer fixture-private-header' }
+[mcp.servers.notes]
+enabled = false
+command = 'fixture'
+env = { EXAMPLE = 'fixture-private-mcp' }
+"#;
+    fs::write(&real, original).unwrap();
+    symlink(&real, &path).unwrap();
+    let base = handle(&path, Request::Read).unwrap();
+    assert!(!base.to_string().contains("fixture-private"));
+    assert!(base["settings"].get("telegram").is_none());
+    assert_eq!(base["settings"]["claude_code"]["args"], Json::Null);
+    assert_eq!(base["settings"]["mcp"]["servers"]["env"]["type"], "http");
+    let saved = change(
+        &path,
+        &base,
+        json!([
+            {"path":["model","name"], "value":"beta"},
+            {"path":["topic","judge_model"], "value":"light"},
+            {"path":["mcp","servers","notes","args"], "value":["arg 1","arg 2"]},
+            {"rename_server":"notes","to":"docs"},
+            {"path":["shell","env","WITH.DOT"], "value":"fixture-private-new"},
+            {"path":["timezone"], "value":null}
+        ]),
+    )
+    .unwrap();
+    assert!(!saved.to_string().contains("fixture-private"));
+    let updated = fs::read_to_string(&real).unwrap();
+    assert!(path.is_symlink());
+    for line in [
+        "# file comment",
+        "[model] # keep section comment",
+        "name   = \"beta\"  # keep value comment",
+        "api_key = 'fixture-private-model'",
+        "args = ['--api-key', 'fixture-private-arg']",
+        "LOCAL = 'fixture-private-env'",
+        "headers = { Authorization = 'Bearer fixture-private-header' }",
+        "[mcp.servers.docs]",
+        "env = { EXAMPLE = 'fixture-private-mcp' }",
+        "api_base = 'http://127.0.0.1:1111'",
+    ] {
+        assert!(updated.contains(line), "lost {line}");
+    }
+    let changed = change(&path,&saved,json!([
+        {"path":["model","api_key"], "value":null},
+        {"path":["shell","env","LOCAL"], "value":null},
+        {"path":["mcp","servers","env","headers","Authorization"], "value":"Bearer fixture-private-replacement"},
+        {"path":["mcp","servers","docs"], "value":null}
+    ])).unwrap();
+    assert!(!changed.to_string().contains("fixture-private"));
+    let text = fs::read_to_string(&real).unwrap();
+    assert!(!text.contains("fixture-private-model"));
+    assert!(!text.contains("fixture-private-mcp"));
+    assert!(text.contains("fixture-private-replacement"));
+    fs::write(&real, format!("{text}\n# external edit")).unwrap();
+    let error = change(
+        &path,
+        &changed,
+        json!([{"path":["model","name"],"value":"conflict"}]),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "revision_conflict");
+    assert!(
+        fs::read_to_string(&real)
+            .unwrap()
+            .ends_with("# external edit")
+    );
+}
+
+#[test]
+fn resetting_the_last_field_keeps_implicit_tools_until_explicitly_removed() {
+    let temp = Temp::new();
+    let path = temp.0.join("config.toml");
+    fs::write(&path, "model.name = 'a'\nshell.approval = 'ask'\nclaude_code.args = ['one']\n[mcp.servers.notes]\ncommand='notes'\n").unwrap();
+    let base = handle(&path, Request::Read).unwrap();
+    let saved = change(
+        &path,
+        &base,
+        json!([
+            {"path":["shell","approval"],"value":null},
+            {"path":["claude_code","args"],"value":null},
+            {"path":["mcp","servers","notes"],"value":null}
+        ]),
+    )
+    .unwrap();
+    for key in ["mcp", "shell", "claude_code"] {
+        assert_eq!(saved["settings"][key], json!({}));
+    }
+    let removed = change(&path, &saved, json!([{"path":["mcp"],"value":null}])).unwrap();
+    assert!(removed["settings"].get("mcp").is_none());
+}
+
+#[test]
+fn supports_inline_and_dotted_tables_and_recoverable_validation_errors() {
+    let temp = Temp::new();
+    let path = temp.0.join("c.toml");
+    for text in [
+        "model = {name = 'model'}\n",
+        "model.name = 'model'\n",
+        "[model]\r\nname = 'model'\r\n",
+    ] {
+        fs::write(&path, text).unwrap();
+        let before = handle(&path, Request::Read).unwrap();
+        let after = change(
+            &path,
+            &before,
+            json!([
+                {"path":["model","extra","temperature"], "value":0.25},
+                {"path":["model","api_key"], "value":"private"},
+                {"path":["model","echo_reasoning"], "value":true}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(after["settings"]["model"]["extra"]["temperature"], 0.25);
+        assert_eq!(after["settings"]["model"]["echo_reasoning"], true);
+        if text.contains('\r') {
+            assert!(
+                !fs::read_to_string(&path)
+                    .unwrap()
+                    .replace("\r\n", "")
+                    .contains('\n')
+            );
+        }
+    }
+    fs::write(&path, "max_steps = 1\n[model]\nname = 'fixture'\n").unwrap();
+    let repair = handle(&path, Request::Read).unwrap();
+    assert!(repair["issue"].is_string());
+    let fixed = change(&path, &repair, json!([{"path":["max_steps"],"value":2}])).unwrap();
+    assert!(fixed["issue"].is_null());
+    fs::write(&path, "[model]\napi_key = 'test-malformed\n").unwrap();
+    let err = handle(&path, Request::Read).unwrap_err();
+    assert!(err.message.contains("第 2 行"));
+    assert!(!err.message.contains("test-malformed"));
+}

@@ -26,7 +26,7 @@ export interface Status {
 
 export type ChannelState = 'disabled' | 'starting' | 'running' | 'retrying' | 'external' |
   'conflict' | 'failed' | 'stopping' | (string & {});
-export type FieldKind = 'secret' | 'text' | 'url' | 'integer' | 'integer_list' | 'string_list' | 'bool' | (string & {});
+export type FieldKind = 'secret' | 'text' | 'url' | 'integer' | 'decimal' | 'integer_list' | 'string_list' | 'bool' | (string & {});
 export type SettingValue = string | number | number[] | string[] | boolean | null;
 
 export interface ChannelField {
@@ -36,6 +36,7 @@ export interface ChannelField {
   required?: boolean;
   help?: string;
   advanced?: boolean;
+  group?: string;
 }
 
 export interface Channel {
@@ -600,6 +601,7 @@ function readChannel(value: unknown, redact: Redact): Channel | null {
       fields.push({
         key, kind: asText(field.kind) ?? 'unknown', label: redact(asText(field.label) ?? key),
         required: field.required === true, advanced: field.advanced === true,
+        group: typeof field.group === 'string' ? redact(field.group) : undefined,
         help: typeof field.help === 'string' ? redact(field.help) : undefined,
       });
     }
@@ -612,6 +614,7 @@ function readChannel(value: unknown, redact: Redact): Channel | null {
     if (kind === 'bool' && typeof value === 'boolean') visible.push([key, value]);
     if ((kind === 'text' || kind === 'url') && (typeof value === 'string' || value === null)) visible.push([key, value]);
     if (kind === 'integer' && typeof value === 'number' && Number.isSafeInteger(value)) visible.push([key, value]);
+    if (kind === 'decimal' && typeof value === 'number' && Number.isFinite(value)) visible.push([key, value]);
     if (kind === 'integer_list' && Array.isArray(value)) visible.push([key, value.filter(Number.isSafeInteger)]);
     if (kind === 'string_list' && Array.isArray(value)) visible.push([key, value.filter((item) => typeof item === 'string')]);
   }

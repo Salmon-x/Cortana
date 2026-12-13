@@ -7,6 +7,8 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Backend } from './main/backend.js';
+import { editConfiguration } from './main/configuration.js';
+import { batchUpdates } from './main/updates.js';
 import { attachmentPreview, inspectFiles, isAttachmentPath } from './main/attachments.js';
 import { FilePreviewService } from './main/files.js';
 import { MemoryNotes } from './main/memory.js';
@@ -142,16 +144,19 @@ function backendCwd() {
   return testMode && configOverride ? dirname(configOverride) : app.getPath('home');
 }
 
-async function startBackend() {
-  const env = await environment;
-  if (quitting) return;
-  if (!configOverride && env.HOME) backend.state.configPath = join(env.HOME, '.cortana/config.toml');
-  const bin = binOverride
+function backendBinary() {
+  return binOverride
     ? (binOverride.includes('/') ? resolve(binOverride) : binOverride)
     : app.isPackaged
       ? join(process.resourcesPath, 'bin/cortana')
       : resolve(dist, '../../target/desktop/release/cortana');
-  backend.start(bin, configOverride, backendCwd(), env);
+}
+
+async function startBackend() {
+  const env = await environment;
+  if (quitting) return;
+  if (!configOverride && env.HOME) backend.state.configPath = join(env.HOME, '.cortana/config.toml');
+  backend.start(backendBinary(), configOverride, backendCwd(), env);
 }
 
 function showWindow() {
@@ -271,11 +276,11 @@ function configureShortcut() {
   }
 }
 
-function send(update: DesktopUpdate) {
+const send = batchUpdates((updates) => {
   if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
-    window.webContents.send('desktop:update', update);
+    window.webContents.send('desktop:update', updates);
   }
-}
+});
 
 function publish(update: DesktopUpdate) {
   if (update.type === 'event') files.observe(update.event);
@@ -417,6 +422,11 @@ function configureIpc() {
     }
     return restarting;
   });
+  handle('configuration', async (request: unknown) => {
+    const env = await environment;
+    const path = configOverride ?? join(env.HOME || homedir(), '.cortana/config.toml');
+    return editConfiguration(backendBinary(), path, backendCwd(), env, request);
+  });
   handle('logs', () => log.tail());
   handle('preferences', (patch: unknown) => {
     const oldShortcut = preferences.values.globalShortcut;
@@ -436,6 +446,11 @@ function configureIpc() {
     const memory = await notes();
     if (!memory) throw new Error('没有找到记忆目录');
     return memory.read(path);
+  });
+  handle('pick-directory', async () => {
+    if (!window) return null;
+    const result = await dialog.showOpenDialog(window, { properties: ['openDirectory', 'createDirectory'], buttonLabel: '选择目录' });
+    return result.canceled ? null : result.filePaths[0] ?? null;
   });
   handle('pick-files', async () => {
     const options = { properties: ['openFile', 'multiSelections'] } satisfies Electron.OpenDialogOptions;

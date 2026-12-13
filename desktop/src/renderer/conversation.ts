@@ -33,18 +33,21 @@ export const initialConversation: Conversation = {
 /** Exclude persisted replies that have already arrived through the event stream. */
 export function visibleHistory(history: HistoryPage | undefined, items: ChatItem[]) {
   const saved = history?.items ?? [];
-  if (!items.length) return saved;
+  if (!items.length || !saved.length) return saved;
   const ids = new Set<number>();
   const legacy = new Set<string>();
   for (const item of items) {
     if (item.type === 'prompt') continue;
     const id = item.type === 'message' ? item.message.history_id : item.historyId;
-    if (id != null) ids.add(id);
+    if (id != null) {
+      if (id >= saved[0].id && id <= saved[saved.length - 1].id) ids.add(id);
+    }
     else if (item.type === 'message') legacy.add(JSON.stringify([item.at, item.message.kind, item.message.text]));
   }
   if (!ids.size && !legacy.size) return saved;
-  return saved.filter((item) => !ids.has(item.id) &&
+  const shown = saved.filter((item) => !ids.has(item.id) &&
     (!item.source || !legacy.size || !legacy.has(JSON.stringify([item.at, item.source, item.text]))));
+  return shown.length === saved.length ? saved : shown;
 }
 
 /** Old task replies carry the task number in a text prefix instead of a separate field. */

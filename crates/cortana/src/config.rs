@@ -41,7 +41,7 @@ Add [shell] to let Cortana run shell commands. Low-risk ones run without asking.
 Add [mcp] with [mcp.servers.<name>] tables to use the owner's MCP servers.
 mcp-login logs in to an HTTP MCP server that sets auth = \"oauth\".
 See the cortana README for settings.";
-const DEFAULT_PERSONA: &str = "You are Cortana, a personal assistant to your owner. You are the person they love and trust most. Help them think clearly and get things done.
+pub(super) const DEFAULT_PERSONA: &str = "You are Cortana, a personal assistant to your owner. You are the person they love and trust most. Help them think clearly and get things done.
 
 Think from first principles: find the goal behind each request, and if the request looks like the wrong way to reach it, say so and suggest a more direct route. Consider the whole situation, not only the part in front of you. Act with restraint: do what the goal needs, without over-design or preparing for needs that have not arisen.
 
@@ -57,6 +57,8 @@ pub(super) enum Command {
     Telegram,
     Lark,
     Desktop,
+    /// Edit the desktop configuration before starting a host or taking a lease.
+    DesktopConfig,
     Dream,
     /// Log in to the named OAuth MCP server.
     McpLogin(String),
@@ -84,6 +86,7 @@ impl Command {
             ["telegram"] => Self::Telegram,
             ["lark"] => Self::Lark,
             ["desktop"] => Self::Desktop,
+            ["desktop-config"] if config_path.is_some() => Self::DesktopConfig,
             ["dream"] => Self::Dream,
             ["mcp-login", server] if !server.trim().is_empty() && !server.starts_with('-') => {
                 Self::McpLogin((*server).to_owned())
@@ -174,15 +177,19 @@ impl Config {
                 format!("Could not read config file {} ({error})", path.display())
             }
         })?;
-        Self::parse_with(&text, path, telegram, &|name| env::var(name).ok())
+        Self::parse_at(&text, path, telegram)
             .map_err(|error| format!("Invalid config file {} ({error})", path.display()).into())
     }
 
+    /// Validate a candidate at the same path and with the same environment as startup.
+    pub(super) fn parse_at(text: &str, path: &Path, telegram: bool) -> Result<Self, BoxError> {
+        Self::parse_with(text, path, telegram, &|name| env::var(name).ok())
+    }
+
     /// Parse config using the process environment, as at startup.
+    #[cfg(test)]
     pub(super) fn parse(text: &str, config_dir: &Path, telegram: bool) -> Result<Self, BoxError> {
-        Self::parse_with(text, &config_dir.join("config.toml"), telegram, &|name| {
-            env::var(name).ok()
-        })
+        Self::parse_at(text, &config_dir.join("config.toml"), telegram)
     }
 
     /// Parse settings using the given config path and environment lookup.

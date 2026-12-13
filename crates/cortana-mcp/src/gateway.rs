@@ -249,6 +249,22 @@ pub(crate) fn start_reaper(inner: &Arc<Inner>) {
     *reaper = Some(task.abort_handle());
 }
 
+impl McpConfig {
+    /// Check server names and HTTP transport settings without opening storage or connecting.
+    pub fn validate(&self) -> Result<(), BoxError> {
+        let mut names = HashSet::new();
+        for server in &self.servers {
+            if !names.insert(server.name.as_ref()) {
+                return Err(
+                    format!("MCP server '{}' is configured more than once", server.name).into(),
+                );
+            }
+            check(server).map_err(|error| format!("MCP server '{}': {error}", server.name))?;
+        }
+        Ok(())
+    }
+}
+
 impl Mcp {
     /// Reads the catalog cache and the approvals, and prepares one server per configured
     /// entry. Starts no process.
@@ -278,17 +294,7 @@ impl Mcp {
         owner: Arc<dyn Owner>,
         connector: Arc<dyn Connector>,
     ) -> Result<Self, BoxError> {
-        let mut names = HashSet::new();
-        if let Some(twice) = config
-            .servers
-            .iter()
-            .find(|server| !names.insert(server.name.as_ref()))
-        {
-            return Err(format!("MCP server '{}' is configured more than once", twice.name).into());
-        }
-        for server in &config.servers {
-            check(server).map_err(|error| format!("MCP server '{}': {error}", server.name))?;
-        }
+        config.validate()?;
         let catalog = Arc::new(CatalogStore::open(config.catalog_path)?);
         let approvals = Approvals::open(config.approvals_path)?;
         let servers = config

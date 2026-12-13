@@ -201,7 +201,7 @@ export function TasksScreen({
   </section>;
 }
 
-export function ClaudeScreen({ notify, actions }: { notify: Notify; actions: HTMLElement | null }) {
+export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; actions: HTMLElement | null; configure: () => void }) {
   const { data, error, loading, refresh } = useResource(loadSessions, 10_000);
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(pageSize);
@@ -210,11 +210,13 @@ export function ClaudeScreen({ notify, actions }: { notify: Notify; actions: HTM
     [title, cwd, id].some((field) => field?.toLocaleLowerCase().includes(term))) ?? [];
   return <section className="pane-scroll session-list" aria-label="Claude Code 会话">
     <HeaderActions target={actions}>
+      <button className="button quiet icon-button" title="配置 Claude Code" aria-label="配置 Claude Code" onClick={configure}><Icon name="settings" /></button>
       <button className="button" disabled={loading} onClick={() => void refresh()}><Icon name="refresh" />刷新</button>
     </HeaderActions>
     <ErrorLine>{error}</ErrorLine>
     {!data && loading && <Empty>载入会话…</Empty>}
-    {data && !data.enabled && <Empty>Claude Code 尚未启用。在配置文件中添加 [claude_code] 后重启后端即可使用。</Empty>}
+    {data && !data.enabled && <div className="work-empty"><Icon name="code" /><h2>Claude Code 尚未启用</h2>
+      <button className="button primary" onClick={configure}>前往设置</button></div>}
     {data?.enabled && !data.sessions.length && <Empty>还没有 Claude Code 会话。</Empty>}
     {!!data?.sessions.length && <div className="work-toolbar">
       <span className="meta">{data.sessions.length} 个会话 · {data.sessions.filter((session) => session.running).length} 个运行中</span>

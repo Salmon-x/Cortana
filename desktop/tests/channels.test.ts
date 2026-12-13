@@ -158,6 +158,21 @@ it('renders a Lark number field and login verification label', () => {
   expect(document.body.textContent).toContain('仍然保存');
 });
 
+it('keeps fractional Lark thresholds and advanced groups without resending unchanged defaults', () => {
+  const raw = { ...rawLark, configured: true, fields: [
+    { key: 'min_confidence', kind: 'decimal', label: '最低置信度', required: true, group: '自动代答', advanced: true },
+    { key: 'never_auto_reply_chats', kind: 'string_list', label: '不代答的会话 ID', group: '自动代答', advanced: true },
+  ], settings: { min_confidence: 0.88, never_auto_reply_chats: ['oc_first'] } };
+  const lark = readChannels({ channels: [raw] }, redactDiagnostic).channels[0];
+  expect(lark.fields[0].group).toBe('自动代答');
+  const draft = channelDraft(lark);
+  expect(settingsPatch(lark, draft)).toEqual({});
+  const edit = (entry: string) => settingsPatch(lark, { ...draft, min_confidence: { value: .88, entry } });
+  expect(edit('0.72')).toEqual({ min_confidence: 0.72 });
+  expect(edit('0')).toEqual({ min_confidence: 0 });
+  for (const text of ['-0.01', '1.01', 'NaN', 'Infinity', '']) expect(() => edit(text)).toThrow('最低置信度');
+});
+
 it('shows Lark display names, polling settings, and the external host note', () => {
   const render = (state: 'running' | 'external') => renderToStaticMarkup(createElement(ChannelsScreen, {
     channels: readChannels({ revision: 'fixture', channels: [{ ...rawLark, state, enabled: true, configured: true }] }, redactDiagnostic),

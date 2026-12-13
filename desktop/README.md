@@ -1,6 +1,6 @@
 # Cortana 桌面应用
 
-Cortana 的 macOS 桌面端。应用使用现有的 `~/.cortana/config.toml` 启动，可以在「通道」页管理 Telegram 和飞书。
+Cortana 的 macOS 桌面端。按 ⌘, 打开「设置」，可按中文名称或配置键查找和编辑设置。首次使用时，选择「编辑设置」并填写主模型，即可在应用内创建配置。
 
 ## 开发与安装
 
@@ -26,6 +26,10 @@ npm start
 
 ## 后端与配置
 
+「通用」中的桌面偏好即时生效。其他分组可调整角色、时区、记忆整理、数据目录、步数、模型服务、话题判断与压缩、文件与 Shell 权限、Claude Code 以及 MCP 服务器。模型的附加参数支持文本、数字、布尔值和 JSON 对象或数组。命令行参数按行传入。API 密钥、环境变量值和请求头值保存后不回显，未修改的项会原样保留。
+
+按 ⌘S 或点「保存更改」一次保存多个分组，准备好后点「重启后端」应用。重启会中断当前回复和通道。更改数据目录不会迁移旧目录的内容。如果文件已在别处修改，应用会保留当前草稿并提示重新载入。
+
 桌面端使用 [Desktop Protocol v4](PROTOCOL.md) 与 `cortana desktop` 通信。它优先使用 `CORTANA_BIN`，打包版默认使用 `Cortana.app/Contents/Resources/bin/cortana`，开发版默认使用仓库里的 `target/desktop/release/cortana`。设置 `CORTANA_CONFIG` 可以指定 TOML 配置，否则后端使用 `~/.cortana/config.toml`。配置示例和 MCP 命令见 [cortana README](../crates/cortana/README.md)。
 
 从 Finder 或 Dock 启动时，桌面端会从登录 shell 补全后端的 PATH、代理等环境。shell 未能在约 5 秒内完成时，使用桌面端原有的环境。
@@ -33,6 +37,8 @@ npm start
 后端启动失败或意外退出后，桌面端从 1 秒开始退避重启，最长等 60 秒。连续连接 5 分钟后恢复初始间隔。「设置」显示下次重试的倒计时，「重启后端」可以立即重启。
 
 ## 通道
+
+从「设置」选择「Telegram 与飞书」，也可以直接搜索某个通道字段。通道独立保存并即时应用。飞书可按组设置轮询与归档、自动代答、附件和文档缓存。更换 Telegram token 时验证 bot 身份，保存飞书设置时检查本机 lark-cli 登录。
 
 桌面对话始终开启，`cortana chat` 可在终端单独运行。在「通道」页可以配置并启停 Telegram，查看运行状态、允许的用户数量、代理状态和诊断。保存会修改配置文件中的通道设置。已保存的 token 以「已设置」表示，编辑框留空时保留原有 token。使用外部编辑器修改 Telegram 配置后，可在通道页点击「应用」。
 

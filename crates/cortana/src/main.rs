@@ -112,6 +112,9 @@ async fn run_command(
             "HOME must be set to locate the default config file. Use --config PATH to specify a file.",
         )?,
     };
+    if command == Command::DesktopConfig {
+        return config_write::settings::run(&config_path);
+    }
     let config = Config::load(&config_path, matches!(command, Command::Telegram))?;
     if command == Command::Lark && !config.lark.as_ref().is_some_and(|setup| setup.enabled) {
         return Err(

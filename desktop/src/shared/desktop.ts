@@ -26,6 +26,20 @@ export interface LogTail {
   lines: string[];
 }
 
+/** A null in a snapshot indicates a stored secret. It is never the credential itself. */
+export type ConfigValue = string | number | boolean | null | ConfigValue[] | ConfigTable;
+export interface ConfigTable { [key: string]: ConfigValue }
+export interface ConfigSnapshot {
+  revision: string;
+  settings: ConfigTable;
+  default_prompt: string;
+  issue: string | null;
+}
+/** A null in a write request removes the field. Untouched fields are omitted. */
+export type ConfigEdit = { path: string[]; value: ConfigValue } | { rename_server: string; to: string };
+export type ConfigRequest = { action: 'read' } | { action: 'save'; revision: string; edits: ConfigEdit[] };
+export type ConfigReply = { ok: true; snapshot: ConfigSnapshot } | { ok: false; code: string; error: string };
+
 export type RevealItem =
   | { kind: 'config' | 'data' }
   | { kind: 'memory'; path?: string }
@@ -69,6 +83,8 @@ export interface DesktopApi {
   subscribe(listener: (update: DesktopUpdate) => void): () => void;
   request<M extends Method>(method: M, ...args: RequestArgs<M>): Promise<Result<M>>;
   restart(): Promise<void>;
+  configuration(request: ConfigRequest): Promise<ConfigReply>;
+  pickDirectory(): Promise<string | null>;
   logs(): Promise<LogTail>;
   preferences(patch: Partial<Preferences>): Promise<Preferences>;
   memoryList(query: string): Promise<{ path: string; bytes: number }[]>;

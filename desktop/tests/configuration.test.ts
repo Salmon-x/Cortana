@@ -1,0 +1,76 @@
+import { expect, it } from 'vitest';
+import { fieldPath, firstIssue, groups, matchingSettings, nameIssue, serverGroups,
+  settingsChanges, tableAt, valueAt, withField } from '../src/renderer/configuration';
+import type { ConfigTable } from '../src/shared/desktop';
+
+it('keeps untouched secrets and nested parameters out of targeted edits', () => {
+  const source = {
+    model: { name: 'a', api_key: null, extra: { reasoning: { enabled: true } } },
+    shell: { env: { 'A.B': null, KEEP: null } },
+    topic: { judge_model: 'legacy' },
+    mcp: { servers: { notes: { command: 'start', env: { SECRET: null } } } },
+  };
+  const section = groups.topic.find((item) => item.title === '话题判断')!;
+  const path = fieldPath(section, section.fields.find((item) => item.key === 'model')!, source);
+  expect(path).toEqual(['topic', 'judge_model']);
+  const one = withField(source, path, 'next');
+  const two = withField(one, ['shell', 'env', 'A.B'], undefined);
+  const three = withField(two, ['model', 'extra', 'reasoning'], { enabled: false, extra: [1, 2] });
+  expect(settingsChanges(source, three)).toEqual([
+    { path: ['model', 'extra', 'reasoning'], value: { enabled: false, extra: [1, 2] } },
+    { path: ['shell', 'env', 'A.B'], value: null },
+    { path, value: 'next' },
+  ]);
+  expect(source.model.extra.reasoning.enabled).toBe(true);
+  expect(settingsChanges(source, withField(source, ['model', 'api_key'], undefined)))
+    .toEqual([{ path: ['model', 'api_key'], value: null }]);
+  expect(settingsChanges(source, withField(source, ['mcp', 'servers', 'notes'], undefined)))
+    .toEqual([{ path: ['mcp', 'servers', 'notes'], value: null }]);
+});
+
+it('can add explicitly empty tools and discard untouched implicit defaults', () => {
+  expect(settingsChanges({}, { claude_code: {}, mcp: {}, shell: {} })).toEqual([
+    { path: ['claude_code'], value: {} }, { path: ['mcp'], value: {} }, { path: ['shell'], value: {} },
+  ]);
+  expect(settingsChanges({}, { files: {}, topic: { compact: {} }, sleep: {} })).toEqual([]);
+  const settings = withField({}, ['mcp', 'servers', 'constructor', 'headers', '__proto__'], 'untouched');
+  expect(valueAt(settings, ['mcp', 'servers', 'constructor', 'headers', '__proto__'])).toBe('untouched');
+  expect(valueAt({}, ['constructor'])).toBeUndefined();
+  expect({}).not.toHaveProperty('untouched');
+});
+
+it('validates the configuration across pages, including unselected servers', () => {
+  const valid = { model: { name: 'test' } };
+  for (const [key, invalid] of [['timezone', '+14:01'], ['max_steps', 1], ['max_steps', '10x']] as const) {
+    expect(firstIssue({ ...valid, [key]: invalid }, valid)?.page).toBe('assistant');
+  }
+  expect(firstIssue({ ...valid, max_steps: 0, timezone: '-14:00' }, valid)).toBeUndefined();
+  expect(firstIssue({ model: { name: 'test', extra: { tools: [] } } }, valid)?.page).toBe('model');
+  const draft = { ...valid, mcp: { servers: { notes: { type: 'http' } } } };
+  expect(firstIssue(draft, valid)).toMatchObject({ page: 'mcp', server: 'notes', path: ['mcp', 'servers', 'notes', 'url'] });
+  expect(firstIssue(withField(draft, ['mcp','servers','notes','enabled'], false), valid)).toBeUndefined();
+  for (const name of ['invalid__name', 'x_', 'a'.repeat(33), 'a.b', 'a b', 'notes']) {
+    expect(nameIssue(name, draft.mcp.servers)).toBeTruthy();
+  }
+  expect(nameIssue('ab_2-r', {})).toBeUndefined();
+});
+
+it('covers both transports and locates Chinese labels, literal keys, server names and topics', () => {
+  const items = (server: ConfigTable) => serverGroups('test', server).flatMap((g) => g.fields.map((field) => field.key));
+  const stdio = items({}), http = items({ type: 'streamable-http', auth: 'oauth' });
+  expect(stdio).toContain('args');
+  expect(stdio).not.toContain('url');
+  expect(http).toContain('redirect_uri');
+  expect(http).not.toContain('env');
+  expect(new Set([...stdio, ...http])).toEqual(new Set([
+    'enabled','type','command','args','env','cwd','url','headers','auth','client_id','redirect_uri',
+    'description','include','exclude','max_tools','approval','trust_read_only','allow','ask','sites','resources',
+    'prompts','mount','always_load','startup_timeout_seconds','call_timeout_seconds','idle_minutes',
+  ]));
+  const data = { mcp: { servers: { work: { type: 'http', auth: 'oauth' } } } };
+  expect(tableAt(data, ['mcp', 'servers'])).toEqual(data.mcp.servers);
+  expect(matchingSettings('压缩超时', data)[0].field).toBe('topic.compact.timeout_secs');
+  expect(matchingSettings('echo_reasoning', data)[0].field).toBe('model.echo_reasoning');
+  expect(matchingSettings('work', data)[0].server).toBe('work');
+  expect(matchingSettings('redirect_uri', data)[0].server).toBe('work');
+});

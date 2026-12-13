@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants, existsSync } from 'node:fs';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -47,7 +47,7 @@ function processTree(pid: number) {
 }
 
 type Session = { app: ElectronApplication; page: Page; fixture: Fixture; pids: Set<number> };
-const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: boolean }) => Promise<Session> }>({
+const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: boolean; firstUse?: boolean }) => Promise<Session> }>({
   launch: async ({}, use, info) => {
     let fixture: Fixture | undefined;
     let app: ElectronApplication | undefined;
@@ -55,8 +55,9 @@ const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: b
     const pids = new Set<number>();
     const errors: string[] = [];
     try {
-      await use(async ({ packaged = false, telegram = false } = {}) => {
+      await use(async ({ packaged = false, telegram = false, firstUse = false } = {}) => {
         fixture = await createRealFixture({ telegram });
+        if (firstUse) await rename(fixture.config, fixture.config + '.unused');
         app = await _electron.launch({
           executablePath: packaged ? join(bundle, 'Contents/MacOS/Cortana') : undefined,
           args: packaged ? [] : [desktop],
@@ -77,10 +78,12 @@ const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: b
           const window = BrowserWindow.getAllWindows()[0];
           return { visible: window.isVisible(), focused: window.isFocused() };
         })).toEqual({ visible: false, focused: false });
-        await expect(composer(page)).toBeEnabled();
-        // Exercise a full renderer startup with the listeners already installed.
-        await page.reload();
-        await expect(composer(page)).toBeEnabled();
+        if (!firstUse) {
+          await expect(composer(page)).toBeEnabled();
+          // Exercise a full renderer startup with the listeners already installed.
+          await page.reload();
+          await expect(composer(page)).toBeEnabled();
+        }
         return { app, page, fixture, pids };
       });
       if (page && fixture && info.status === info.expectedStatus) {
@@ -573,6 +576,202 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
   await page.keyboard.press('Escape');
 });
 
+test('creates missing configuration in the app before the conversation backend is ready', async ({ launch }) => {
+  test.skip(!existsSync(releaseBinary), releaseMissing);
+  const { page, fixture, pids } = await launch({ firstUse: true });
+  await page.getByRole('button', { name: '编辑设置' }).click();
+  await expect(page.locator('.config-notice')).toContainText('首次使用');
+  await page.getByLabel('主模型名称').fill('first-use-model');
+  await page.getByLabel('接口地址', { exact: true }).fill(fixture.mock.baseUrl);
+  await page.getByLabel('API 密钥', { exact: true }).fill('first-use-private');
+  await page.getByRole('button', { name: '保存更改' }).click();
+  await expect.poll(async () => (await readFile(fixture.config, 'utf8').catch(() => ''))).toContain('first-use-model');
+  // The failed startup also has a retry timer. Either startup path must keep the new settings.
+  const state = () => page.evaluate(async () => (await window.cortana.snapshot()).backend);
+  if ((await state()).phase !== 'ready') await page.getByRole('button', { name: '重启后端' }).click();
+  await expect.poll(async () => (await state()).status?.model).toBe('first-use-model');
+  pids.add((await state()).pid!);
+  await page.keyboard.press('Meta+1');
+  await expect(composer(page)).toBeEnabled();
+  await page.keyboard.press('Meta+,');
+  await page.locator('.config-nav').getByRole('button', { name: '主模型' }).click();
+  await expect(page.getByLabel('API 密钥', { exact: true })).toHaveValue('');
+  await expect(page.getByLabel('API 密钥', { exact: true })).toHaveAttribute('placeholder', /已设置/);
+});
+
+test('finds and edits advanced Lark fields with the offline CLI while the channel stays disabled', async ({ launch }) => {
+  test.skip(!existsSync(releaseBinary), releaseMissing);
+  const { page, fixture, app } = await launch();
+  const command = join(fixture.root, 'lark-fixture');
+  await writeFile(command, `#!/bin/sh
+[ "$1" = "whoami" ] || exit 1
+echo '{"data":{"onBehalfOf":{"openId":"ou_fixture","userName":"本机测试"}}}'
+`, { mode: 0o700 });
+  const reply = await page.evaluate(async (command) => {
+    const current = await window.cortana.request('channels');
+    if (!current.ok || !current.result.revision) throw new Error('missing revision');
+    return window.cortana.request('channel_update', {
+      name: 'lark', enabled: false, revision: current.result.revision, settings: { command }, verify: false,
+    });
+  }, command);
+  if (!reply.ok) throw new Error(reply.error);
+  expect(reply.result.channel.fields).toHaveLength(21);
+  expect(reply.result.channel.enabled).toBe(false);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(480, 540));
+  await page.keyboard.press('Meta+,');
+  await page.getByLabel('搜索设置').fill('min_confidence');
+  await page.keyboard.press('Enter');
+  const field = page.getByLabel('最低置信度');
+  await expect(field).toBeInViewport();
+  await expect(field).toBeFocused();
+  await expect(field).toHaveValue('0.88');
+  await field.fill('1.3');
+  const save = page.getByRole('button', { name: '保存并应用' });
+  await save.click();
+  await expect(page.getByRole('alert')).toContainText('0 到 1');
+  await field.fill('0.79');
+  await page.getByLabel('不代答的会话 ID').fill('oc_offline_1');
+  await page.getByLabel('不代答的发送者 ID').fill('ou_offline_1');
+  await save.click();
+  const card = page.getByRole('article', { name: '飞书' });
+  await expect(card.getByRole('status')).toHaveText('已保存');
+  await expect(card.getByRole('switch', { name: '启用 飞书' })).not.toBeChecked();
+  const content = await readFile(fixture.config, 'utf8');
+  expect(content).toContain('min_confidence = 0.79');
+  expect(content).toContain('never_auto_reply_chats = ["oc_offline_1"]');
+  expect(content).toContain('never_auto_reply_senders = ["ou_offline_1"]');
+  expect(content).not.toContain('full_poll_interval_secs');
+  await page.keyboard.press('Meta+,');
+  await page.getByLabel('搜索设置').fill('最低置信度');
+  await page.keyboard.press('Enter');
+  await expect(field).toHaveValue('0.79');
+});
+
+test('edits local settings, validates drafts and restarts with the saved model without exposing credentials', async ({ launch }) => {
+  test.skip(!existsSync(releaseBinary), releaseMissing);
+  const { app, page, fixture, pids } = await launch();
+  const initial = await page.evaluate(() => window.cortana.snapshot());
+  const original = await readFile(fixture.config, 'utf8');
+  const first = initial.backend.pid!;
+  pids.add(first);
+  await composer(page).fill('保留这段文字');
+  await page.keyboard.press('Meta+,');
+  const category = (name: string) => page.locator('.config-nav').getByRole('button', { name, exact: true });
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  await category('主模型').click();
+  const model = field('主模型名称');
+  await expect(model).toHaveValue(modelName);
+  await expect(field('API 密钥')).toHaveValue('');
+  await expect(field('API 密钥')).toHaveAttribute('placeholder', /已设置/);
+  const before = await page.evaluate(() => window.cortana.configuration({ action: 'read' }));
+  expect(JSON.stringify(before)).not.toContain('placeholder');
+  await model.fill('offline-model-2');
+  await button('添加参数').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('参数名称').fill('temperature');
+  await dialog.getByLabel('类型').selectOption('number');
+  await dialog.getByLabel('参数值').fill('0.45');
+  await dialog.getByRole('button', { name: '完成' }).click();
+  await page.keyboard.press('Meta+1');
+  await expect(dialog).toContainText('放弃未保存');
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await expect(model).toHaveValue('offline-model-2');
+  await field('搜索设置').fill('max_steps');
+  await page.keyboard.press('Enter');
+  const limit = field('每次回复或任务的步数上限');
+  await expect(limit).toBeFocused();
+  await limit.fill('1');
+  await page.keyboard.press('Meta+s');
+  await expect(page.locator('.config-notice')).toContainText('至少 2');
+  expect(await readFile(fixture.config, 'utf8')).toBe(original);
+  await limit.fill('24');
+  await field('时区').fill('+05:30');
+  await app.evaluate(({ dialog }, selected) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [selected], bookmarks: [] });
+  }, fixture.root);
+  await button('选择数据目录').click();
+  await expect(field('数据目录')).toHaveValue(fixture.root);
+  await button('撤销 · 数据目录').click();
+  await expect(field('数据目录')).toHaveValue(fixture.data);
+  await category('话题与压缩').click();
+  await field('压缩超时（秒）').fill('48');
+  await category('文件读写').click();
+  await page.getByRole('switch', { name: '启用文件读写' }).uncheck();
+  await category('Shell').click();
+  await button('添加环境变量').click();
+  await dialog.getByLabel('环境变量名称').fill('OFFLINE_TOKEN');
+  await dialog.getByLabel('环境变量值').fill('fixture-value-private');
+  await dialog.getByRole('button', { name: '完成' }).click();
+  await category('Claude Code').click();
+  await button('启用 Claude Code').click();
+  await field('启动命令').fill('/usr/bin/false');
+  await category('MCP 服务器').click();
+  await button('启用 MCP').click();
+  await button('添加服务器').click();
+  await dialog.getByLabel('服务器名称').fill('offline');
+  await dialog.getByLabel('连接方式').selectOption('http');
+  await dialog.getByRole('button', { name: '下一步' }).click();
+  await field('服务器地址').fill('http://127.0.0.1:9/mcp');
+  await field('启用服务器').uncheck();
+  await button('添加请求头').click();
+  await dialog.getByLabel('请求头名称').fill('X-Private');
+  await dialog.getByLabel('请求头值').fill('fixture-header-private');
+  await dialog.getByRole('button', { name: '完成' }).click();
+  await button('保存更改').click();
+  await expect(page.locator('.config-notice')).toContainText('重启后端后生效');
+  expect((await page.evaluate(() => window.cortana.snapshot())).backend.pid).toBe(first);
+  const saved = await readFile(fixture.config, 'utf8');
+  for (const expected of ['# Fit the opening exchange', 'api_key = "placeholder"', 'max_steps = 24', 'temperature = 0.45',
+    'timeout_secs = 48', 'fixture-value-private', 'fixture-header-private', 'offline-model-2']) expect(saved).toContain(expected);
+  const after = await page.evaluate(async () => [await window.cortana.configuration({ action: 'read' }), await window.cortana.logs()]);
+  expect(JSON.stringify(after)).not.toMatch(/fixture-(header|value)-private|placeholder/);
+  await button('重启后端').click();
+  await expect.poll(async () => (await page.evaluate(() => window.cortana.snapshot())).backend.status?.model).toBe('offline-model-2');
+  const active = (await page.evaluate(() => window.cortana.snapshot())).backend;
+  pids.add(active.pid!);
+  expect(active.pid).not.toBe(first);
+  expect(active.status?.timezone).toBe('+05:30');
+  expect(active.status?.features).toMatchObject({ files: null, claude_code: true, mcp: true });
+  await expect.poll(() => running(first)).toBe(false);
+  await page.keyboard.press('Meta+1');
+  await expect(composer(page)).toHaveValue('保留这段文字');
+  await page.keyboard.press('Meta+6');
+  await button('配置 MCP 服务器').click();
+  await button('配置服务器 offline').click();
+  await field('连接方式').selectOption('stdio');
+  await expect(dialog).toContainText('移除 HTTP');
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await expect(field('连接方式')).toHaveValue('http');
+  await button('重命名').click();
+  await dialog.getByLabel('服务器名称').fill('renamed');
+  await dialog.getByRole('button', { name: '重命名' }).click();
+  await button('保存更改').click();
+  await expect(page.locator('.config-notice')).toContainText('已保存');
+  expect(await readFile(fixture.config, 'utf8')).toContain('mcp.servers.renamed');
+  expect(await readFile(fixture.config, 'utf8')).toContain('fixture-header-private');
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(480, 540));
+  const selector = page.getByRole('combobox', { name: '设置分类' });
+  await selector.selectOption('model');
+  await model.fill('do-not-overwrite');
+  const external = await readFile(fixture.config, 'utf8') + '\n# external edit\n';
+  await writeFile(fixture.config, external);
+  await button('保存更改').click();
+  await expect(page.locator('.config-notice')).toContainText('配置文件已更改');
+  await expect(model).toHaveValue('do-not-overwrite');
+  expect(await readFile(fixture.config, 'utf8')).toBe(external);
+  await button('重新载入').click();
+  await dialog.getByRole('button', { name: '重新载入' }).click();
+  await expect(model).toHaveValue('offline-model-2');
+  await selector.selectOption('mcp');
+  await button('配置服务器 renamed').click();
+  await button('移除').click();
+  await dialog.getByRole('button', { name: '移除' }).click();
+  await button('保存更改').click();
+  await expect(button('重启后端')).toBeEnabled();
+  expect(await readFile(fixture.config, 'utf8')).not.toContain('fixture-header-private');
+});
+
 test('starts the packaged app with its bundled backend @package', async ({ launch }) => {
   test.skip(process.platform !== 'darwin', 'The packaged app is built for macOS');
   await expect(access(packagedBackend, constants.X_OK), 'Run npm run package first').resolves.toBeUndefined();
@@ -583,4 +782,7 @@ test('starts the packaged app with its bundled backend @package', async ({ launc
   const pid = await readyInSettings(page, fixture);
   pids.add(pid);
   expect(running(pid)).toBe(true);
+  await page.locator('.config-nav').getByRole('button', { name: '主模型' }).click();
+  await expect(page.getByLabel('主模型名称')).toHaveValue(modelName);
+  await expect(page.getByLabel('API 密钥', { exact: true })).toHaveValue('');
 });

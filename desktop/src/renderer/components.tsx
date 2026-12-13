@@ -6,6 +6,12 @@ import { errorText } from './format';
 import { renderMarkdown, sanitizePrompt } from './sanitize';
 
 const iconPaths = {
+  model: <><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></>,
+  layers: <path d="m3 8 9-5 9 5-9 5ZM3 12l9 5 9-5M3 16l9 5 9-5"/>,
+  terminal: <><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></>,
+  undo: <path d="m8 5-5 5 5 5M3 10h11a6 6 0 0 1 6 6v2"/>,
+  edit: <path d="m14.5 5.5 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.5 15Z"/>,
+  trash: <path d="M4 6h16M9 6V3.5h6V6M6 6l1 14h10l1-14M10 10v6m4-6v6"/>,
   chat: <path d="M20 11.5a7.6 7.6 0 0 1-8 7.4 9 9 0 0 1-2.7-.4L5 20l1.1-3.7A7 7 0 0 1 4 11.5a7.6 7.6 0 0 1 8-7.4 7.6 7.6 0 0 1 8 7.4Z"/>,
   tasks: <path d="m3 6.5 1.7 1.7L8 4.9M11 6.5h10M3 13l1.7 1.7L8 11.4M11 13h10M4 19h1m6 0h10"/>,
   clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5l3 2"/></>,

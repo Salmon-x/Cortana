@@ -15,6 +15,8 @@ use toml_edit::{Array, Document, DocumentMut, Item, Table, Value};
 use crate::config::{Config, LarkSetup, TelegramSetup};
 use crate::lark::LARK;
 
+pub(super) mod settings;
+
 /// A protocol error with a redacted message and a stable code.
 #[derive(Clone, Debug)]
 pub(super) struct ChannelError {
@@ -266,13 +268,30 @@ impl Prepared {
 
 fn parse(path: &Path, bytes: &[u8]) -> Result<Config, ChannelError> {
     let text = source(bytes)?;
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    match Config::parse(text, directory, false) {
+    match Config::parse_at(text, path, false) {
         Ok(config) => Ok(config),
         Err(error) => {
             document(text)?;
             // The startup parser may include fields or descriptions authored by the owner.
             let message = match error.to_string().as_str() {
+                "model.name must be set" => "请填写主模型名称。",
+                "data_dir must be a directory path" => "请填写有效的数据目录。",
+                "max_steps must be 0 (unlimited) or at least 2" => {
+                    "步数上限应为 0 或不小于 2 的整数。"
+                }
+                "topic.context_tokens must be greater than zero" => "上下文预算必须大于 0。",
+                "topic.compact.timeout_secs must be greater than zero" => "压缩超时必须大于 0 秒。",
+                s if s.starts_with("Invalid timezone") => {
+                    "请按 +08:00 或 -05:00 的格式填写 UTC 偏移。"
+                }
+                s if s.starts_with("files.") => "请检查文件读写规则中的路径和匹配方式。",
+                s if s.starts_with("shell.") || s.starts_with("[shell]") => {
+                    "请检查 Shell 的命令规则、环境变量和审批模型。"
+                }
+                s if s.starts_with("MCP server ") => {
+                    "请检查 MCP 服务器名称、连接方式、环境变量和限制。"
+                }
+                s if s.starts_with("mcp.") => "请检查 MCP 的超时时间和工具数量上限。",
                 "telegram.token must be set" => "启用 Telegram 时必须提供 token。",
                 "Invalid Telegram bot token" => "Telegram token 格式无效。",
                 "telegram.token could not be expanded" => "无法展开 telegram.token 中的环境变量。",
@@ -296,6 +315,11 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<Config, ChannelError> {
                     "飞书轮询并发数必须在 1 到 16 之间。"
                 }
                 "lark.command must be a nonempty executable path" => "请提供有效的 lark-cli 命令。",
+                "lark.min_confidence must be between 0 and 1" => "飞书代答置信度应在 0 到 1 之间。",
+                s if s.starts_with("lark.identity_prefix") => {
+                    "飞书代答前缀不能为空、包含控制字符或超过 1500 字。"
+                }
+                s if s.starts_with("lark.") => "请检查飞书的会话数量、附件大小和时间限制。",
                 _ => "配置校验失败，请检查配置字段和环境变量。",
             };
             Err(ChannelError::invalid(message))

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { isActiveChannel } from '../../shared/desktop.js';
 import { RpcError, type Channel, type ChannelField, type Channels, type SettingValue } from '../../shared/protocol.js';
 import { api } from '../api';
@@ -84,16 +84,21 @@ export function ChannelForm({ channel, operation, canSaveWithoutVerification, on
   const advanced = (field: ChannelField) => field.advanced || field.kind === 'url';
   const fieldEditor = (field: ChannelField) => <FieldEditor key={field.key} field={field} draft={draft[field.key]}
     secretSet={channel.settings[field.key + '_set'] === true} change={(value) => change(field.key, value)} />;
-  const advancedFields = channel.fields.filter(advanced);
+  const groups = new Map<string, ChannelField[]>();
+  for (const field of channel.fields.filter(advanced)) {
+    const group = field.group || '高级';
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group)!.push(field);
+  }
 
   return <form className="channel-form" aria-label={`${channel.label} 设置`} autoComplete="off" noValidate
     onSubmit={(event) => { event.preventDefault(); submit(true); }}>
     <fieldset disabled={!!operation}>
       {channel.fields.filter((field) => !advanced(field)).map(fieldEditor)}
-      {!!advancedFields.length && <details className="channel-advanced">
-        <summary>高级</summary>
-        {advancedFields.map(fieldEditor)}
-      </details>}
+      {Array.from(groups, ([label, fields]) => <details key={label} className="channel-advanced">
+        <summary>{label}<Icon name="down" /></summary>
+        <div className="channel-options">{fields.map(fieldEditor)}</div>
+      </details>)}
       <div className="actions">
         <button className="button primary" type="submit">
           {operation === 'verify' ? (channel.name === 'lark' ? '正在验证飞书登录…' : '正在验证 token…') : operation === 'save' ? '正在保存…' : '保存并应用'}
@@ -129,7 +134,7 @@ function FieldEditor({ field, draft, secretSet, change }: {
   let input;
   switch (kind) {
     case 'bool':
-      return <label className="setting-row channel-field">
+      return <label className="setting-row channel-field" data-channel-key={field.key}>
         <span>{label}{help && <small id={describedBy}>{help}</small>}</span>
         <input type="checkbox" role="switch" checked={draft.value === true} onChange={(event) => update(event.target.checked)} />
       </label>;
@@ -146,8 +151,10 @@ function FieldEditor({ field, draft, secretSet, change }: {
         </button>
       </div>;
       break;
+    case 'decimal':
     case 'integer':
-      input = <input id={id} aria-describedby={describedBy} type="number" step={1}
+      input = <input id={id} aria-describedby={describedBy} type="number" step={kind === 'decimal' ? 'any' : 1}
+        min={field.key === 'min_confidence' ? 0 : undefined} max={field.key === 'min_confidence' ? 1 : undefined}
         value={draft.entry ?? (typeof draft.value === 'number' ? draft.value : '')}
         onChange={(event) => change({ value: draft.value, entry: event.target.value })} />;
       break;
@@ -183,21 +190,33 @@ function FieldEditor({ field, draft, secretSet, change }: {
     default:
       return <div className="channel-field"><span>{label}</span><p className="meta">暂不支持的字段类型。</p></div>;
   }
-  return <div className="channel-field">
+  return <div className="channel-field" data-kind={kind} data-channel-key={field.key}>
     <label htmlFor={id}>{label}</label>
     {input}
     {help && <p className="meta" id={describedBy}>{help}</p>}
   </div>;
 }
 
-function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refresh }: {
+function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refresh, focusField }: {
   channel: Channel; revision: string | null; now: number; timezone: string; proxyConfigured: boolean; refresh: Refresh;
+  focusField?: string;
 }) {
   const heading = useId();
   const diagnostics = useId();
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [confirmDisable, setConfirmDisable] = useState(false);
-  const [editing, setEditing] = useState<{ channel: Channel; revision: string } | null>(null);
+  const field = channel.fields.find((item) => channel.name + '.' + item.key === focusField);
+  const [editing, setEditing] = useState<{ channel: Channel; revision: string } | null>(
+    () => field && revision ? { channel, revision } : null);
+  const card = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (!field) return;
+    const row = card.current?.querySelector<HTMLElement>('[data-channel-key="' + CSS.escape(field.key) + '"]');
+    const group = row?.closest('details');
+    if (group) group.open = true;
+    row?.scrollIntoView({ block: 'center' });
+    row?.querySelector('input')?.focus({ preventScroll: true });
+  }, [field?.key]);
   const [operation, setOperation] = useState<Operation | null>(null);
   const [issue, setIssue] = useState<{ text: string; code?: string } | null>(null);
   const [saved, setSaved] = useState('');
@@ -265,7 +284,7 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
   const interval = channel.settings.poll_interval_secs;
   const blocked = !!operation || !revision;
 
-  return <article className="surface channel-card" aria-labelledby={heading}>
+  return <article className="surface channel-card" aria-labelledby={heading} ref={card}>
     <header className="row-heading card-header">
       <span className="item-icon"><Icon name="channels" /></span>
       <h2 className="grow" id={heading}>{channel.label}</h2>
@@ -336,8 +355,9 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
   </article>;
 }
 
-export function ChannelsScreen({ channels, error, proxyConfigured, timezone, refresh, actions }: {
+export function ChannelsScreen({ channels, error, proxyConfigured, timezone, refresh, actions, focusField }: {
   channels: Channels | null; error: string; proxyConfigured: boolean; timezone: string; refresh: Refresh; actions: HTMLElement | null;
+  focusField?: string;
 }) {
   useEffect(() => {
     void refresh();
@@ -370,6 +390,6 @@ export function ChannelsScreen({ channels, error, proxyConfigured, timezone, ref
     {!channels && !error && <p className="meta" role="status">正在加载通道…</p>}
     {channels?.channels.filter(({ name }) => name !== 'desktop').map((channel) =>
       <ChannelCard key={channel.name} channel={channel} revision={channels.revision} now={now}
-        timezone={timezone} proxyConfigured={proxyConfigured} refresh={refresh} />)}
+        timezone={timezone} proxyConfigured={proxyConfigured} refresh={refresh} focusField={focusField} />)}
   </section>;
 }

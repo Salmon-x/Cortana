@@ -221,6 +221,14 @@ Params: none. Result: the `ready` fields without `event`, with current channel s
 
 Params: none. Result: `{"summary": "..."}` after a manual sleep finishes, with the same text as `/dream`. It waits for active work first, like `/dream`.
 
+## Local configuration editor
+
+The desktop main process runs the bundled or configured binary as `cortana --config PATH desktop-config` for one request at a time. This is independent of the v4 host so first-run setup is available before the host can load a configuration. Only the main process chooses the path, binary, working directory and environment. The JSON request goes to stdin. The helper never opens a conversation, calls a model, runs configured tools or claims channel leases.
+
+- `{"action":"read"}` returns `{ok:true,snapshot:{revision,settings,default_prompt,issue}}`. A missing file has revision `missing`. The settings contain literal, unexpanded fields. A null value stands for a stored secret. Telegram and Lark remain on the live channel protocol below.
+- `{"action":"save","revision":"…","edits":[{"path":["model","name"],"value":"example"}]}` applies targeted edits in order. Path segments are literal keys. A null value removes an entry. An empty object can create a tool section. `{"rename_server":"old","to":"new"}` renames an existing server without round-tripping credentials. The result is a fresh redacted snapshot. Changes take effect the next time the host starts.
+- Errors are `{ok:false,code,error}`. A `revision_conflict` requires reading the current document again. Writes share the channel editor's file lock, startup validation and private atomic file replacement. Neither the request nor parser excerpts belong in logs.
+
 ## Channels
 
 ### `channels`
@@ -265,7 +273,7 @@ The desktop slot is always read-only and has an empty `fields` array. The termin
 
 `since` is the time the state began. `holder` is `null` or has a `pid`, `host` of `desktop`, `cli`, or `legacy`, and `started_at` when known. `identity` is the Telegram `@username` from `getMe`, a Lark display name in `{ "username": ... }`, or `null`. The applied settings stay visible when `pending_reload` is true. Use `channel_restart` to apply a changed disk section. An `api_base` of `null` means the official endpoint.
 
-Each schema item has `key`, `kind` and `label`, and may have `required`, `advanced`, and `help`. Kinds are `secret`, `text`, `url`, `integer`, `integer_list`, `string_list`, and `bool`. A token field only reports `token_set`. The full allowlist is available on this local protocol. Logs omit the allowlist and channel request parameters. The `recent` list contains up to 50 redacted records in chronological order, each with `at`, `level`, and `text`.
+Each schema item has `key`, `kind` and `label`, and may have `required`, `advanced`, `group` and `help`. Kinds are `secret`, `text`, `url`, `integer`, `decimal`, `integer_list`, `string_list` and `bool`. A token field only reports `token_set`. The local protocol includes the full allowlist and all editable Lark fields. Lark groups its advanced fields by polling, automatic replies, and attachments and documents. Its minimum confidence is a finite decimal from 0 to 1 inclusive. Logs omit the allowlist and channel request parameters. The `recent` list contains up to 50 redacted records in chronological order, each with `at`, `level`, and `text`.
 
 ### `channel_update`
 

@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import type { BackendState, Preferences } from '../../shared/desktop.js';
 import { api } from '../api';
-import { Badge, CopyButton, ErrorLine, Fields, HeaderActions, Icon, PresenceMark, useResource, type Notify } from '../components';
+import { Badge, CopyButton, ErrorLine, Fields, Icon, PresenceMark, useResource, type Notify } from '../components';
 import { errorText, secondsUntil } from '../format';
 
 const loadLogs = () => api.logs();
@@ -9,10 +9,10 @@ const phases = { starting: '正在启动', ready: '已连接', fatal: '启动失
 const fileModes = { auto: '普通读取直接允许', ask: '每次询问', allow: '直接允许' };
 const shellModes = { auto: '自动判断', ask: '每次询问', allow: '直接允许' };
 
-export function SettingsScreen({ backend, prefs, save, restart, restarting, notify, loginItemAvailable, now, actions }: {
-  backend: BackendState; prefs: Preferences; loginItemAvailable: boolean; now: number; actions: HTMLElement | null;
+export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailable, now, editDirectory }: {
+  backend: BackendState; prefs: Preferences; loginItemAvailable: boolean; now: number;
   save: (preferences: Partial<Preferences>) => Promise<void>;
-  restart: () => void; restarting: boolean; notify: Notify;
+  editDirectory: () => void; notify: Notify;
 }) {
   const loadStatus = useCallback(() => api.request('status'), []);
   const reported = useResource(loadStatus, undefined, backend.phase === 'ready');
@@ -24,46 +24,42 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
   const phase = backend.retryAt === null ? phases[backend.phase]
     : `已断开 · ${secondsUntil(backend.retryAt, now)} 秒后重试`;
 
-  return <section className="pane-scroll settings-pane" aria-label="应用设置">
-    <HeaderActions target={actions}>
-      <button className="button" disabled={restarting || backend.phase === 'stopping'} onClick={restart}>
-        <Icon name="refresh" />{restarting ? '正在重启…' : '重启后端'}
-      </button>
-    </HeaderActions>
-    <div className="settings-grid">
-      <section className="surface settings-group">
-        <h2>偏好设置</h2>
-        <label className="setting-row"><span>外观</span><select aria-label="外观" value={prefs.theme}
-          onChange={(event) => action(save({ theme: event.target.value as Preferences['theme'] }))}>
-          <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
-        </select></label>
-        <label className="setting-row"><span>桌面通知<small>窗口未聚焦时提醒</small></span>
-          <input type="checkbox" role="switch" checked={prefs.notifications}
-            onChange={(event) => action(save({ notifications: event.target.checked }))} /></label>
-        <label className="setting-row"><span>全局快捷键<small>⌃ ⌥ 空格 · 显示或隐藏窗口</small></span>
-          <input type="checkbox" role="switch" checked={prefs.globalShortcut}
-            onChange={(event) => action(save({ globalShortcut: event.target.checked }))} /></label>
-        <label className="setting-row"><span>登录时启动（在后台）{!loginItemAvailable && <small>仅打包版可用</small>}</span>
-          <input type="checkbox" role="switch" aria-label="登录时启动（在后台）"
-            disabled={!loginItemAvailable} checked={loginItemAvailable && prefs.openAtLogin}
-            onChange={(event) => action(save({ openAtLogin: event.target.checked }))} /></label>
-        <label className="setting-row"><span>退出时确认</span>
-          <input type="checkbox" role="switch" checked={prefs.confirmQuit}
-            onChange={(event) => action(save({ confirmQuit: event.target.checked }))} /></label>
-      </section>
-      <section className="surface settings-group">
-        <h2>配置与数据</h2>
-        <div className="path-section"><h3>配置文件</h3><p className="path">{config}</p>
-          <div className="actions">
-            <button className="button" onClick={() => action(api.openConfig())}>打开配置文件</button>
-            <button className="button quiet" onClick={() => action(api.reveal({ kind: 'config' }))}>在访达中显示</button>
-          </div>
+  return <>
+    <section className="surface settings-group">
+      <h2>偏好设置</h2>
+      <label className="setting-row"><span>外观</span><select aria-label="外观" value={prefs.theme}
+        onChange={(event) => action(save({ theme: event.target.value as Preferences['theme'] }))}>
+        <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
+      </select></label>
+      <label className="setting-row"><span>桌面通知<small>窗口未聚焦时提醒</small></span>
+        <input type="checkbox" role="switch" checked={prefs.notifications}
+          onChange={(event) => action(save({ notifications: event.target.checked }))} /></label>
+      <label className="setting-row"><span>全局快捷键<small>⌃ ⌥ 空格 · 显示或隐藏窗口</small></span>
+        <input type="checkbox" role="switch" checked={prefs.globalShortcut}
+          onChange={(event) => action(save({ globalShortcut: event.target.checked }))} /></label>
+      <label className="setting-row"><span>登录时启动（在后台）{!loginItemAvailable && <small>仅打包版可用</small>}</span>
+        <input type="checkbox" role="switch" aria-label="登录时启动（在后台）"
+          disabled={!loginItemAvailable} checked={loginItemAvailable && prefs.openAtLogin}
+          onChange={(event) => action(save({ openAtLogin: event.target.checked }))} /></label>
+      <label className="setting-row"><span>退出时确认</span>
+        <input type="checkbox" role="switch" checked={prefs.confirmQuit}
+          onChange={(event) => action(save({ confirmQuit: event.target.checked }))} /></label>
+    </section>
+    <section className="surface settings-group">
+      <h2>配置与数据</h2>
+      <div className="path-section"><h3>配置文件</h3><p className="path">{config}</p>
+        <div className="actions">
+          <button className="button" onClick={() => action(api.openConfig())}>打开配置文件</button>
+          <button className="button quiet" onClick={() => action(api.reveal({ kind: 'config' }))}>在访达中显示</button>
         </div>
-        {status && <div className="path-section"><h3>数据目录</h3><p className="path">{status.data_dir}</p>
-          <button className="button" onClick={() => action(api.reveal({ kind: 'data' }))}>在访达中显示</button>
-        </div>}
-      </section>
-    </div>
+      </div>
+      {status && <div className="path-section"><h3>数据目录</h3><p className="path">{status.data_dir}</p>
+        <div className="actions">
+          <button className="button" onClick={editDirectory}>更改目录</button>
+          <button className="button quiet" onClick={() => action(api.reveal({ kind: 'data' }))}>在访达中显示</button>
+        </div>
+      </div>}
+    </section>
     <section className={'surface settings-group backend-details' + (backend.phase !== 'ready' || backend.error ? ' unavailable' : '')}>
       <header className="row-heading card-header">
         <PresenceMark state={backend.phase === 'ready' ? 'idle' : 'offline'} />
@@ -89,5 +85,5 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
       <ErrorLine>{logs.error}</ErrorLine>
       <pre className="log-tail">{logs.data?.lines.join('\n') || (logs.loading ? '正在读取…' : '暂无日志')}</pre>
     </details>
-  </section>;
+  </>;
 }

@@ -6,13 +6,20 @@ import { createInterface } from 'node:readline';
 
 const [flag, config, command] = process.argv.slice(2);
 const data = process.env.CORTANA_FAKE_DATA;
-if (flag !== '--config' || command !== 'desktop' || !config || !isAbsolute(config) || !data || !isAbsolute(data)) {
+if (flag !== '--config' || !['desktop', 'desktop-config'].includes(command) || !config || !isAbsolute(config) || !data || !isAbsolute(data)) {
   process.stderr.write('Fake backend requires an isolated config and data directory.\n');
   process.exit(2);
 }
 const write = (value) => process.stdout.write(JSON.stringify(value) + '\n');
 const event = (event, fields) => write({ event, ...fields });
-if (readFileSync(config, 'utf8').includes('invalid fixture')) {
+if (command === 'desktop-config') {
+  const request = JSON.parse(readFileSync(0, 'utf8'));
+  if (request.action === 'read') write({ ok: true, snapshot: {
+    revision: 'sha256:fixture-1', issue: null, default_prompt: 'You are Cortana.',
+    settings: { model: { name: 'cortana-test-model', api_key: null }, shell: {}, claude_code: {}, mcp: {} },
+  } });
+  else write({ ok: false, code: 'invalid', error: '测试后端仅支持读取。' });
+} else if (readFileSync(config, 'utf8').includes('invalid fixture')) {
   event('fatal', { error: '配置文件无法解析：测试配置无效。' });
   process.stderr.write('配置文件无法解析：测试配置无效。\n');
   process.exitCode = 2;
