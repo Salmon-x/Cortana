@@ -2758,6 +2758,8 @@ async fn browser_guidance_requires_a_site_enabled_server() {
             "Verify the account, destination and scope before acting",
             "CLI tools, APIs, local files, or scripts",
             "interactive UI, client-side rendering",
+            "use UI tools such as `browser_snapshot`, `browser_click`, and `browser_type`",
+            "Do not use `browser_evaluate` or other scripts for any step the UI can handle",
             "When unsure, check open tabs with `browser_tabs` (action `list`)",
             "Select a tab already open at the same URL with `browser_tabs` (action `select`)",
             "navigate your existing tab with `browser_navigate`",

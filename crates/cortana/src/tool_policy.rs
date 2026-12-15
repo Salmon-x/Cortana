@@ -156,9 +156,12 @@ fn guidance(
     }
     if has_browser {
         prompt.push_str(
-            "\n- Prefer CLI tools, APIs, local files, or scripts when they can do the job. Use \
-             browser MCP tools only when you need interactive UI, client-side rendering, or the \
-             owner's signed-in session. When unsure, check open tabs with `browser_tabs` (action \
+            "\n- Prefer CLI tools, APIs, local files, or scripts for work that needs no browser. \
+             Use browser MCP tools only when you need interactive UI, client-side rendering, or the \
+             owner's signed-in session. In the browser, use UI tools such as `browser_snapshot`, \
+             `browser_click`, and `browser_type` to read and interact with the page. Do not use \
+             `browser_evaluate` or other scripts for any step the UI can handle. \
+             When unsure, check open tabs with `browser_tabs` (action \
              `list`). Select a tab already open at the same URL with `browser_tabs` (action `select`), \
              or navigate your existing tab with `browser_navigate`. Use `browser_tabs` (action `new`) \
              only when you need a separate tab. Close the tabs you opened with `browser_tabs` (action \
