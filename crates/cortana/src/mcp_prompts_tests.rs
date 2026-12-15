@@ -435,7 +435,7 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
         assert_eq!(text.contains("原因：规则要求每次询问"), !can_remember);
         assert_eq!(
             text.contains(
-                "允许：在当前上下文或该后台任务内放行 example.test:8443 及其子域名上的常规浏览与交互（提交敏感信息、修改数据或上传文件时仍会询问）"
+                "允许：在当前上下文或该后台任务内访问 example.test:8443 及其子域名。为完成你的明确要求，可直接填写并提交必要信息。超出范围、涉及凭据或上传本地文件时仍会询问。"
             ),
             site && can_remember && site_known
         );

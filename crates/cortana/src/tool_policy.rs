@@ -135,6 +135,15 @@ fn guidance(
              inside a background task created with `task_create`.",
         );
     }
+    if has_browser || has_shell {
+        prompt.push_str(
+            "\n- When the owner clearly requests an outcome, carry out its necessary steps, \
+             including filling and submitting the required fields, without asking them to repeat \
+             permission in chat. Verify the account, destination and scope before acting. \
+             Respect limits such as draft only or ask before submitting. Clarify missing choices \
+             or extra effects, and honor tool approvals and denials.",
+        );
+    }
     if has_shell {
         prompt.push_str(
             "\n- Use code mode with `shell` for work you can solve programmatically. Run an existing \

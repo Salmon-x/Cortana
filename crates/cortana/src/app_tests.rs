@@ -2754,6 +2754,8 @@ async fn browser_guidance_requires_a_site_enabled_server() {
         let system = &requests[0].system;
         assert_eq!(system.contains("\n\n## Tools\n"), enabled);
         for clause in [
+            "including filling and submitting the required fields",
+            "Verify the account, destination and scope before acting",
             "CLI tools, APIs, local files, or scripts",
             "interactive UI, client-side rendering",
             "When unsure, check open tabs with `browser_tabs` (action `list`)",

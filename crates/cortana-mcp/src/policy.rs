@@ -120,9 +120,9 @@ pub enum Basis {
 /// Outcome of reviewing an interaction on an already-allowed site.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SiteActionReview {
-    /// Routine browsing or read-only interaction; proceed under the site grant.
+    /// Routine browsing or an action within the owner's request. Proceed under the site grant.
     Allow,
-    /// Potentially submits sensitive information or modifies data; ask the owner once.
+    /// The action needs separate confirmation from the owner for this call.
     Ask {
         /// Short owner-facing explanation shown on the approval card.
         reason: Option<String>,

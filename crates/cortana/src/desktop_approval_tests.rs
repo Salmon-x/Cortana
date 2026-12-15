@@ -1142,7 +1142,7 @@ fn mcp_site_request(args: &Value) -> cortana_mcp::ApprovalRequest<'_> {
 }
 
 #[tokio::test]
-async fn desktop_browser_access_allows_routine_actions_and_prompts_once_for_changes() {
+async fn desktop_browser_uses_owner_intent_for_form_steps_and_asks_before_broader_access() {
     let temp = Temp::new();
     let server = temp.0.join("browser-fixture.sh");
     fs::write(&server, r#"
@@ -1155,13 +1155,15 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       reply '"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"browser-fixture","version":"1"}}' ;;
     *'"method":"tools/list"'*)
-      reply '"result":{"tools":[{"name":"browser_navigate","inputSchema":{"type":"object"}},{"name":"browser_click","inputSchema":{"type":"object"}},{"name":"browser_evaluate","inputSchema":{"type":"object"}}]}' ;;
+      reply '"result":{"tools":[{"name":"browser_navigate","inputSchema":{"type":"object"}},{"name":"browser_fill_form","inputSchema":{"type":"object"}},{"name":"browser_click","inputSchema":{"type":"object"}},{"name":"browser_evaluate","inputSchema":{"type":"object"}}]}' ;;
     *'"method":"tools/call"'*)
       case "$line" in
-        *'"name":"browser_navigate"'*) output='### Open tabs\n- 0: (current) [Fixture](https://example.test/profile)' ;;
-        *'"element":"Save profile"'*) output='Saved profile' ;;
+        *'"name":"browser_navigate"'*) output='### Open tabs\n- 0: (current) [Fixture](https://example.test/project/members)' ;;
+        *'"name":"browser_fill_form"'*) output='Filled form' ;;
+        *'"element":"Save"'*) output='Granted viewer' ;;
+        *'"element":"Make admin"'*) output='Granted admin' ;;
         *'"name":"browser_click"'*) output='Expanded details' ;;
-        *'"name":"browser_evaluate"'*) output='Profile' ;;
+        *'"name":"browser_evaluate"'*) output='Project members' ;;
       esac
       reply "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$output\"}]}" ;;
   esac
@@ -1176,7 +1178,7 @@ done
     ).unwrap();
 
     let resume_after_access = Arc::new(Notify::new());
-    let resume_after_save = Arc::new(Notify::new());
+    let resume_after_escalation = Arc::new(Notify::new());
     let action = |id: &str, name: &str, args: Value| ToolCall {
         id: id.into(),
         ..call(
@@ -1184,11 +1186,16 @@ done
             json!({"name":format!("edge__{name}"),"arguments":args}),
         )
     };
+    let request = "给同事 lin@example.test 开通项目只读权限。";
+    let form = json!({"fields":[
+        {"name":"Work email","value":"lin@example.test"},
+        {"name":"Role","value":"Viewer"}
+    ]});
     let conversation = Script::new([
         Step::Calls(vec![action(
             "navigate",
             "browser_navigate",
-            json!({"url":"https://example.test/profile"}),
+            json!({"url":"https://example.test/project/members"}),
         )]),
         Step::Wait(
             resume_after_access.clone(),
@@ -1203,32 +1210,37 @@ done
             "browser_evaluate",
             json!({"function":"() => document.title"}),
         )]),
+        Step::Calls(vec![action("fill", "browser_fill_form", form.clone())]),
         Step::Calls(vec![action(
             "save",
             "browser_click",
-            json!({"element":"Save profile"}),
+            json!({"element":"Save"}),
         )]),
-        Step::Wait(resume_after_save.clone(), vec![]),
+        Step::Calls(vec![action(
+            "escalate",
+            "browser_click",
+            json!({"element":"Make admin"}),
+        )]),
+        Step::Wait(resume_after_escalation.clone(), vec![]),
     ]);
     let (mut gui, _) = Gui::start(&temp, conversation, false).await;
     let fast = Script::new([
         Step::Reply("allow"),
         Step::Reply("allow"),
+        Step::Reply("allow"),
+        Step::Reply("ask"),
         Step::Reply("ask"),
     ]);
-    let review = Script::new([Step::Reply(
-        r#"{"decision":"ask","reason":"此操作会保存个人资料"}"#,
-    )]);
+    let review = Script::new([
+        Step::Reply(r#"{"decision":"allow","reason":"保存指定账号的只读权限"}"#),
+        Step::Reply(r#"{"decision":"ask","reason":"管理员权限超出了你要求的只读范围"}"#),
+    ]);
     gui.server.outbox.0.set_browser_judge(AutoJudge::TwoStage {
         fast: fast.clone(),
         review: review.clone(),
     });
 
-    gui.send(
-        "browser-turn",
-        "Open my profile, read it and save the changes.",
-    )
-    .await;
+    gui.send("browser-turn", request).await;
     let site = gui.event("prompt").await;
     let site_html = site["html"].as_str().unwrap();
     assert!(
@@ -1236,7 +1248,7 @@ done
         "{site_html}"
     );
     assert!(
-        site_html.contains("目标地址：https://example.test/profile"),
+        site_html.contains("目标地址：https://example.test/project/members"),
         "{site_html}"
     );
     assert!(!site_html.contains("MCP 工具请求"), "{site_html}");
@@ -1252,15 +1264,20 @@ done
     wait_for_update(&gui, DESKTOP_TAPE).await;
     resume_after_access.notify_one();
 
-    for (id, expected) in [("expand", "Expanded details"), ("read-title", "Profile")] {
+    for (id, expected) in [
+        ("expand", "Expanded details"),
+        ("read-title", "Project members"),
+        ("fill", "Filled form"),
+        ("save", "Granted viewer"),
+    ] {
         let finished = gui
             .find(|frame| frame["event"] == "tool_finished" && frame["call_id"] == id)
             .await;
         assert_eq!(finished["is_error"], false);
         assert_eq!(finished["output"], expected);
     }
-    let save = gui.event("prompt").await;
-    let html = save["html"].as_str().unwrap();
+    let escalation = gui.event("prompt").await;
+    let html = escalation["html"].as_str().unwrap();
     assert!(
         html.starts_with("<b>网站敏感操作确认</b>\n网站：example.test\n"),
         "{html}"
@@ -1268,19 +1285,22 @@ done
     assert!(!html.contains("MCP 工具请求"), "{html}");
     assert!(!html.contains("工具："), "{html}");
     assert!(!html.contains('⚠'), "{html}");
-    assert!(html.contains("原因：此操作会保存个人资料"), "{html}");
     assert!(
-        html.contains("当前页面：https://example.test/profile"),
+        html.contains("原因：管理员权限超出了你要求的只读范围"),
+        "{html}"
+    );
+    assert!(
+        html.contains("当前页面：https://example.test/project/members"),
         "{html}"
     );
     assert_eq!(
-        save["buttons"],
+        escalation["buttons"],
         json!([[
             {"label":"允许","data":"allow"}, {"label":"拒绝","data":"deny"}
         ]])
     );
     let pending = gui
-        .find(|frame| frame["event"] == "tool_finished" && frame["call_id"] == "save")
+        .find(|frame| frame["event"] == "tool_finished" && frame["call_id"] == "escalate")
         .await;
     assert!(
         pending["output"]
@@ -1288,11 +1308,11 @@ done
             .unwrap()
             .starts_with("Approval pending (")
     );
-    gui.find(|frame| frame["event"] == "reasoning" && frame["step"] == 5)
+    gui.find(|frame| frame["event"] == "reasoning" && frame["step"] == 7)
         .await;
-    answer(&mut gui, &save, "allow").await;
+    answer(&mut gui, &escalation, "allow").await;
     wait_for_update(&gui, DESKTOP_TAPE).await;
-    resume_after_save.notify_one();
+    resume_after_escalation.notify_one();
     assert_eq!(gui.event("turn_finished").await["turn"], "browser-turn");
 
     let entries = gui
@@ -1320,11 +1340,27 @@ done
             ("browser_navigate", "owner", false),
             ("browser_click", "site_topic", false),
             ("browser_evaluate", "site_topic", false),
+            ("browser_fill_form", "site_topic", false),
+            ("browser_click", "site_topic", false),
             ("browser_click", "owner", false),
         ]
     );
-    assert_eq!(fast.requests.lock().unwrap().len(), 3);
-    assert_eq!(review.requests.lock().unwrap().len(), 1);
+    assert_eq!(fast.requests.lock().unwrap().len(), 5);
+    {
+        let reviews = review.requests.lock().unwrap();
+        assert_eq!(reviews.len(), 2);
+        let Message::User(payload) = &reviews[0].messages[0] else {
+            panic!("missing form submission context");
+        };
+        let data: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(data["owner_messages"], json!([request]));
+        assert_eq!(data["page"], "https://example.test/project/members");
+        assert_eq!(data["arguments"]["element"], "Save");
+        let fill = data["recent_actions"].as_array().unwrap().last().unwrap();
+        assert_eq!(fill["arguments"]["arguments"], form);
+        assert!(!payload.contains("Filled form"));
+        assert!(!payload.contains("Make admin"));
+    }
     assert!(!temp.0.join("mcp-approvals.json").exists());
     gui.close().await;
 }
@@ -1403,7 +1439,7 @@ async fn desktop_mcp_topic_site_choices_are_scoped_to_the_originating_topic_or_t
         };
         let card = gui.event("prompt").await;
         assert!(card.to_string().contains(
-            "允许：在当前上下文或该后台任务内放行 example.test:8443 及其子域名上的常规浏览与交互（提交敏感信息、修改数据或上传文件时仍会询问）"
+            "允许：在当前上下文或该后台任务内访问 example.test:8443 及其子域名。为完成你的明确要求，可直接填写并提交必要信息。超出范围、涉及凭据或上传本地文件时仍会询问。"
         ));
         assert!(!card.to_string().contains("话题"));
         assert!(!card.to_string().contains("本次会话"));

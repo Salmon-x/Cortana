@@ -1,16 +1,13 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use cortana_core::{BoxError, EntryKind, Message, TapeEntry, ToolCall, ToolContext};
+use cortana_core::{BoxError, EntryKind, Message, Tape, TapeEntry, ToolCall, ToolContext};
 use cortana_mcp::Target;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::paths::invisible;
+use crate::{app::strip_interjection_frame, approvals, attachments, hub::MOVE_IGNORE_FRAME};
 
-// Strip conversation-routing frames from actual owner messages.
-const MOVE_IGNORE_FRAME: &str = "[主人把上一条移到了别的话题，请忽略]";
-const INTERJECTION_FRAME: &str = "[Sent while you were working on this topic. Answer with reply now if it should reach the owner before your final reply. Adjust or stop your current work if this changes it; otherwise carry on.]\n";
-const LEGACY_INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
 const ARG_CHARS: usize = 240;
 const GROUP_CHARS: usize = 2_400;
 const BROWSER_STRING_CHARS: usize = 12_000;
@@ -27,6 +24,8 @@ pub(super) struct OwnerContext {
     owner_directives: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     owner_messages: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    owner_messages_truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     recent_actions: Vec<Value>,
 }
@@ -54,14 +53,40 @@ struct BrowserPayload<'a> {
 }
 
 /// Collects the shared context sent to approval judges.
-pub(super) async fn collect(ctx: &ToolContext) -> Result<OwnerContext, BoxError> {
+async fn collect(ctx: &ToolContext, task_origin: Option<&Tape>) -> Result<OwnerContext, BoxError> {
     let entries = ctx.run.tape.entries().await?;
     let mut context = OwnerContext {
         is_background_task: cortana_live::is_task(&ctx.run).then_some(true),
         ..Default::default()
     };
-    enrich(&mut context, &entries, &ctx.call.id);
+    let source;
+    let request = if let (Some(id), Some(origin)) = (cortana_live::task_id(&ctx.run), task_origin) {
+        source = origin.entries().await?;
+        task_request(&source, id).unwrap_or_default()
+    } else {
+        &[]
+    };
+    enrich(&mut context, &entries, &ctx.call.id, request);
     Ok(context)
+}
+
+// Only the ID in the scheduler's receipt links a task to its creator. Never forward
+// receipt text, the model's task prompt or instructions from a different turn.
+fn task_request(entries: &[TapeEntry], id: u64) -> Option<&[TapeEntry]> {
+    let end = entries.iter().rposition(|entry| {
+        matches!(&entry.kind, EntryKind::Message(Message::Tool(result))
+            if result.name == "task_create" && !result.is_error
+                && serde_json::from_str::<Value>(&result.content).is_ok_and(|data| data["id"] == id))
+    })?;
+    // A newer request could have narrowed or withdrawn the original delegation.
+    if owner_messages(&entries[end + 1..], false).next().is_some() {
+        return None;
+    }
+    let run = entries[end].meta["run_id"].as_str()?;
+    let start = entries[..end]
+        .iter()
+        .position(|entry| entry.meta["run_id"] == run)?;
+    Some(&entries[start..end])
 }
 
 pub(super) async fn payload(
@@ -70,7 +95,7 @@ pub(super) async fn payload(
     command: &str,
 ) -> Result<String, BoxError> {
     Ok(serde_json::to_string(&Payload {
-        context: collect(ctx).await?,
+        context: collect(ctx, None).await?,
         cwd,
         command,
     })?)
@@ -81,8 +106,9 @@ pub(super) async fn browser_payload(
     ctx: &ToolContext,
     server: &str,
     target: &Target<'_>,
+    task_origin: Option<&Tape>,
 ) -> Result<String, BoxError> {
-    let context = collect(ctx).await?;
+    let context = collect(ctx, task_origin).await?;
     let mut arguments_truncated = false;
     let mut arguments = clean_browser_arguments(target.arguments, &mut arguments_truncated);
     let serialized = arguments.to_string();
@@ -130,56 +156,100 @@ fn browser_excerpt(text: &str, truncated: &mut bool) -> String {
     excerpt
 }
 
-fn enrich(context: &mut OwnerContext, entries: &[TapeEntry], current_call_id: &str) {
+fn owner_messages(entries: &[TapeEntry], task: bool) -> impl Iterator<Item = &str> {
+    // A rendered server prompt starts a new request and cannot inherit earlier authority.
+    let start = entries.iter().rposition(|entry| {
+        matches!(&entry.kind, EntryKind::Message(Message::User(text)) if text.starts_with("[MCP prompt]"))
+    }).map_or(0, |index| index + 1);
+    let entries = &entries[start..];
+    // Captions preserve clarifications after an attachment without trusting filenames.
+    let captions: HashMap<_, _> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Event { name, data } if name == attachments::EVENT => {
+                Some((data["user_entry_id"].as_u64()?, data["caption"].as_str()?))
+            }
+            _ => None,
+        })
+        .collect();
+    entries.iter().filter_map(move |entry| {
+        let EntryKind::Message(Message::User(text)) = &entry.kind else {
+            return None;
+        };
+        match entry.meta["source"].as_str() {
+            Some(approvals::SOURCE) => return entry.meta["owner_note"].as_str(),
+            // Scheduled task inputs and restart frames also use the User role.
+            Some(_) => return None,
+            None if task => return None,
+            None => (),
+        }
+        let text = strip_interjection_frame(text).unwrap_or(text);
+        if text == MOVE_IGNORE_FRAME {
+            return None;
+        }
+        if text.contains("[Attached files]") {
+            return captions.get(&entry.id).copied();
+        }
+        Some(text)
+    })
+}
+
+fn enrich(
+    context: &mut OwnerContext,
+    entries: &[TapeEntry],
+    current_call_id: &str,
+    task_request: &[TapeEntry],
+) {
     let replay = replay_window(context, entries);
     // Providers can reuse call IDs in later steps. The current call is in the latest batch.
     let current_batch = replay.iter().rposition(|entry| {
         matches!(&entry.kind, EntryKind::Message(Message::Assistant(message))
             if message.tool_calls.iter().any(|call| call.id == current_call_id))
     });
-    let mut owner_messages = VecDeque::new();
-    let mut recent_actions = VecDeque::new();
-    'entries: for (index, entry) in replay.iter().enumerate() {
-        match &entry.kind {
-            EntryKind::Message(Message::User(text)) => {
-                let text = match entry.meta["source"].as_str() {
-                    _ if text == MOVE_IGNORE_FRAME => continue,
-                    Some("retopic" | crate::pending_work::RESUME_SOURCE) => continue,
-                    Some("approval") => entry.meta["owner_note"].as_str().unwrap_or_default(),
-                    _ => text
-                        .strip_prefix(INTERJECTION_FRAME)
-                        .or_else(|| text.strip_prefix(LEGACY_INTERJECTION_FRAME))
-                        .unwrap_or(text),
-                };
-                let text = visible_excerpt(text, 600);
-                if !text.is_empty() {
-                    let chars = text.chars().count();
-                    push_recent(&mut owner_messages, text, chars, 8);
-                }
-            }
-            EntryKind::Message(Message::Assistant(message)) => {
-                for call in &message.tool_calls {
-                    if current_batch == Some(index) && call.id == current_call_id {
-                        break 'entries;
-                    }
-                    let mut arguments = compact_arguments(call);
-                    let tool = visible_excerpt(&call.name, ARG_CHARS);
-                    let mut summary = json!({"tool": tool, "arguments": arguments});
-                    let mut chars = summary.to_string().chars().count();
-                    if chars + 2 > GROUP_CHARS {
-                        arguments = summary["arguments"].take();
-                        let preview = visible_excerpt(&arguments.to_string(), ARG_CHARS);
-                        summary["arguments"] = json!({"preview": preview, "truncated": true});
-                        chars = summary.to_string().chars().count();
-                    }
-                    // Each action consumes a separator in the serialized array.
-                    push_recent(&mut recent_actions, summary, chars + 1, 12);
-                }
-            }
-            _ => (),
+    let history = &replay[..current_batch.unwrap_or(replay.len())];
+    let messages = owner_messages(task_request, false).chain(owner_messages(
+        history,
+        context.is_background_task.is_some(),
+    ));
+    let mut recent_messages = VecDeque::new();
+    for text in messages {
+        let (text, truncated) = bounded_excerpt(text, 600);
+        if !text.is_empty() {
+            let chars = text.chars().count();
+            push_recent(&mut recent_messages, (text, truncated), chars, 8);
         }
     }
-    context.owner_messages = owner_messages.into_iter().map(|(text, _)| text).collect();
+    for ((text, truncated), _) in recent_messages {
+        context.owner_messages.push(text);
+        context.owner_messages_truncated |= truncated;
+    }
+
+    let mut recent_actions = VecDeque::new();
+    'entries: for (index, entry) in replay.iter().enumerate() {
+        let EntryKind::Message(Message::Assistant(message)) = &entry.kind else {
+            continue;
+        };
+        for call in &message.tool_calls {
+            if current_batch == Some(index) && call.id == current_call_id {
+                break 'entries;
+            }
+            let mut arguments = compact_arguments(call);
+            let tool = visible_excerpt(&call.name, ARG_CHARS);
+            let mut summary = json!({"tool": tool, "arguments": arguments});
+            if current_batch == Some(index) {
+                summary["concurrent"] = json!(true);
+            }
+            let mut chars = summary.to_string().chars().count();
+            if chars + 2 > GROUP_CHARS {
+                arguments = summary["arguments"].take();
+                let preview = visible_excerpt(&arguments.to_string(), ARG_CHARS);
+                summary["arguments"] = json!({"preview": preview, "truncated": true});
+                chars = summary.to_string().chars().count();
+            }
+            // Each action consumes a separator in the serialized array.
+            push_recent(&mut recent_actions, summary, chars + 1, 12);
+        }
+    }
     context.recent_actions = recent_actions
         .into_iter()
         .map(|(action, _)| action)
@@ -195,7 +265,12 @@ fn replay_window<'a>(context: &mut OwnerContext, entries: &'a [TapeEntry]) -> &'
         unreachable!();
     };
     if name == "compact" && state["v"] == 2 {
-        let pinned = &state["pinned"];
+        // Task checkpoints summarize model-written instructions.
+        let pinned = if context.is_background_task.is_some() {
+            &Value::Null
+        } else {
+            &state["pinned"]
+        };
         if let Some(goal) = pinned["goal"].as_str() {
             let goal = visible_excerpt(goal, 600);
             if !goal.is_empty() {

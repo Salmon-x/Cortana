@@ -49,7 +49,10 @@ impl Owner for Owners {
                 reason: Some(BROWSER_REVIEW_FAILED.into()),
             };
         };
-        review_browser_action(judge, ctx, server, target).await
+        let task_origin = cortana_live::task_id(&ctx.run)
+            .and_then(|_| self.app())
+            .map(|app| app.agent.tape(cortana_live::thread(&ctx.run)));
+        review_browser_action(judge, ctx, server, target, task_origin.as_ref()).await
     }
 
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
