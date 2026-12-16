@@ -4,7 +4,7 @@
 mod protocol;
 mod registry;
 
-pub use protocol::{origin_only_url, summarize_shell_command};
+pub use protocol::{OwnerWait, origin_only_url, summarize_shell_command};
 
 use std::{
     path::PathBuf,
@@ -12,7 +12,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use cortana_core::{BoxError, RunContext, Tool, ToolContext, tool};
+use cortana_core::{BoxError, Tool, ToolContext, tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -39,7 +39,7 @@ impl Default for ClaudeCodeConfig {
     }
 }
 
-/// The session that is requesting input from the owner.
+/// The session requesting permission or an answer.
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct SessionInfo {
     /// Claude Code's session identifier.
@@ -85,7 +85,7 @@ pub struct Permission {
     pub can_always: bool,
 }
 
-/// The owner's decision on a tool call.
+/// The approver's decision on a tool call.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Approval {
     /// Allow this invocation.
@@ -119,24 +119,27 @@ pub struct Question {
     pub multi_select: bool,
 }
 
-/// Delivers Claude Code's permission requests and questions to the owner.
+/// Handles Claude Code's permission requests and questions on the owner's behalf.
 #[async_trait]
 pub trait Approver: Send + Sync {
-    /// Ask the owner whether the requested tool may run.
+    /// Decide one request. Call wait.enter() immediately before asking the owner.
     async fn approve(
         &self,
-        run: &RunContext,
+        ctx: &ToolContext,
         session: &SessionInfo,
         request: &Permission,
+        wait: &mut OwnerWait,
     ) -> Approval;
 
     /// Return a label, several labels joined with `, `, or a custom answer.
     /// Return `None` to skip the outstanding group of questions.
+    /// Call `wait.enter()` only when forwarding the question to the owner.
     async fn answer(
         &self,
-        run: &RunContext,
+        ctx: &ToolContext,
         session: &SessionInfo,
         question: &Question,
+        wait: &mut OwnerWait,
     ) -> Option<String>;
 }
 
@@ -266,7 +269,7 @@ impl ClaudeCode {
         vec![
             tool(
                 "claude_code",
-                "Send one prompt to Claude Code and wait for its reply. A turn can take many minutes, so call this only inside a scheduled task. In a conversation, create a background task with task_create instead. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Then tell the owner the work has started. Claude Code is a far stronger engineer than you. Give it the owner's requirements, context, and constraints, and do not design the solution or dictate the implementation yourself. When the work needs a design, ask Claude Code to propose one and discuss it before it implements: question unclear points and check the design against the owner's requirements. Judge its work by the owner's requirements, not by your own idea of the solution. Check claude_code_sessions first. Continue a session for follow-ups, fixes, reviews, or the next step of the same plan in the same directory. If a turn was interrupted, including by a restart, resume the same session and ask Claude Code to check what it already did before proceeding. Start a new session for unrelated work, another directory, or when the old context would confuse it, and give it a self-contained prompt. Use separate sessions for independent work (they can run concurrently) and one session for dependent steps. Review each reply and follow up until the work is done. Turns may ask the owner for approval.",
+                "Send one prompt to Claude Code and wait for its reply. A turn can take many minutes, so call this only inside a scheduled task. In a conversation, create a background task with task_create instead. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Then tell the owner the work has started. Claude Code is a far stronger engineer than you. Give it the owner's requirements, context, and constraints, and do not design the solution or dictate the implementation yourself. When the work needs a design, ask Claude Code to propose one and discuss it before it implements: question unclear points and check the design against the owner's requirements. Judge its work by the owner's requirements, not by your own idea of the solution. Check claude_code_sessions first. Continue a session for follow-ups, fixes, reviews, or the next step of the same plan in the same directory. If a turn was interrupted, including by a restart, resume the same session and ask Claude Code to check what it already did before proceeding. Start a new session for unrelated work, another directory, or when the old context would confuse it, and give it a self-contained prompt. Use separate sessions for independent work (they can run concurrently) and one session for dependent steps. Review each reply and follow up until the work is done. Cortana handles Claude Code permission approvals and reviews plans. If a turn reports denied actions that need owner confirmation, ask the owner in conversation before proceeding. Unresolved questions may be forwarded to the owner.",
                 json!({"type":"object", "additionalProperties":false, "required":["prompt"], "properties":{
                     "prompt":{"type":"string", "description":"Instructions for this Claude Code turn."},
                     "session":{"type":"string", "description":"Existing session ID. Omit to start a new session."},

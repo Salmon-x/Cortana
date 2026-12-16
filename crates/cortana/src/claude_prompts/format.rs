@@ -154,6 +154,7 @@ pub(super) fn permission(
     session: &SessionInfo,
     request: &Permission,
     context: &PromptContext,
+    reason: Option<&str>,
 ) -> String {
     let mut body = Body::new(
         format,
@@ -161,6 +162,9 @@ pub(super) fn permission(
         &format!("Claude Code 请求使用 {}", request.tool),
         context,
     );
+    if let Some(reason) = reason {
+        body.line(&format!("原因：{reason}"), 540);
+    }
     if let Some(path) = &request.blocked_path {
         body.line(&format!("受限路径：{path}"), 350);
     }

@@ -1854,7 +1854,10 @@ async fn multi_select_and_free_text_use_the_same_desktop_prompt_surface() {
     let question = tokio::spawn(async move {
         ClaudeApprover::answer(
             &*requester,
-            &run,
+            &ToolContext {
+                run,
+                call: call("claude_code", json!({})),
+            },
             &SessionInfo {
                 id: "session".into(),
                 title: "Offline question".into(),
@@ -1872,6 +1875,7 @@ async fn multi_select_and_free_text_use_the_same_desktop_prompt_surface() {
                     .collect(),
                 multi_select: true,
             },
+            &mut cortana_claude_code::OwnerWait::default(),
         )
         .await
     });

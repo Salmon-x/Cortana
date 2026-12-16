@@ -157,6 +157,14 @@ fn browser_excerpt(text: &str, truncated: &mut bool) -> String {
 }
 
 fn owner_messages(entries: &[TapeEntry], task: bool) -> impl Iterator<Item = &str> {
+    owner_entries(entries, task).map(|(_, text)| text)
+}
+
+/// Only source-verified owner text, retaining entry IDs for freshness checks.
+pub(super) fn owner_entries(
+    entries: &[TapeEntry],
+    task: bool,
+) -> impl Iterator<Item = (&TapeEntry, &str)> {
     // A rendered server prompt starts a new request and cannot inherit earlier authority.
     let start = entries.iter().rposition(|entry| {
         matches!(&entry.kind, EntryKind::Message(Message::User(text)) if text.starts_with("[MCP prompt]"))
@@ -177,7 +185,7 @@ fn owner_messages(entries: &[TapeEntry], task: bool) -> impl Iterator<Item = &st
             return None;
         };
         match entry.meta["source"].as_str() {
-            Some(approvals::SOURCE) => return entry.meta["owner_note"].as_str(),
+            Some(approvals::SOURCE) => return Some((entry, entry.meta["owner_note"].as_str()?)),
             // Scheduled task inputs and restart frames also use the User role.
             Some(_) => return None,
             None if task => return None,
@@ -188,9 +196,9 @@ fn owner_messages(entries: &[TapeEntry], task: bool) -> impl Iterator<Item = &st
             return None;
         }
         if text.contains("[Attached files]") {
-            return captions.get(&entry.id).copied();
+            return Some((entry, *captions.get(&entry.id)?));
         }
-        Some(text)
+        Some((entry, text))
     })
 }
 

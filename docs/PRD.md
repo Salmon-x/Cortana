@@ -22,7 +22,7 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 | `cortana-memory` | 记忆模块 |
 | `cortana-topic` | 管理各会话的话题、自动路由消息、生成标题，并压缩超出预算的上下文 |
 | `cortana-live` | 时间感知与主动行为：定时、延时、后台任务，以及何时 sleep |
-| `cortana-claude-code` | Claude Code 模块：规划并驱动本机的 Claude Code 会话，把它的权限审批和提问交给主人 |
+| `cortana-claude-code` | Claude Code 模块：规划并驱动本机的 Claude Code 会话，默认由 Cortana 对照主人需求与安全边界审批权限和计划、优先代答提问，仅在确需主人拍板或显式配置为手动审批时交由主人 |
 | `cortana-files` | 文件模块：读取本机文本文件、目录和图片，写入与局部修改 UTF-8 文本文件，默认自动放行普通本地读写与自身非凭据修改，仅在触及真实敏感凭据、修改 API Key、写入系统/持久化配置或显式规则时交主人批准 |
 | `cortana-shell` | Shell 模块：在主人的 Mac 上执行命令，默认放行常规本地操作与脚本，仅在越过敏感信息/外传、修改或发送 API Key、或未经明确交代的高影响/不可逆/对外边界时交主人批准 |
 | `cortana-mcp` | MCP 模块：按需发现并调用主人配置的 MCP 服务器上的工具、读取它们的资源，把需要批准的调用和读取交给主人；主人可以运行服务器提供的 prompt |
@@ -260,12 +260,23 @@ Cortana 把编码、多步修改和耗时较长的本机工作交给 Claude Code
 
 **重启后接着做**：Cortana 重启会结束正在进行的一轮，但 Claude Code 边做边保存会话记录，已经做过的部分都在会话里。任务接着做时，Cortana 在同一会话里让它先检查已经做了什么，再继续。
 
-**审批与提问**：Claude Code 需要主人批准的工具调用（主人自己的 Claude Code 设置未允许的），以及它向主人提出的选择题和计划审批，发给发起这项工作的会话——对话本身，或任务的来源会话。这些消息的按钮、标题、提示和作答结果都用中文。
+**审批与提问**：Claude Code 需要批准的工具调用（主人自己的 Claude Code 设置未允许的）和提问，默认（`approval = "auto"`）由 Cortana 自己结合本机安全边界、同话题真实主人消息和任务上下文直接审批或代答；仅在 `[claude_code]` 显式配置 `approval = "ask"` 时，才将权限审批与提问直接交由主人手动处理（不提供无条件放行模式）。确需转交主人的卡片（`auto` 模式下无法代答的提问，以及 `ask` 模式下的权限与提问）送往发起这项工作的会话——对话本身，或任务的来源会话；按钮、标题、提示和作答结果都用中文。
 
-- 权限：展示会话用途和目录、工具及其关键内容（命令、文件路径和改动预览、网址、计划全文等）。主人可以允许、始终允许（采用 Claude Code 建议的允许规则和目录，以后不再询问同类操作）或拒绝；回复文字表示拒绝，并告诉 Claude Code 应该怎么做。
-- 选择题：每个问题单独一条消息，选项作为按钮；多选题勾选后提交；回复文字即自定义答案；也可以跳过，跳过时这一组问题都不再询问。
-- 主人作答后，消息改为最终结果并移除按钮。被拒绝和跳过的请求作为结果交给 Claude Code，由它决定下一步；一轮结束时，被拒绝的工具调用会告知 Cortana。
-- 一直等待主人作答，没有超时。中断这一轮（例如取消任务）会结束 Claude Code 进程，未作答的消息移除按钮。来源会话无法接收审批时直接拒绝。
+- 自动审批（`approval = "auto"`，不向主人弹权限审批卡片）：
+  - 所有 Claude Code 权限请求（包括工具调用和 `ExitPlanMode` 计划审批）全部由 Cortana 自行裁决为「单次允许」或「拒绝并附原因/修改建议」，绝不向主人弹出 Claude Code 权限审批卡片，也绝不自动应用「始终允许」规则。
+  - **硬红线直接拒绝**：触及真实敏感凭据与私密库、Cortana 自身配置/凭据/数据目录、Shell 硬红线（提权、钥匙串提取、远程下载管道执行、灾难级删除等）、工具名/路径/命令含隐形控制字符，或命中 `[files].ask` / `[shell].ask` 规则的请求，由 Cortana 直接拒绝并向 Claude Code 说明原因（不把敏感凭据发给判断模型）；如任务确实需要主人授权，引导 Claude Code 在回复中说明，由 Cortana 在对话里自然向主人确认。
+  - **普通只读快路径与分层审查**：未触及硬红线、显式规则和有效拒绝记录的会话工作目录内普通本地只读（`Read`/`Glob`/`Grep`/`LS`/`NotebookRead`）与静态只读 Shell 命令直接零延迟单次放行；其余常规工具调用（普通本地源码写入/编辑、一般 Shell 命令、网络工具等）先经快速初筛，符合主人任务范围且无风险冲突时直接单次放行，存在疑问、越界、对外影响、破坏性风险、写入系统/持久化路径（如 `.github/workflows/*`、shell 启动文件等）、与拒绝记录重叠或为 `ExitPlanMode` 计划审批时，交由 Cortana 主模型复核并决定允许或拒绝。
+  - **依据与安全边界**：判断以当前话题内主人的真实消息为准（跨 `compact` 保留压缩前真实授权与约束，含任务创建前后的补充、收窄与撤回，支持定时任务与子任务及长对话上下文，不混用其他话题或 `[MCP prompt]` 边界前的无关授权）；会话标题、目录和 Cortana 发给 Claude Code 的任务提示仅作理解任务范围的参考上下文，不能超越主人要求授予高风险或对外权限，也不能推翻主人禁令。发送给判断模型前先对真实凭据/密钥格式与敏感 URL 查询参数做脱敏，但不再把普通源码里的字段名（如 `password`、`token`）、emoji 或正常长度的文件编辑误判为非法或强制阻断。审查前后复核通道授权状态；判断模型超时、出错或输出无效时默认拒绝（fail closed）。
+  - **计划审批（`ExitPlanMode`）**：由 Cortana 主模型对照主人需求与约束审查计划全文，合适时批准进入实施，不符合要求或遗漏关键约束时直接拒绝并附上具体修改意见交回 Claude Code 调整。
+  - **拒绝记录**：话题内的显式拒绝跨重启保留，供后续复核参考并防止同目标绕过，但不会因一次无关目标或某类工具的拒绝而一刀切锁死后续正常的本地开发命令或无关文件编辑。
+- 提问（`AskUserQuestion`）：
+  - 在 `auto` 模式下，Cortana 先结合当前话题主人真实消息、任务上下文以及（仅在主人授权空间内，严守私密隔离）主人记忆（`MEMORY.md` / `SHORT-TERM.md`）判断是否能明确代答。能根据主人需求、上下文或记忆明确回答的，由 Cortana 直接回复 Claude Code，不进入等待主人状态也不打扰主人；只有确实需要主人做产品决策、偏好选择或补充缺失信息时，才将问题卡片转交发起会话由主人作答。
+  - 在 `ask` 模式下，所有提问直接转交主人。
+- 转交主人时的交互：
+  - 权限卡片（仅 `ask` 模式）：展示会话用途和目录、原因、工具及其关键内容（命令、文件路径和改动预览、网址、计划全文等）。主人可以允许、始终允许（非硬红线且采用 Claude Code 建议的允许规则和目录，以后不再询问同类操作）或拒绝；回复文字表示拒绝，并告诉 Claude Code 应该怎么做。
+  - 提问卡片（`auto` 无法代答时或 `ask` 模式）：每个问题单独一条消息，选项作为按钮；多选题勾选后提交；回复文字即自定义答案；也可以跳过，跳过时这一组问题都不再询问。
+  - 主人作答后，消息改为最终结果并移除按钮。被拒绝和跳过的请求作为结果交给 Claude Code，由它决定下一步；一轮结束时，被拒绝的工具调用会告知 Cortana（若需主人拍板，由 Cortana 在对话里自然询问主人）。
+  - 转交主人后一直等待作答，没有超时。中断这一轮（例如取消任务）会结束 Claude Code 进程，未作答的消息移除按钮。来源会话无法接收时直接拒绝或跳过。
 
 **运行环境**：使用本机安装的 `claude` 命令，以及主人自己的登录和 Claude Code 设置（包括其中的允许规则）。会话内容保存在 Claude Code 自己的存储中，主人也可以在终端里用会话 ID 接手；Cortana 只在数据目录中记录会话清单。
 
@@ -299,7 +310,7 @@ Cortana 把编码、多步修改和耗时较长的本机工作交给 Claude Code
 
 ### 按主人意图自动审批
 
-Shell 自动审批和已放行网站上的操作评估都先看主人当前要完成什么、针对谁、范围多大，再核对本次调用的实际影响。主人明确要求执行时，完成该目标所必需且可合理预期的步骤无需逐项授权。Cortana 核实目标和范围后直接调用工具，不在对话里重复请示。只要求查看、评估、起草或预填时不能据此提交，后续纠正、暂停和「提交前问我」等限制优先。
+Shell 自动审批、已放行网站上的操作评估和 Claude Code 自动审批都先看主人当前要完成什么、针对谁、范围多大，再核对本次调用的实际影响。主人明确要求执行时，完成该目标所必需且可合理预期的步骤无需逐项授权。Cortana 核实目标和范围后直接调用工具，不在对话里重复请示。只要求查看、评估、起草或预填时不能据此提交，后续纠正、暂停和「提交前问我」等限制优先。
 
 例如，主人说「帮我在这家餐厅订明晚七点的双人桌」，Cortana 可以在餐厅的预订页面选择时间和人数、填写订位所需的姓名和手机号，直接提交预订。如果七点已满需要改时间，或餐厅要求预付订金，Cortana 会先问主人。
 
@@ -455,7 +466,7 @@ Skill 是面向某类任务的一组说明和配套文件：一个目录，根�
 
 ### 应用（`cortana`）
 
-- 全部配置来自同一个 TOML 配置文件（默认 `~/.cortana/config.toml`，可用 `--config` 指定），包括数据目录、persona、时区、每次回复和任务的可选 Step 上限（`max_steps`，省略或设为 0 表示不限，正数至少为 2）、模型接口（地址、API key、模型名、附加参数）、话题判断模型、上下文预算与可选压缩模型配置（`[topic.compact]`，默认复用主模型并剥离推理参数、超时 60 秒）、Telegram（`enabled`、token、白名单、`api_base`）、飞书（可选 `[lark]` 段，支持 `enabled`、`command`、`auto_reply`、`poll_interval_secs`、`full_poll_interval_secs`、`fast_poll_chats`、`max_chats`、`poll_concurrency`、`lookback_hours`、`overlap_secs`、`identity_prefix`、`ignore_chat_ids`、`never_auto_reply_chats`、`never_auto_reply_senders`、`max_auto_replies_per_chat_6h`、`min_confidence`、`pre_send_min_interval_secs`、`download_attachments`、`max_attachment_bytes`、`fetch_docs`、`doc_cache_ttl_secs`、`cli_timeout_secs`）、进入 sleep 的空闲时长（0 关闭自动 sleep）、Claude Code（命令路径、每轮附加的命令行参数，有这一配置段才启用）、文件读写（可选 `[files]` 段，默认启用，支持 `enabled`、`approval = "auto" | "ask" | "allow"`、`allow`、`ask` 和 `max_images`，默认 `auto` 与 `3`）、Shell（有 `[shell]` 段才启用，设置 `auto`（默认）、`ask` 或 `allow` 审批方式、`allow`/`ask` 规则列表和额外环境变量。自动审批的判断模型与 `[topic]` 一样可配置 `provider`、`model`、`base_url`、`api_key`，省略时复用主模型）和 MCP（有 `[mcp]` 段或服务器子表即启用，空 `[mcp]` 也会注册元工具）。数据默认放在配置文件所在目录。未知配置项直接报错。
+- 全部配置来自同一个 TOML 配置文件（默认 `~/.cortana/config.toml`，可用 `--config` 指定），包括数据目录、persona、时区、每次回复和任务的可选 Step 上限（`max_steps`，省略或设为 0 表示不限，正数至少为 2）、模型接口（地址、API key、模型名、附加参数）、话题判断模型、上下文预算与可选压缩模型配置（`[topic.compact]`，默认复用主模型并剥离推理参数、超时 60 秒）、Telegram（`enabled`、token、白名单、`api_base`）、飞书（可选 `[lark]` 段，支持 `enabled`、`command`、`auto_reply`、`poll_interval_secs`、`full_poll_interval_secs`、`fast_poll_chats`、`max_chats`、`poll_concurrency`、`lookback_hours`、`overlap_secs`、`identity_prefix`、`ignore_chat_ids`、`never_auto_reply_chats`、`never_auto_reply_senders`、`max_auto_replies_per_chat_6h`、`min_confidence`、`pre_send_min_interval_secs`、`download_attachments`、`max_attachment_bytes`、`fetch_docs`、`doc_cache_ttl_secs`、`cli_timeout_secs`）、进入 sleep 的空闲时长（0 关闭自动 sleep）、Claude Code（命令路径、每轮附加的命令行参数和可选 `approval = "auto" | "ask"`（默认 `auto`），有这一配置段才启用）、文件读写（可选 `[files]` 段，默认启用，支持 `enabled`、`approval = "auto" | "ask" | "allow"`、`allow`、`ask` 和 `max_images`，默认 `auto` 与 `3`）、Shell（有 `[shell]` 段才启用，设置 `auto`（默认）、`ask` 或 `allow` 审批方式、`allow`/`ask` 规则列表和额外环境变量。自动审批的判断模型与 `[topic]` 一样可配置 `provider`、`model`、`base_url`、`api_key`，省略时复用主模型）和 MCP（有 `[mcp]` 段或服务器子表即启用，空 `[mcp]` 也会注册元工具）。数据默认放在配置文件所在目录。未知配置项直接报错。
 - **无进展检测**覆盖对话、任务和 dreaming。连续 4 步的工具调用和结果相同、连续 4 步相同调用全部报错、两步或三步的同一周期连续出现 3 次，或连续 8 步的工具全部报错时，Cortana 先尝试换思路或核查前提。积累 3 步有效进展后，后续再遇到循环时可以再次纠偏。纠偏后仍卡住时，对话和任务禁用工具并报告进展与卡点，模型连续两次仍请求工具时发出兜底回复。Dreaming 中止本次整理，保留短期记忆和整理进度。
 - `telegram.enabled` 默认是 `true`，省略整节时不启用 Telegram。`telegram.api_base` 缺省使用官方地址。token 和地址可引用环境变量。`lark.enabled` 同样默认是 `true`，省略整节时不启用飞书，`lark.command` 可引用环境变量与 `~/`。桌面保存 Telegram 或飞书设置时会检查文件版本，保留其余配置，写回后配置文件只允许当前用户读写。
 - 原始记录保存在数据目录的 `transcripts.db`。启动 `chat`、`telegram`、`lark`、`desktop` 或 `dream` 时，数据目录里如果还有旧版的 `tapes/`，先自动导入，成功后归档为 `tapes.imported/`（同名时加时间后缀）。导入失败时应用报错退出，旧记录保留在原处。

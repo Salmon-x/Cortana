@@ -7,8 +7,8 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{Button, Prompt, Reply};
-use cortana_claude_code::{Approval, Approver, Permission, Question, SessionInfo};
-use cortana_core::{BoxError, RunContext};
+use cortana_claude_code::{Approval, Approver, OwnerWait, Permission, Question, SessionInfo};
+use cortana_core::{BoxError, RunContext, ToolContext};
 use cortana_live::{is_task, origin, task_id, thread};
 use cortana_topic::{Topics, run_topic};
 use serde_json::Value;
@@ -18,10 +18,11 @@ use crate::{
     CLI_TAPE,
     app::App,
     channels::{Channel, origin_name},
+    config::ClaudeCodeApproval,
     desktop::{DESKTOP_TAPE, Desktop},
     hub::{Hub, TURN_STATE_KEY},
     owner_scope::TapeTopic,
-    policy::AutoJudge,
+    policy::{AutoJudge, ClaudeCodePolicy, ClaudeDecision, ClaudeRequest, DenialLedger, REVOKED},
     prompt_surface::{HtmlAsking, HtmlSurface, PromptContext, PromptSource},
     terminal::Terminal,
 };
@@ -44,6 +45,9 @@ pub(super) struct Owners {
     topics: OnceLock<(Topics, Hub)>,
     app: OnceLock<Weak<App>>,
     browser_judge: OnceLock<AutoJudge>,
+    claude_code: OnceLock<ClaudeCodePolicy>,
+    /// Fallback for Claude Code refusals that could not be written to the tape.
+    pub(super) claude_denials: DenialLedger,
 }
 
 pub(super) enum Destination<'a> {
@@ -69,6 +73,11 @@ impl Owners {
     /// Read the currently available Telegram route.
     pub(super) fn telegram(&self) -> Option<Arc<dyn Channel>> {
         self.telegram.read().unwrap().clone()
+    }
+
+    /// Install Claude Code screening before starting any sessions.
+    pub(super) fn set_claude_code_policy(&self, policy: ClaudeCodePolicy) {
+        let _ = self.claude_code.set(policy);
     }
 
     /// Installs the judge used to review actions on sites the owner has allowed.
@@ -400,20 +409,42 @@ impl Owners {
 impl Approver for Owners {
     async fn approve(
         &self,
-        run: &RunContext,
+        ctx: &ToolContext,
         session: &SessionInfo,
         request: &Permission,
+        wait: &mut OwnerWait,
     ) -> Approval {
-        let options = if request.can_always {
-            ApprovalOptions::Always
-        } else {
+        let run = &ctx.run;
+        if !self.is_run_authorized(run).await {
+            return Approval::Deny(Some(REVOKED.into()));
+        }
+        let policy = self.claude_code.get();
+        let action = policy.map(|policy| ClaudeRequest::new(policy, session, request));
+        if let Some(action) = &action
+            && policy.is_some_and(|p| p.approval == ClaudeCodeApproval::Auto)
+        {
+            return match action.screen(self, ctx).await {
+                ClaudeDecision::Revoked => Approval::Deny(Some(REVOKED.into())),
+                ClaudeDecision::Allow => Approval::Allow,
+                ClaudeDecision::Deny(reason) => Approval::Deny(Some(reason)),
+            };
+        }
+        let hard = action.as_ref().and_then(|action| action.hard);
+        let reason = hard.or_else(|| policy.map(|_| "当前设置为每次询问"));
+        let Some(destination) = self.resolve_destination(run).await else {
+            return Approval::Deny(Some(unavailable(run)));
+        };
+        wait.enter();
+        let _wait = self.blocking_approval_guard(run);
+        let options = if hard.is_some() || !request.can_always {
             ApprovalOptions::Once
+        } else {
+            ApprovalOptions::Always
         };
         let context = self.prompt_context(run).await;
-        let _wait = self.blocking_approval_guard(run);
-        let decision = match self.resolve_destination(run).await {
-            Some(Destination::Html(surface)) => {
-                let body = format::permission(Format::Html, session, request, &context);
+        let decision = match destination {
+            Destination::Html(surface) => {
+                let body = format::permission(Format::Html, session, request, &context, reason);
                 html_approval(
                     self,
                     run,
@@ -425,8 +456,8 @@ impl Approver for Owners {
                 )
                 .await
             }
-            Some(Destination::Terminal(terminal)) => {
-                let body = format::permission(Format::Plain, session, request, &context);
+            Destination::Terminal(terminal) => {
+                let body = format::permission(Format::Plain, session, request, &context, reason);
                 terminal_approval(
                     terminal,
                     body,
@@ -435,13 +466,17 @@ impl Approver for Owners {
                 )
                 .await
             }
-            None => return Approval::Deny(Some(unavailable(run))),
         };
         match decision {
             Ok(ApprovalChoice::Allow | ApprovalChoice::AllowSite(_)) => Approval::Allow,
             Ok(ApprovalChoice::AllowAlways) => Approval::AllowAlways,
             Ok(ApprovalChoice::AllowTopic) => Approval::Deny(None),
-            Ok(ApprovalChoice::Deny(reason)) => Approval::Deny(reason),
+            Ok(ApprovalChoice::Deny(note)) => {
+                if let Some(action) = action {
+                    action.owner_denied(self, ctx, note.as_deref()).await;
+                }
+                Approval::Deny(note)
+            }
             Err(error) => Approval::Deny(Some(format!(
                 "Could not ask the owner for permission ({error})."
             ))),
@@ -450,17 +485,41 @@ impl Approver for Owners {
 
     async fn answer(
         &self,
-        run: &RunContext,
+        ctx: &ToolContext,
         session: &SessionInfo,
         question: &Question,
+        wait: &mut OwnerWait,
     ) -> Option<String> {
-        let context = self.prompt_context(run).await;
+        let run = &ctx.run;
+        if !self.is_run_authorized(run).await {
+            return None;
+        }
+        if let Some(policy) = self.claude_code.get()
+            && policy.approval == ClaudeCodeApproval::Auto
+        {
+            let answer = policy.answer(self, ctx, session, question).await;
+            if !self.is_run_authorized(run).await {
+                return None;
+            }
+            if answer.is_some() {
+                return answer;
+            }
+        }
+        let Some(destination) = self.resolve_destination(run).await else {
+            tracing::warn!(
+                channel = origin_name(origin(run)),
+                "No destination for Claude Code question"
+            );
+            return None;
+        };
+        wait.enter();
         let _wait = self.blocking_approval_guard(run);
-        let answer = match self.resolve_destination(run).await {
-            Some(Destination::Html(surface)) => {
+        let context = self.prompt_context(run).await;
+        let answer = match destination {
+            Destination::Html(surface) => {
                 html_question(self, run, surface, session, question, &context).await
             }
-            Some(Destination::Terminal(terminal)) => {
+            Destination::Terminal(terminal) => {
                 let mut body = format::question(Format::Plain, session, question, &context);
                 let _ = write!(body, "\n{}. 跳过", question.options.len() + 1);
                 body.push_str(if question.multi_select {
@@ -473,7 +532,6 @@ impl Approver for Owners {
                     .await
                     .map(|line| terminal_answer(question, line))
             }
-            None => Err(unavailable(run).into()),
         };
         match answer {
             Ok(answer) => answer,

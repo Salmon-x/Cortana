@@ -14,8 +14,10 @@ const DOWNLOAD: &[&str] = &["curl", "wget", "fetch"];
 const NETWORK: &[&str] = &[
     "curl", "wget", "fetch", "scp", "rsync", "nc", "ncat", "socat",
 ];
-const GLOB_SCAN_BUDGET: usize = 4096;
-const INTERPRETERS: &[&str] = &[
+/// Maximum number of directory entries inspected during one glob scan.
+pub(super) const GLOB_SCAN_BUDGET: usize = 4096;
+/// Programs that can execute script text passed in command arguments.
+pub(super) const INTERPRETERS: &[&str] = &[
     "sh",
     "bash",
     "zsh",
@@ -38,8 +40,10 @@ pub(crate) struct CommandLine<'a> {
 
 pub(super) struct Segment<'a> {
     pub(super) raw: &'a str,
-    words: Vec<String>,
-    redirects: Vec<String>,
+    /// Unquoted command words, including assignments and wrappers.
+    pub(super) words: Vec<String>,
+    /// Redirection operands separated from command words.
+    pub(super) redirects: Vec<String>,
     pipe: bool,
     pipeline: usize,
 }
@@ -735,7 +739,8 @@ fn catastrophic(args: &[String], cwd: &Path, resolved: &Path, paths: &LocalPaths
     })
 }
 
-fn operand_path(word: &str, cwd: &Path, paths: &LocalPaths) -> Option<PathBuf> {
+/// Resolve a literal shell operand relative to its directory or shell HOME.
+pub(super) fn operand_path(word: &str, cwd: &Path, paths: &LocalPaths) -> Option<PathBuf> {
     if word.is_empty() || word.starts_with('-') || word.contains("://") {
         return None;
     }
@@ -749,7 +754,8 @@ fn operand_path(word: &str, cwd: &Path, paths: &LocalPaths) -> Option<PathBuf> {
     Some(cwd.join(word))
 }
 
-fn candidates(word: &str) -> impl Iterator<Item = &str> {
+/// Extract possible paths, including attached options and file arguments.
+pub(super) fn candidates(word: &str) -> impl Iterator<Item = &str> {
     let attached = word.split_once('=').map(|(_, value)| value);
     let tail = word
         .rsplit_once(':')
@@ -768,7 +774,8 @@ fn candidates(word: &str) -> impl Iterator<Item = &str> {
         .map(|value| value.trim_start_matches('@'))
 }
 
-fn search_operands(args: &[String]) -> Vec<&str> {
+/// Keep search roots and file-valued options while excluding patterns.
+pub(super) fn search_operands(args: &[String]) -> Vec<&str> {
     let mut seen_pattern = false;
     let mut options = true;
     let mut paths = Vec::new();
@@ -857,7 +864,8 @@ fn uniq_inputs(args: &[String]) -> usize {
     operands
 }
 
-fn git_subcommand(
+/// Find the Git subcommand and report each preceding directory change in order.
+pub(super) fn git_subcommand(
     mut args: &[String],
     mut change_dir: impl FnMut(&str),
 ) -> (Option<&str>, &[String]) {
@@ -944,13 +952,13 @@ fn operand_redline(
     }
 }
 
-fn has_glob(word: &str) -> bool {
+/// Whether a word contains a supported glob metacharacter.
+pub(super) fn has_glob(word: &str) -> bool {
     word.contains(['*', '?']) || (word.contains('[') && word.contains(']'))
 }
 
-// Check concrete paths matched by ordinary globs, including symlinks in a
-// matched component. Cap the scan so an authorization check stays bounded.
-fn glob_paths(path: &Path, budget: &mut usize) -> (Vec<PathBuf>, bool) {
+/// Expand ordinary globs within the supplied budget. The flag marks an incomplete scan.
+pub(super) fn glob_paths(path: &Path, budget: &mut usize) -> (Vec<PathBuf>, bool) {
     let mut paths = vec![PathBuf::new()];
     for part in path.components() {
         let Some(pattern) = part.as_os_str().to_str().filter(|part| has_glob(part)) else {

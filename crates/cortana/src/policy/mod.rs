@@ -1,3 +1,4 @@
+mod claude_code;
 mod config_diff;
 mod judge;
 mod owner_context;
@@ -11,6 +12,9 @@ use cortana_core::{ToolContext, ToolError};
 use cortana_files::{ApprovalRequest, FileAction, FileSnapshot};
 use serde::Deserialize;
 
+pub(crate) use claude_code::{
+    ClaudeCodePolicy, ClaudeDecision, ClaudeRequest, DenialLedger, REVOKED,
+};
 pub(crate) use judge::{
     AutoJudge, BROWSER_REVIEW_FAILED, JUDGE_CHOICES, decide_browser as review_browser_action,
 };

@@ -35,7 +35,7 @@ const USAGE: &str = "Usage
 
 The default config file is $HOME/.cortana/config.toml.
 Add [lark] to observe Lark using the local lark-cli user login.
-Add [claude_code] to enable local Claude Code sessions and owner prompts.
+Add [claude_code] to enable local Claude Code sessions. Cortana handles approvals by default.
 File tools are enabled by default. Use [files] to change approval, images, or enablement.
 Add [shell] to let Cortana run shell commands. Low-risk ones run without asking.
 Add [mcp] with [mcp.servers.<name>] tables to use the owner's MCP servers.
@@ -111,6 +111,8 @@ pub(super) struct Config {
     /// Resolved Lark settings, including a configured but disabled section.
     pub lark: Option<LarkSetup>,
     pub claude_code: Option<ClaudeCodeConfig>,
+    /// How Cortana handles Claude Code permissions and questions.
+    pub claude_code_approval: ClaudeCodeApproval,
     pub files: Option<FilesConfig>,
     pub local_policy: LocalPolicy,
     pub shell: Option<ShellSetup>,
@@ -296,6 +298,11 @@ impl Config {
             idle,
             retry: TaskRetryPolicy::default(),
         };
+        let claude_code_approval = file
+            .claude_code
+            .as_ref()
+            .map(|settings| settings.approval)
+            .unwrap_or_default();
         let claude_code = file.claude_code.map(|settings| ClaudeCodeConfig {
             command: settings
                 .command
@@ -339,6 +346,7 @@ impl Config {
             telegram: settings,
             lark,
             claude_code,
+            claude_code_approval,
             files,
             local_policy,
             shell,
@@ -775,9 +783,22 @@ impl LarkSettings {
     }
 }
 
+/// Permission handling for the external Claude Code process.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ClaudeCodeApproval {
+    /// Decide permissions and try to answer questions on the owner’s behalf.
+    #[default]
+    Auto,
+    /// Forward each request to the owner.
+    Ask,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaudeCodeSettings {
+    #[serde(default)]
+    approval: ClaudeCodeApproval,
     command: Option<PathBuf>,
     #[serde(default)]
     args: Vec<String>,

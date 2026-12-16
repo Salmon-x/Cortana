@@ -1,11 +1,14 @@
 use std::{
     hash::{BuildHasher, RandomState},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use cortana_core::{BoxError, RunContext, ToolContext};
+use cortana_core::{BoxError, ToolContext};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::{
@@ -314,17 +317,18 @@ impl ClaudeCode {
                                 .filter(|id| !id.is_empty())
                                 .map(str::to_owned);
                             let summary = summarize_tool_input(tool, &request["input"]);
-                            let mut wait = OwnerWaitGuard::enter(self, ctx, tool_id, tool, summary);
+                            let (mut guard, mut wait) =
+                                OwnerWaitGuard::pair(self, ctx, tool_id, tool, summary);
                             let response = tokio::select! {
                                 _ = child.wait() => return Ok(None),
-                                response = self.permission(&ctx.run, &turn.session.info, request) => response,
+                                response = self.permission(ctx, &turn.session.info, request, &mut wait) => response,
                             };
                             let outcome = if response["behavior"] == "allow" {
                                 WaitOutcome::Allowed
                             } else {
                                 WaitOutcome::Denied
                             };
-                            wait.finish(outcome);
+                            guard.outcome = outcome;
                             response
                         } else {
                             deny("Claude Code has not reported its session ID.")
@@ -410,13 +414,19 @@ impl ClaudeCode {
         }
     }
 
-    async fn permission(&self, run: &RunContext, session: &SessionInfo, request: &Value) -> Value {
+    async fn permission(
+        &self,
+        ctx: &ToolContext,
+        session: &SessionInfo,
+        request: &Value,
+        wait: &mut OwnerWait,
+    ) -> Value {
         let Some(tool) = request["tool_name"].as_str() else {
             return deny("Claude Code did not specify the requested tool.");
         };
         let input = request["input"].clone();
         if tool == "AskUserQuestion" {
-            return self.questions(run, session, input).await;
+            return self.questions(ctx, session, input, wait).await;
         }
         let suggestions = request["permission_suggestions"]
             .as_array()
@@ -436,7 +446,12 @@ impl ClaudeCode {
             blocked_path: request["blocked_path"].as_str().map(str::to_owned),
             can_always: !suggestions.is_empty(),
         };
-        match self.0.approver.approve(run, session, &permission).await {
+        match self
+            .0
+            .approver
+            .approve(ctx, session, &permission, wait)
+            .await
+        {
             Approval::AllowAlways if permission.can_always => json!({
                 "behavior":"allow", "updatedInput":permission.input, "updatedPermissions":suggestions
             }),
@@ -451,14 +466,20 @@ impl ClaudeCode {
         }
     }
 
-    async fn questions(&self, run: &RunContext, session: &SessionInfo, mut input: Value) -> Value {
+    async fn questions(
+        &self,
+        ctx: &ToolContext,
+        session: &SessionInfo,
+        mut input: Value,
+        wait: &mut OwnerWait,
+    ) -> Value {
         let Ok(questions) = serde_json::from_value::<Vec<Question>>(input["questions"].clone())
         else {
             return deny("Claude Code provided invalid questions.");
         };
         let mut answers = Map::new();
         for question in questions {
-            let Some(answer) = self.0.approver.answer(run, session, &question).await else {
+            let Some(answer) = self.0.approver.answer(ctx, session, &question, wait).await else {
                 return deny("The owner skipped this question or could not receive it.");
             };
             answers.insert(question.question, Value::String(answer));
@@ -514,50 +535,69 @@ fn is_subagent_message(message: &Value) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
+/// Marks the point at which a permission request actually blocks on its owner.
+/// A default handle has no observer.
+#[derive(Default)]
+pub struct OwnerWait(Option<Box<dyn FnOnce() + Send>>);
+
+impl OwnerWait {
+    /// Report a wait once, even for a group of questions.
+    pub fn enter(&mut self) {
+        if let Some(enter) = self.0.take() {
+            enter();
+        }
+    }
+}
+
 struct OwnerWaitGuard<'a> {
     code: &'a ClaudeCode,
     ctx: &'a ToolContext,
     tool_id: Option<String>,
-    outcome: Option<WaitOutcome>,
+    entered: Arc<AtomicBool>,
+    outcome: WaitOutcome,
 }
 
 impl<'a> OwnerWaitGuard<'a> {
-    fn enter(
+    fn pair(
         code: &'a ClaudeCode,
         ctx: &'a ToolContext,
         tool_id: Option<String>,
         tool: &str,
         summary: Option<String>,
-    ) -> Self {
-        code.emit(
-            ctx,
-            Activity::WaitingOwner {
-                tool_id: tool_id.clone(),
-                tool: tool.to_owned(),
-                summary,
-            },
-        );
-        Self {
+    ) -> (Self, OwnerWait) {
+        let entered = Arc::new(AtomicBool::new(false));
+        let guard = Self {
             code,
             ctx,
+            tool_id: tool_id.clone(),
+            entered: entered.clone(),
+            outcome: WaitOutcome::Interrupted,
+        };
+        let Some(observer) = code.0.observer.get().cloned() else {
+            return (guard, OwnerWait::default());
+        };
+        let ctx = ctx.clone();
+        let activity = Activity::WaitingOwner {
             tool_id,
-            outcome: Some(WaitOutcome::Interrupted),
-        }
-    }
-
-    fn finish(&mut self, outcome: WaitOutcome) {
-        self.outcome = Some(outcome);
+            tool: tool.to_owned(),
+            summary,
+        };
+        let wait = OwnerWait(Some(Box::new(move || {
+            entered.store(true, Ordering::Relaxed);
+            observer.on_activity(&ctx, activity);
+        })));
+        (guard, wait)
     }
 }
 
 impl Drop for OwnerWaitGuard<'_> {
     fn drop(&mut self) {
-        if let Some(outcome) = self.outcome.take() {
+        if self.entered.load(Ordering::Relaxed) {
             self.code.emit(
                 self.ctx,
                 Activity::Resumed {
                     tool_id: self.tool_id.take(),
-                    outcome,
+                    outcome: self.outcome,
                 },
             );
         }

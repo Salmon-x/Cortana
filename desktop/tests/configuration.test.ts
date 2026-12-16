@@ -1,3 +1,9 @@
+// @vitest-environment jsdom
+
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { FieldGroups } from '../src/renderer/screens/setting-fields';
 import { expect, it } from 'vitest';
 import { fieldPath, firstIssue, groups, matchingSettings, nameIssue, serverGroups,
   settingsChanges, tableAt, valueAt, withField } from '../src/renderer/configuration';
@@ -73,4 +79,36 @@ it('covers both transports and locates Chinese labels, literal keys, server name
   expect(matchingSettings('echo_reasoning', data)[0].field).toBe('model.echo_reasoning');
   expect(matchingSettings('work', data)[0].server).toBe('work');
   expect(matchingSettings('redirect_uri', data)[0].server).toBe('work');
+});
+
+it('offers only automatic and manual Claude Code approval and preserves the enabled section', () => {
+  expect(matchingSettings('审批', {})).toContainEqual({ page: 'claude_code', title: 'Claude Code' });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const original = { claude_code: {} };
+  let data: ConfigTable = original;
+  const render = () => flushSync(() => root.render(createElement(FieldGroups, {
+    groups: groups.claude_code, original, data, defaultPrompt: '',
+    change: (path, value) => { data = withField(data, path, value); },
+  })));
+  try {
+    render();
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="审批方式"]')!;
+    expect(Array.from(select.options, (option) => [option.value, option.text]))
+      .toEqual([['', '自动（由 Cortana 审批）'], ['ask', '每次询问我']]);
+    expect(select.value).toBe('');
+    select.value = 'ask';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    render();
+    expect(select.value).toBe('ask');
+    const path = ['claude_code', 'approval'];
+    expect(settingsChanges(original, data)).toEqual([{ path, value: 'ask' }]);
+    const manual = data;
+    select.value = '';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(settingsChanges(manual, data)).toEqual([{ path, value: null }]);
+    expect(data).toEqual(original);
+  } finally {
+    root.unmount();
+  }
 });

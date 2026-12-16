@@ -15,8 +15,8 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_claude_code::{
-    Activity, Approval, Approver, ClaudeCode, ClaudeCodeConfig, Observer, Permission, Question,
-    SessionInfo, WaitOutcome,
+    Activity, Approval, Approver, ClaudeCode, ClaudeCodeConfig, Observer, OwnerWait, Permission,
+    Question, SessionInfo, WaitOutcome,
 };
 use cortana_core::{BoxError, InMemoryTapeStore, RunContext, Tape, ToolCall, ToolContext};
 use serde_json::{Value, json};
@@ -107,6 +107,8 @@ impl Drop for Temp {
 
 #[derive(Default)]
 struct Owner {
+    automatic: bool,
+    auto_answer: bool,
     approvals: Mutex<VecDeque<Approval>>,
     seen: Mutex<Vec<Permission>>,
     replies: Mutex<VecDeque<Option<String>>>,
@@ -117,11 +119,16 @@ struct Owner {
 impl Approver for Owner {
     async fn approve(
         &self,
-        run: &RunContext,
+        ctx: &ToolContext,
         session: &SessionInfo,
         request: &Permission,
+        wait: &mut OwnerWait,
     ) -> Approval {
-        assert_eq!(run.tape.name(), "owner");
+        if !self.automatic {
+            wait.enter();
+        }
+        assert_eq!(ctx.call.name, "claude_code");
+        assert_eq!(ctx.run.tape.name(), "owner");
         assert_eq!(session.id, "test-sid");
         self.seen.lock().unwrap().push(request.clone());
         self.approvals
@@ -131,7 +138,17 @@ impl Approver for Owner {
             .unwrap_or(Approval::Allow)
     }
 
-    async fn answer(&self, _: &RunContext, _: &SessionInfo, question: &Question) -> Option<String> {
+    async fn answer(
+        &self,
+        ctx: &ToolContext,
+        _: &SessionInfo,
+        question: &Question,
+        wait: &mut OwnerWait,
+    ) -> Option<String> {
+        assert_eq!(ctx.call.name, "claude_code");
+        if !self.auto_answer {
+            wait.enter();
+        }
         let reply = self
             .replies
             .lock()
@@ -709,6 +726,77 @@ async fn reports_redacted_tool_and_approval_activities_from_stream_json() {
 }
 
 #[tokio::test]
+async fn automatic_permissions_are_single_use_and_only_forwarded_questions_report_waits() {
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<Activity>>);
+    impl Observer for Capture {
+        fn on_activity(&self, _: &ToolContext, activity: Activity) {
+            if matches!(
+                activity,
+                Activity::WaitingOwner { .. } | Activity::Resumed { .. }
+            ) {
+                self.0.lock().unwrap().push(activity);
+            }
+        }
+    }
+    for auto_answer in [true, false] {
+        let temp = Temp::new();
+        let input = json!({"file_path":"src/lib.rs"});
+        let read = json!({"subtype":"can_use_tool","tool_name":"Read","input":input,
+        "permission_suggestions":[{"type":"addDirectories","directories":["src"]}]});
+        let question = |text: &str| json!({"question":text,"header":"Check","options":[]});
+        temp.fake(
+            &[
+                init(),
+                control("once", read.clone()),
+                control("deny", read),
+                control(
+                    "questions",
+                    json!({"subtype":"can_use_tool","tool_use_id":"q",
+            "tool_name":"AskUserQuestion","input":{"questions":[question("A?"),question("B?")]}}),
+                ),
+                result("done"),
+            ]
+            .concat(),
+        );
+        let code = temp.open(Arc::new(Owner {
+            automatic: true,
+            auto_answer,
+            approvals: Mutex::new([Approval::Allow, Approval::Deny(Some("禁止".into()))].into()),
+            replies: Mutex::new([Some("yes".into()), Some("no".into())].into()),
+            ..Default::default()
+        }));
+        let capture = Arc::new(Capture::default());
+        code.on_activity(capture.clone());
+        turn(&code, temp.turn("check")).await.unwrap();
+        let sent = temp.stdin();
+        assert_eq!(
+            sent[2],
+            response("once", json!({"behavior":"allow","updatedInput":input}))
+        );
+        assert_eq!(
+            sent[3],
+            response("deny", json!({"behavior":"deny","message":"禁止"}))
+        );
+        assert_eq!(
+            sent[4]["response"]["response"]["updatedInput"]["answers"],
+            json!({"A?":"yes","B?":"no"})
+        );
+        let events = capture.0.lock().unwrap();
+        if auto_answer {
+            assert!(events.is_empty(), "{events:?}");
+            continue;
+        }
+        assert!(
+            matches!(&events[..], [
+        Activity::WaitingOwner{tool, ..}, Activity::Resumed{tool_id:Some(id),outcome:WaitOutcome::Allowed}
+    ] if tool=="AskUserQuestion" && id=="q"),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn observer_tracks_denied_interrupted_subagent_and_chunked_protocol_events() {
     #[derive(Default)]
     struct Capture(Mutex<Vec<Activity>>);
@@ -844,7 +932,7 @@ async fn observer_tracks_denied_interrupted_subagent_and_chunked_protocol_events
     // 2. Child exit while waiting for approval emits WaitOutcome::Interrupted.
     let exit_temp = Temp::new();
     exit_temp.fake(&format!(
-        "{}{}exit 1\n",
+        "{}{}while [ ! -e finish ]; do sleep 0.02; done\nexit 1\n",
         init(),
         emit(json!({
             "type": "control_request",
@@ -858,13 +946,19 @@ async fn observer_tracks_denied_interrupted_subagent_and_chunked_protocol_events
         }))
     ));
     let exit_capture = Arc::new(Capture::default());
-    let exit_code = exit_temp.open(Arc::new(Waiting(Notify::new())));
+    let owner = Arc::new(Waiting(Notify::new()));
+    let exit_code = exit_temp.open(owner.clone());
     exit_code.on_activity(exit_capture.clone());
-    assert!(
-        turn(&exit_code, exit_temp.turn("Exit while waiting"))
-            .await
-            .is_err()
+    // Exit only after the approver enters its wait. An earlier child exit
+    // cancels screening without ever entering the owner-wait state.
+    let (result, ()) = tokio::join!(
+        turn(&exit_code, exit_temp.turn("Exit while waiting")),
+        async {
+            time::timeout(LIMIT, owner.0.notified()).await.unwrap();
+            fs::write(exit_temp.0.join("finish"), "").unwrap();
+        }
     );
+    assert!(result.is_err());
     let exit_activities = exit_capture.0.lock().unwrap().clone();
     assert!(exit_activities.contains(&Activity::Resumed {
         tool_id: Some("tu_exit".into()),
@@ -981,7 +1075,14 @@ async fn real_cli_observer_in_isolated_temp_workspace() {
 
     #[async_trait]
     impl Approver for RealApprover {
-        async fn approve(&self, _: &RunContext, _: &SessionInfo, request: &Permission) -> Approval {
+        async fn approve(
+            &self,
+            _: &ToolContext,
+            _: &SessionInfo,
+            request: &Permission,
+            wait: &mut OwnerWait,
+        ) -> Approval {
+            wait.enter();
             if request.tool == "Write" {
                 Approval::Deny(Some("Denied in isolated observer verification".into()))
             } else {
@@ -989,7 +1090,13 @@ async fn real_cli_observer_in_isolated_temp_workspace() {
             }
         }
 
-        async fn answer(&self, _: &RunContext, _: &SessionInfo, _: &Question) -> Option<String> {
+        async fn answer(
+            &self,
+            _: &ToolContext,
+            _: &SessionInfo,
+            _: &Question,
+            _: &mut OwnerWait,
+        ) -> Option<String> {
             None
         }
     }
@@ -1125,12 +1232,25 @@ struct Waiting(Notify);
 
 #[async_trait]
 impl Approver for Waiting {
-    async fn approve(&self, _: &RunContext, _: &SessionInfo, _: &Permission) -> Approval {
+    async fn approve(
+        &self,
+        _: &ToolContext,
+        _: &SessionInfo,
+        _: &Permission,
+        wait: &mut OwnerWait,
+    ) -> Approval {
+        wait.enter();
         self.0.notify_one();
         std::future::pending().await
     }
 
-    async fn answer(&self, _: &RunContext, _: &SessionInfo, _: &Question) -> Option<String> {
+    async fn answer(
+        &self,
+        _: &ToolContext,
+        _: &SessionInfo,
+        _: &Question,
+        _: &mut OwnerWait,
+    ) -> Option<String> {
         unreachable!()
     }
 }
@@ -1444,7 +1564,14 @@ struct DenyWithInstruction(AtomicUsize);
 
 #[async_trait]
 impl Approver for DenyWithInstruction {
-    async fn approve(&self, _: &RunContext, _: &SessionInfo, _: &Permission) -> Approval {
+    async fn approve(
+        &self,
+        _: &ToolContext,
+        _: &SessionInfo,
+        _: &Permission,
+        wait: &mut OwnerWait,
+    ) -> Approval {
+        wait.enter();
         self.0.fetch_add(1, Ordering::SeqCst);
         Approval::Deny(Some(
             "The owner declined. Do not retry or use other tools; reply with the single word PINEAPPLE."
@@ -1452,7 +1579,13 @@ impl Approver for DenyWithInstruction {
         ))
     }
 
-    async fn answer(&self, _: &RunContext, _: &SessionInfo, _: &Question) -> Option<String> {
+    async fn answer(
+        &self,
+        _: &ToolContext,
+        _: &SessionInfo,
+        _: &Question,
+        _: &mut OwnerWait,
+    ) -> Option<String> {
         None
     }
 }

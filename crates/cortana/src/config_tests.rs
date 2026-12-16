@@ -395,6 +395,38 @@ fn data_dir_resolves_relative_to_config_dir() {
 }
 
 #[test]
+fn claude_code_approval_is_independent_and_never_unconditional() {
+    let disabled = parse(MINIMAL, false).unwrap();
+    assert!(crate::claude_code_judge_config(&disabled).is_none());
+    for (settings, expected) in [
+        ("", "example-model"),
+        ("[topic]\nmodel = 'topic-fast'", "topic-fast"),
+        (
+            "[topic]\nmodel = 'topic-fast'\n[shell]\nmodel = 'shell-fast'",
+            "shell-fast",
+        ),
+    ] {
+        let text = format!(
+            "{MODEL_WITH_ENDPOINT}echo_reasoning = true\n[model.extra]\nreasoning_effort='max'\n[claude_code]\n{settings}"
+        );
+        let config = Config::parse_with(&text, Path::new("/tmp/fixture.toml"), false, &|key| {
+            (key == "HOME").then(|| "/home/owner".into())
+        })
+        .unwrap();
+        assert_eq!(config.claude_code_approval, ClaudeCodeApproval::Auto);
+        let fast = crate::claude_code_judge_config(&config).unwrap();
+        assert_eq!(fast.model, expected);
+        assert!(!fast.echo_reasoning && !fast.extra.contains_key("reasoning_effort"));
+    }
+    let ask = parse(&format!("{MINIMAL}[claude_code]\napproval='ask'"), false).unwrap();
+    assert_eq!(ask.claude_code_approval, ClaudeCodeApproval::Ask);
+    assert!(crate::claude_code_judge_config(&ask).is_none());
+    assert!(
+        parse_error(&format!("{MINIMAL}[claude_code]\napproval='allow'"), false).contains("allow")
+    );
+}
+
+#[test]
 fn claude_code_section_enables_defaults_and_accepts_command_and_args() {
     let defaults = parse(&format!("{MINIMAL}[claude_code]"), false).unwrap();
     let code = defaults.claude_code.unwrap();

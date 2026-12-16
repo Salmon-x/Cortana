@@ -49,11 +49,13 @@ fn shows_bash_description_command_and_blocked_path_with_html_escaping() {
         &session(),
         &request,
         &PromptContext::default(),
+        Some("需要 <确认>"),
     );
     for part in [
         "<b>Claude Code 请求使用 Bash</b>",
         "会话：Fix &lt;feature&gt;",
         "目录：/tmp/a&amp;b",
+        "原因：需要 &lt;确认&gt;",
         "受限路径：/tmp/&lt;blocked&gt;",
         "Display &lt;output&gt;",
         "<pre>echo &quot;a &lt; b&quot; &amp;&amp; pwd</pre>",
@@ -65,6 +67,7 @@ fn shows_bash_description_command_and_blocked_path_with_html_escaping() {
         &session(),
         &request,
         &PromptContext::default(),
+        None,
     );
     assert!(
         plain.contains("Display <output>\necho \"a < b\" && pwd"),
@@ -79,7 +82,13 @@ fn shows_edit_write_web_and_plan_details() {
         "Edit",
         json!({"file_path":"/a<b.rs","old_string":"let a = 1;","new_string":"let a = 2;"}),
     );
-    let html = format::permission(Format::Html, &session(), &edit, &PromptContext::default());
+    let html = format::permission(
+        Format::Html,
+        &session(),
+        &edit,
+        &PromptContext::default(),
+        None,
+    );
     assert!(
         html.contains("/a&lt;b.rs\n修改前\n<pre>let a = 1;</pre>\n修改后\n<pre>let a = 2;</pre>")
     );
@@ -87,7 +96,13 @@ fn shows_edit_write_web_and_plan_details() {
         "MultiEdit",
         json!({"file_path":"/a.rs","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}),
     );
-    let html = format::permission(Format::Html, &session(), &multi, &PromptContext::default());
+    let html = format::permission(
+        Format::Html,
+        &session(),
+        &multi,
+        &PromptContext::default(),
+        None,
+    );
     assert!(html.contains("/a.rs\n修改前\n<pre>a</pre>\n修改后\n<pre>b</pre>\n另有 1 处修改"));
     let write = permission(
         "Write",
@@ -95,7 +110,13 @@ fn shows_edit_write_web_and_plan_details() {
             "file_path":"/out","content":"<new>\n2\n3\n4\n5\n6\n7\n8\n9"
         }),
     );
-    let html = format::permission(Format::Html, &session(), &write, &PromptContext::default());
+    let html = format::permission(
+        Format::Html,
+        &session(),
+        &write,
+        &PromptContext::default(),
+        None,
+    );
     assert!(html.contains("/out\n<pre>&lt;new&gt;\n2\n3\n4\n5\n6\n7\n8\n…</pre>"));
     assert!(!html.contains("\n9"));
     let notebook = permission(
@@ -107,19 +128,32 @@ fn shows_edit_write_web_and_plan_details() {
             Format::Html,
             &session(),
             &notebook,
-            &PromptContext::default()
+            &PromptContext::default(),
+            None
         )
         .contains("/out.ipynb\n<pre>print(&quot;Hi&quot;)</pre>")
     );
     let web = permission("WebFetch", json!({"url":"https://example.com/?a=1&b=2"}));
     assert!(
-        format::permission(Format::Html, &session(), &web, &PromptContext::default())
-            .contains("https://example.com/?a=1&amp;b=2")
+        format::permission(
+            Format::Html,
+            &session(),
+            &web,
+            &PromptContext::default(),
+            None
+        )
+        .contains("https://example.com/?a=1&amp;b=2")
     );
     let plan = permission("ExitPlanMode", json!({"plan":"# Plan\n1. Fix <code>"}));
     assert!(
-        format::permission(Format::Html, &session(), &plan, &PromptContext::default())
-            .contains("# Plan\n1. Fix &lt;code&gt;")
+        format::permission(
+            Format::Html,
+            &session(),
+            &plan,
+            &PromptContext::default(),
+            None
+        )
+        .contains("# Plan\n1. Fix &lt;code&gt;")
     );
     let fallback = permission("Other", json!({"nested":{"text":"<x>"}}));
     assert!(
@@ -127,7 +161,8 @@ fn shows_edit_write_web_and_plan_details() {
             Format::Html,
             &session(),
             &fallback,
-            &PromptContext::default()
+            &PromptContext::default(),
+            None
         )
         .contains("<pre>{\n  &quot;nested&quot;: {\n    &quot;text&quot;: &quot;&lt;x&gt;&quot;")
     );
@@ -145,14 +180,26 @@ fn bounds_html_even_with_entities_and_unicode_while_showing_full_terminal_plans(
         blocked_path: Some(heavy.clone()),
         ..permission("ExitPlanMode", json!({"plan":heavy}))
     };
-    let html = format::permission(Format::Html, &session, &request, &PromptContext::default());
+    let html = format::permission(
+        Format::Html,
+        &session,
+        &request,
+        &PromptContext::default(),
+        None,
+    );
     assert!(html.len() <= 3300 && html.contains('…'));
     assert!(html.split('&').skip(1).all(|text| {
         ["lt;", "gt;", "amp;", "quot;", "#39;"]
             .iter()
             .any(|entity| text.starts_with(entity))
     }));
-    let plain = format::permission(Format::Plain, &session, &request, &PromptContext::default());
+    let plain = format::permission(
+        Format::Plain,
+        &session,
+        &request,
+        &PromptContext::default(),
+        None,
+    );
     assert!(plain.ends_with(&heavy));
 
     let mut question = question(true);
@@ -262,14 +309,47 @@ async fn routes_direct_and_task_prompts_only_to_the_matching_channel() {
         let run = run(tape, None);
         assert_eq!(
             owner
-                .approve(&run, &session(), &permission("Bash", json!({})))
+                .approve(
+                    &ToolContext {
+                        run: run.clone(),
+                        call: cortana_core::ToolCall {
+                            id: "test".into(),
+                            name: "claude_code".into(),
+                            arguments: json!({})
+                        }
+                    },
+                    &session(),
+                    &permission("Bash", json!({})),
+                    &mut OwnerWait::default()
+                )
                 .await,
-            Approval::Deny(Some(format!(
-                "No owner prompt channel is available for {}.",
-                crate::channels::origin_name(tape)
-            )))
+            Approval::Deny(Some(if tape == "telegram:invalid" {
+                REVOKED.into()
+            } else {
+                format!(
+                    "No owner prompt channel is available for {}.",
+                    crate::channels::origin_name(tape)
+                )
+            }))
         );
-        assert_eq!(owner.answer(&run, &session(), &question(false)).await, None);
+        assert_eq!(
+            owner
+                .answer(
+                    &ToolContext {
+                        run,
+                        call: cortana_core::ToolCall {
+                            id: "test".into(),
+                            name: "claude_code".into(),
+                            arguments: json!({})
+                        }
+                    },
+                    &session(),
+                    &question(false),
+                    &mut OwnerWait::default()
+                )
+                .await,
+            None
+        );
     }
 }
 
@@ -282,4 +362,71 @@ fn background_cards_show_the_source_and_session() {
     let body = format::question(Format::Plain, &session(), &question(false), &context);
     assert!(body.contains("来源：后台任务\n会话：Fix <feature>"));
     assert!(!body.contains("话题："));
+}
+
+#[tokio::test]
+async fn unavailable_destination_denies_without_waiting_or_resuming() {
+    use cortana_claude_code::{Activity, ClaudeCode, ClaudeCodeConfig, Observer};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    struct NoWait;
+    impl Observer for NoWait {
+        fn on_activity(&self, _: &ToolContext, activity: Activity) {
+            assert!(!matches!(
+                activity,
+                Activity::WaitingOwner { .. } | Activity::Resumed { .. }
+            ));
+        }
+    }
+
+    let temp = crate::test_support::Temp::new();
+    let command = temp.0.join("fake-claude");
+    fs::write(&command, r#"#!/bin/sh
+set -eu
+IFS= read -r init
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"missing-channel"}'
+printf '%s\n' '{"type":"control_request","request_id":"1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"test"}}}'
+IFS= read -r response
+printf '%s\n' "$response" > reply.json
+printf '%s\n' '{"type":"control_request","request_id":"2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"header":"Q","question":"What?","options":[]}]}}}'
+IFS= read -r response
+printf '%s\n' "$response" > question.json
+printf '%s\n' '{"type":"result","subtype":"success","result":"done"}'
+"#).unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+    let code = ClaudeCode::open(
+        ClaudeCodeConfig {
+            command,
+            sessions_path: temp.0.join("sessions.json"),
+            ..Default::default()
+        },
+        Arc::new(Owners::default()),
+    )
+    .unwrap();
+    code.on_activity(Arc::new(NoWait));
+    let args = json!({"title":"test","prompt":"test","cwd":temp.0});
+    let ctx = ToolContext {
+        run: run("desktop", None),
+        call: cortana_core::ToolCall {
+            id: "test".into(),
+            name: "claude_code".into(),
+            arguments: args.clone(),
+        },
+    };
+    let tool = code
+        .tools()
+        .into_iter()
+        .find(|t| t.spec().name == "claude_code")
+        .unwrap();
+    tool.call(&ctx, args).await.unwrap();
+    let question: Value =
+        serde_json::from_slice(&fs::read(temp.0.join("question.json")).unwrap()).unwrap();
+    assert_eq!(question["response"]["response"]["behavior"], "deny");
+    let reply: Value =
+        serde_json::from_slice(&fs::read(temp.0.join("reply.json")).unwrap()).unwrap();
+    assert_eq!(
+        reply["response"]["response"],
+        json!({"behavior":"deny","message":unavailable(&ctx.run)})
+    );
 }

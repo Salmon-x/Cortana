@@ -79,6 +79,7 @@ idle_minutes = 30                       # Default 30. Use 0 to disable automatic
 [claude_code]                           # Optional. Omit the section to disable.
 command = "claude"                      # Optional. Defaults to claude on PATH.
 args = ["--model", "haiku"]              # Optional arguments appended to each turn.
+approval = "auto"                       # Default. Use "ask" to review every request.
 
 [files]                                 # Optional. File tools are enabled by default.
 enabled = true                          # Set to false to disable file tools.
@@ -135,11 +136,17 @@ An active webhook or rejected token stops the bot. The CLI exits with status 1 a
 
 The Channels page can enable or disable the bot, check a new token with `getMe`, apply hand-edited settings and update the allowlist during polling. Applying a new token or API root restarts the slot. Pending tasks resume when their origin is available again.
 
+## Claude Code
+
 With `[claude_code]` enabled, Cortana can delegate local work in an absolute directory to the installed Claude Code CLI. It uses your Claude Code login, settings, and allow rules. Cortana always drives Claude Code from a background task, so it keeps answering messages while the work runs and reports back when it is done. You can set `command` to a path to the executable. Relative paths with a directory component resolve from Cortana's working directory.
 
 Cortana can resume recent sessions after a restart. The data directory holds the session list in `claude-code-sessions.json`. Claude Code keeps the conversation history in its own storage. You can also resume a listed session ID directly in Claude Code from its working directory.
 
-Permissions and questions arrive in the originating conversation, including when Cortana runs the work in the background. In Telegram and the desktop app, use the prompt's buttons or answer it with text. A text reply to a permission prompt denies it and tells Claude Code what to do instead. In the terminal, the next line answers the displayed prompt. For multiple choices, enter their numbers separated by commas.
+With the default `approval = "auto"`, Cortana decides every Claude Code permission request, including plans, without showing you a permission card. It grants a single invocation or explains the refusal to Claude Code. Routine local reads need no model call. Cortana checks other actions against your messages and corrections in the originating conversation. Its main model reviews plans and changes to system or persistence files. Sensitive credentials, Cortana's own files, dangerous shell operations and explicit `files.ask` or `shell.ask` matches are refused locally. If review fails, the action is denied. Cortana can follow up in conversation when your authorization is needed.
+
+Cortana answers questions from the conversation, task context and, in your private space only, memory. It forwards unresolved questions to you. Set `approval = "ask"` under `[claude_code]` to receive every permission request and question directly. Hard limits and explicit confirmation rules offer only a single-use approval or denial. Other requests may offer to save Claude Code's suggested rules or directories.
+
+In Telegram and the desktop app, use the prompt's buttons or answer it with text. A text reply to a permission prompt denies it and tells Claude Code what to do instead. In the terminal, the next line answers the displayed prompt. For multiple choices, enter their numbers separated by commas.
 
 Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work in the current process and consolidates memory on demand while new work in that process waits. Note access is serialized across processes, and each data directory supports one consolidation pass at a time. Ctrl-C stops the running command.
 

@@ -8842,7 +8842,9 @@ fn r4_last_user_text(request: &LlmRequest) -> String {
 async fn r4_blocker1_demotion_retracts_blocking_claude_mcp_and_bg_ask_shell_prompts() {
     use crate::app::{Ask, SPACE_STATE_KEY};
     use crate::prompt_surface::PromptContext;
-    use cortana_claude_code::{Approval, Approver, Choice, Permission, Question, SessionInfo};
+    use cortana_claude_code::{
+        Approval, Approver, Choice, OwnerWait, Permission, Question, SessionInfo,
+    };
     use cortana_core::RunContext;
 
     // ── Part A: default ApprovalMode::Auto — Claude approve/answer + MCP Ask + Desktop survival ──
@@ -8958,13 +8960,37 @@ async fn r4_blocker1_demotion_retracts_blocking_claude_mcp_and_bg_ask_shell_prom
             let run = tg_run.clone();
             let session = session.clone();
             let perm = perm.clone();
-            tokio::spawn(async move { owners.approve(&run, &session, &perm).await })
+            tokio::spawn(async move {
+                owners
+                    .approve(
+                        &cortana_core::ToolContext {
+                            run,
+                            call: call("claude_code", json!({})),
+                        },
+                        &session,
+                        &perm,
+                        &mut OwnerWait::default(),
+                    )
+                    .await
+            })
         };
         let answer_tg = {
             let owners = owners.clone();
             let run = tg_run.clone();
             let session = session.clone();
-            tokio::spawn(async move { owners.answer(&run, &session, &question).await })
+            tokio::spawn(async move {
+                owners
+                    .answer(
+                        &cortana_core::ToolContext {
+                            run,
+                            call: call("claude_code", json!({})),
+                        },
+                        &session,
+                        &question,
+                        &mut OwnerWait::default(),
+                    )
+                    .await
+            })
         };
         let ask_mcp_tg = {
             let owners = owners.clone();
@@ -8986,7 +9012,19 @@ async fn r4_blocker1_demotion_retracts_blocking_claude_mcp_and_bg_ask_shell_prom
             let run = desk_run.clone();
             let session = session.clone();
             let perm = perm.clone();
-            tokio::spawn(async move { owners.approve(&run, &session, &perm).await })
+            tokio::spawn(async move {
+                owners
+                    .approve(
+                        &cortana_core::ToolContext {
+                            run,
+                            call: call("claude_code", json!({})),
+                        },
+                        &session,
+                        &perm,
+                        &mut OwnerWait::default(),
+                    )
+                    .await
+            })
         };
 
         // Wait for all 3 Telegram cards and the 1 Desktop card to open.
@@ -10234,7 +10272,9 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
     use crate::app::{Ask, SPACE_STATE_KEY};
     use crate::policy::shell::CommandLine;
     use crate::prompt_surface::PromptContext;
-    use cortana_claude_code::{Approval, Approver, Choice, Permission, Question, SessionInfo};
+    use cortana_claude_code::{
+        Approval, Approver, Choice, OwnerWait, Permission, Question, SessionInfo,
+    };
     use cortana_core::RunContext;
     use cortana_mcp::{
         Approval as McpApproval, ApprovalRequest as McpApprovalRequest, Owner as McpOwner,
@@ -10672,7 +10712,19 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
             blocked_path: None,
             can_always: true,
         };
-        tokio::spawn(async move { Approver::approve(&*owners, &run, &session, &perm).await })
+        tokio::spawn(async move {
+            Approver::approve(
+                &*owners,
+                &cortana_core::ToolContext {
+                    run,
+                    call: call("claude_code", json!({})),
+                },
+                &session,
+                &perm,
+                &mut OwnerWait::default(),
+            )
+            .await
+        })
     };
     let card_id = wait_new_card(api.clone(), prev).await;
     edit_gate_armed.store(true, Ordering::SeqCst);
@@ -10720,7 +10772,19 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
             ],
             multi_select: true,
         };
-        tokio::spawn(async move { owners.answer(&run, &session, &question).await })
+        tokio::spawn(async move {
+            owners
+                .answer(
+                    &cortana_core::ToolContext {
+                        run,
+                        call: call("claude_code", json!({})),
+                    },
+                    &session,
+                    &question,
+                    &mut OwnerWait::default(),
+                )
+                .await
+        })
     };
     let card_id = wait_new_card(api.clone(), prev).await;
     edit_gate_armed.store(true, Ordering::SeqCst);
@@ -10768,7 +10832,19 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
             ],
             multi_select: false,
         };
-        tokio::spawn(async move { owners.answer(&run, &session, &question).await })
+        tokio::spawn(async move {
+            owners
+                .answer(
+                    &cortana_core::ToolContext {
+                        run,
+                        call: call("claude_code", json!({})),
+                    },
+                    &session,
+                    &question,
+                    &mut OwnerWait::default(),
+                )
+                .await
+        })
     };
     let card_id = wait_new_card(api.clone(), prev).await;
     edit_gate_armed.store(true, Ordering::SeqCst);

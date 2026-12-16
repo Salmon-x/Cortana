@@ -1715,3 +1715,536 @@ done
         assert_eq!(script.requests.lock().unwrap().len(), expected_steps);
     }
 }
+
+// Let the task start, but hold its first model step until the owner's
+// follow-up has been recorded in the same desktop conversation.
+struct ClaudeTask {
+    cwd: std::path::PathBuf,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Model for ClaudeTask {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        let mut message = AssistantMessage::default();
+        match request.messages.last().unwrap() {
+            Message::User(text) if text.starts_with("[Scheduled task #") => {
+                self.release.notified().await;
+                message.tool_calls.push(call(
+                    "claude_code",
+                    json!({"cwd":self.cwd,"prompt":"在指定目录离线开发","title":"本地开发"}),
+                ));
+            }
+            Message::User(text) if text.contains("审批申请") => {
+                message
+                    .tool_calls
+                    .push(call("task_create", json!({"prompt":"EXCLUDE_TASK_PROMPT"})));
+            }
+            Message::Tool(result) => {
+                assert!(!result.is_error, "{result:?}");
+                message.content = "完成".into();
+            }
+            _ => message.content = "收到".into(),
+        }
+        Ok(LlmResponse {
+            message,
+            ..Default::default()
+        })
+    }
+}
+
+const CLAUDE_GOAL: &str =
+    "请在 platform-api 离线开发，可以读取和修改 apps/models/models.py，不要联网。";
+
+fn claude_models_edit(temp: &Temp) -> Value {
+    let file = temp.0.join("platform-api/apps/models/models.py");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "size = 1\n").unwrap();
+    json!({"file_path":file,"old_string":"size = 1","new_string":"size = 2"})
+}
+
+async fn start_claude_task(
+    temp: &Temp,
+    permissions: &[(&str, Value)],
+    approval: crate::config::ClaudeCodeApproval,
+    fast: Arc<Script>,
+    review: Arc<Script>,
+) -> Gui {
+    use std::os::unix::fs::PermissionsExt;
+    let cwd = temp.0.join("scratch");
+    fs::create_dir(&cwd).unwrap();
+    let cli = temp.0.join("fake-claude");
+    let mut script = String::from(
+        r#"#!/bin/sh
+set -eu
+IFS= read -r init
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"screening-test"}'
+"#,
+    );
+    for (index, (name, input)) in permissions.iter().enumerate() {
+        let request = json!({"type":"control_request","request_id":index.to_string(),"request":{
+            "subtype":"can_use_tool","tool_name":name,"tool_use_id":format!("tool-{index}"),
+            "description":"EXCLUDE_DESCRIPTION","input":input,
+            "permission_suggestions":[{"type":"addDirectories","directories":[temp.0]}]
+        }});
+        script.push_str(&format!("printf '%s\\n' '{}'\nIFS= read -r response\nprintf '%s\\n' \"$response\" >> replies.jsonl\n",
+            request.to_string().replace('\'',"'\\''")));
+    }
+    script.push_str(r#"printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"screening-test","result":"done"}'
+"#);
+    fs::write(&cli, script).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        temp.0.join("config.toml"),
+        format!(
+            "[model]\nname='scripted'\n[sleep]\nidle_minutes=0\n[claude_code]\ncommand={}\n",
+            json!(cli)
+        ),
+    )
+    .unwrap();
+    let release = Arc::new(Notify::new());
+    let (mut gui, _) = Gui::start(
+        temp,
+        Arc::new(ClaudeTask {
+            cwd,
+            release: release.clone(),
+        }),
+        false,
+    )
+    .await;
+    gui.server
+        .outbox
+        .0
+        .set_claude_code_policy(crate::policy::ClaudeCodePolicy {
+            local: crate::test_support::local_policy(&temp.0),
+            shell_rules: Default::default(),
+            approval,
+            judge: Some(AutoJudge::TwoStage { fast, review }),
+        });
+    for (id, text) in [
+        ("goal", CLAUDE_GOAL),
+        ("delegate", "Claude Code 的审批申请，你应该先处理……"),
+        ("follow", "查得怎么样了？"),
+    ] {
+        gui.send(id, text).await;
+        let turn = gui
+            .find(|f| f["event"] == "turn_finished" && f["turn"] == id)
+            .await;
+        assert!(turn["error"].is_null(), "{turn}");
+        if id == "delegate" {
+            gui.event("task_started").await;
+        }
+    }
+    release.notify_one();
+    gui
+}
+
+async fn claude_replies(mut gui: Gui, temp: &Temp, automatic: bool) -> Vec<Value> {
+    let end = gui.event("task_finished").await;
+    assert_eq!(end["outcome"], "completed", "{end}");
+    for frame in &gui.saved {
+        assert_ne!(frame["event"], "prompt", "unexpected owner prompt {frame}");
+        if automatic {
+            assert_ne!(frame["waiting_approval"], true, "{frame}");
+            assert!(!frame.to_string().contains(r#""status":"waiting_approval""#));
+        }
+    }
+    gui.close().await;
+    fs::read_to_string(temp.0.join("scratch/replies.jsonl"))
+        .unwrap()
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["type"], "control_response");
+            assert_eq!(event["response"]["request_id"], i.to_string());
+            assert_eq!(event["response"]["subtype"], "success");
+            let response = event["response"]["response"].clone();
+            assert!(response.get("updatedPermissions").is_none());
+            response
+        })
+        .collect()
+}
+
+fn claude_question(text: &str) -> Value {
+    json!({"header":"选择","question":text,"options":[
+        {"label":"离线","description":"只用本地资源"},
+        {"label":"联网","description":"访问外部服务"}
+    ]})
+}
+
+fn claude_payload(request: &LlmRequest) -> Value {
+    let [Message::User(text)] = request.messages.as_slice() else {
+        panic!()
+    };
+    assert!(!text.contains("EXCLUDE"), "{text}");
+    serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn claude_auto_task_handles_permissions_plans_and_questions_without_cards_or_waits() {
+    let temp = Temp::new();
+    fs::create_dir_all(temp.0.join("memory")).unwrap();
+    fs::write(
+        temp.0.join("memory/MEMORY.md"),
+        "偏好离线和中文。sk-EXCLUDE",
+    )
+    .unwrap();
+    fs::write(temp.0.join("memory/SHORT-TERM.md"), "当前只处理模型文件。").unwrap();
+    let edit = claude_models_edit(&temp);
+    let fast = Script::new([
+        Step::Reply("allow"),
+        Step::Reply("review"),
+        Step::Reply("allow"),
+        Step::Fail,
+    ]);
+    let review = Script::new([
+        Step::Reply(r#"{"decision":"deny","reason":"你要求离线开发，禁止联网"}"#),
+        Step::Reply(r#"{"decision":"deny","reason":"请去掉发布步骤。"}"#),
+        Step::Reply(r#"{"decision":"allow","reason":"符合离线开发要求。"}"#),
+        Step::Fail,
+        Step::Reply(r#"{"decision":"ask","reason":"无效裁决"}"#),
+        Step::Reply(r#"{"decision":"answer","answer":"离线","reason":"遵照主人要求"}"#),
+        Step::Reply(r#"{"decision":"answer","answer":"离线, 中文","reason":"沿用偏好"}"#),
+    ]);
+    let mut multiple = claude_question("有哪些偏好？");
+    multiple["multiSelect"] = json!(true);
+    multiple["options"][1]["label"] = json!("中文");
+    let actions = [
+        ("Read", json!({"file_path":edit["file_path"]})),
+        (
+            "WebFetch",
+            json!({"url":"https://example.test/docs?a=1&token=EXCLUDE"}),
+        ),
+        ("Edit", edit),
+        ("ExitPlanMode", json!({"plan":"修改并发布"})),
+        ("ExitPlanMode", json!({"plan":"只修改和测试"})),
+        ("Bash", json!({"command":"sudo true"})),
+        ("Bash", json!({"command":"cargo test"})),
+        ("ExitPlanMode", json!({"plan":"其他计划"})),
+        (
+            "AskUserQuestion",
+            json!({"questions":[claude_question("开发环境？"),multiple]}),
+        ),
+    ];
+    let gui = start_claude_task(
+        &temp,
+        &actions,
+        crate::config::ClaudeCodeApproval::Auto,
+        fast.clone(),
+        review.clone(),
+    )
+    .await;
+    let replies = claude_replies(gui, &temp, true).await;
+    assert_eq!(replies.len(), actions.len());
+    for i in [0, 2, 4] {
+        assert_eq!(
+            replies[i],
+            json!({"behavior":"allow","updatedInput":actions[i].1})
+        );
+    }
+    for i in [1, 3, 5, 6, 7] {
+        assert_eq!(replies[i]["behavior"], "deny");
+        assert!(
+            replies[i]["message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
+    assert_eq!(replies[3]["message"], "请去掉发布步骤。");
+    assert_eq!(
+        replies[8]["updatedInput"]["answers"],
+        json!({"开发环境？":"离线","有哪些偏好？":"离线, 中文"})
+    );
+    let fast = fast.requests.lock().unwrap();
+    let review = review.requests.lock().unwrap();
+    assert_eq!((fast.len(), review.len()), (4, 7));
+    for request in fast.iter().chain(&*review) {
+        let data = claude_payload(request);
+        assert_eq!(
+            data["owner_messages"],
+            json!([CLAUDE_GOAL, "Claude Code 的审批申请，你应该先处理……"])
+        );
+        assert_eq!(data["later_owner_messages"], json!(["查得怎么样了？"]));
+        assert_eq!(data["claude_prompt_excerpt"], "在指定目录离线开发");
+        assert_eq!(data["session_title"], "本地开发");
+        if data["question"].is_object() {
+            let memory = data["owner_memory"].as_str().unwrap();
+            assert!(memory.contains("偏好离线和中文") && memory.contains("当前只处理模型文件"));
+            assert_eq!(
+                data["question"]["options"][0]["description"],
+                "只用本地资源"
+            );
+        } else {
+            assert!(data.get("owner_memory").is_none());
+        }
+    }
+    assert_eq!(claude_payload(&review[6])["question"]["multi_select"], true);
+    assert_eq!(
+        claude_payload(&review[0])["input"]["url"],
+        "https://example.test/docs?a=1&token=[REDACTED]"
+    );
+    assert_eq!(claude_payload(&fast[2])["active_denials"], json!([]));
+}
+
+#[tokio::test]
+async fn claude_auto_forwards_only_unresolved_questions_to_the_owner() {
+    let temp = Temp::new();
+    let fast = Script::new([]);
+    let review = Script::new([
+        Step::Reply(r#"{"decision":"answer","answer":"离线","reason":"主人已指定"}"#),
+        Step::Reply(r#"{"decision":"ask_owner","reason":"偏好未知"}"#),
+        Step::Fail,
+        Step::Reply("not json"),
+        Step::Reply(r#"{"decision":"answer","answer":" "}"#),
+    ]);
+    let questions = ["明确", "要决定", "出错", "无效", "空白"].map(claude_question);
+    let mut gui = start_claude_task(
+        &temp,
+        &[("AskUserQuestion", json!({"questions":questions}))],
+        crate::config::ClaudeCodeApproval::Auto,
+        fast.clone(),
+        review.clone(),
+    )
+    .await;
+    for text in ["要决定", "出错", "无效", "空白"] {
+        let prompt = gui.event("prompt").await;
+        assert_eq!(prompt["source"], json!({"task":1}));
+        assert!(prompt["html"].as_str().unwrap().contains(text), "{prompt}");
+        assert_eq!(
+            gui.result("tasks", None).await["tasks"][0]["active_run"]["waiting_approval"],
+            true
+        );
+        answer(&mut gui, &prompt, "option-0").await;
+    }
+    let replies = claude_replies(gui, &temp, false).await;
+    assert_eq!(
+        replies[0]["updatedInput"]["answers"]
+            .as_object()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(review.requests.lock().unwrap().len(), 5);
+    assert!(fast.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn claude_manual_sends_every_request_directly_and_restricts_hard_limits_to_once() {
+    let temp = Temp::new();
+    let fast = Script::new([]);
+    let review = Script::new([]);
+    let actions = [
+        ("Bash", json!({"command":"sudo true"})),
+        ("Read", json!({"file_path":".env"})),
+        ("ExitPlanMode", json!({"plan":"修改并测试"})),
+        ("Edit", claude_models_edit(&temp)),
+        (
+            "AskUserQuestion",
+            json!({"questions":[claude_question("开发环境？")]}),
+        ),
+    ];
+    let mut gui = start_claude_task(
+        &temp,
+        &actions,
+        crate::config::ClaudeCodeApproval::Ask,
+        fast.clone(),
+        review.clone(),
+    )
+    .await;
+    for (i, button) in ["deny", "deny", "allow", "deny", "option-0"]
+        .iter()
+        .enumerate()
+    {
+        let prompt = gui.event("prompt").await;
+        assert_eq!(prompt["source"], json!({"task":1}));
+        let html = prompt["html"].as_str().unwrap();
+        assert!(
+            html.contains(["提权", "敏感凭据", "修改并测试", "models.py", "开发环境？"][i]),
+            "{html}"
+        );
+        assert_eq!(
+            prompt["buttons"].to_string().contains("always"),
+            matches!(i, 2 | 3)
+        );
+        if i == 4 {
+            let origin = gui.server.app.agent.tape(DESKTOP_TAPE);
+            assert!(origin.entries().await.unwrap().iter().any(|entry| matches!(
+                &entry.kind, EntryKind::Event { name, data }
+                    if name == "claude_code_denial" && data["by_owner"] == true && data["tool"] == "Edit"
+            )));
+        }
+        answer(&mut gui, &prompt, button).await;
+    }
+    let replies = claude_replies(gui, &temp, false).await;
+    assert_eq!(replies[4]["updatedInput"]["answers"]["开发环境？"], "离线");
+    assert!(fast.requests.lock().unwrap().is_empty() && review.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn claude_questions_isolate_memory_and_discard_revoked_answers() {
+    use cortana_claude_code::OwnerWait;
+    let temp = Temp::new();
+    let (gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let app = &gui.server.app;
+    fs::write(
+        temp.0.join("memory/MEMORY.md"),
+        format!("PRIVATE sk-EXCLUDE\n{}", "x".repeat(10000)),
+    )
+    .unwrap();
+    let owners = &gui.server.outbox.0;
+    let release = Arc::new(Notify::new());
+    const ANSWER: &str = r#"{"decision":"answer","answer":"离线","reason":"已知要求"}"#;
+    let review = Script::new(
+        (0..5)
+            .map(|_| Step::Reply(ANSWER))
+            .chain([Step::Stream(release.clone(), ANSWER)]),
+    );
+    owners.set_claude_code_policy(crate::policy::ClaudeCodePolicy {
+        local: crate::test_support::local_policy(&temp.0),
+        shell_rules: Default::default(),
+        approval: crate::config::ClaudeCodeApproval::Auto,
+        judge: Some(AutoJudge::Single(review.clone())),
+    });
+    let session = SessionInfo {
+        id: "test".into(),
+        title: "测试".into(),
+        cwd: temp.0.clone(),
+    };
+    let question: Question = serde_json::from_value(claude_question("环境？")).unwrap();
+    let context = |space: &str| ToolContext {
+        run: RunContext {
+            tape: app.agent.tape(space),
+            run_id: "test".into(),
+            state: Arc::default(),
+            step: 1,
+        },
+        call: call("claude_code", json!({"prompt":"离线处理"})),
+    };
+    for (i, space) in ["desktop", "cli", "owner", "telegram:123", "telegram:-456"]
+        .into_iter()
+        .enumerate()
+    {
+        let ctx = context(space);
+        ctx.run
+            .tape
+            .append(
+                EntryKind::Message(Message::User("离线".into())),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            owners
+                .answer(&ctx, &session, &question, &mut OwnerWait::default())
+                .await
+                .as_deref(),
+            Some("离线")
+        );
+        let data = claude_payload(&review.requests.lock().unwrap()[i]);
+        let memory = data["owner_memory"].as_str().unwrap_or_default();
+        assert_eq!(memory.contains("PRIVATE"), i < 3);
+        assert!(memory.len() <= 8192);
+        if i >= 3 {
+            assert!(data.get("owner_memory").is_none());
+        }
+    }
+    let ctx = context("telegram:123");
+    let ask = || async {
+        owners
+            .answer(&ctx, &session, &question, &mut OwnerWait::default())
+            .await
+    };
+    let (reply, ()) = tokio::join!(ask(), async {
+        time::timeout(Duration::from_secs(3), async {
+            while review.requests.lock().unwrap().len() < 6 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.hub.cancel_conversation(app, "telegram:123").await;
+        release.notify_one();
+    });
+    assert_eq!(reply, None);
+    assert_eq!(ask().await, None);
+    assert_eq!(review.requests.lock().unwrap().len(), 6);
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn claude_review_revoked_channel_discards_allow_and_rejects_subsequent_requests() {
+    use cortana_claude_code::{Approval, OwnerWait, Permission};
+    let temp = Temp::new();
+    let (gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let release = Arc::new(Notify::new());
+    let fast = Script::new([Step::Stream(release.clone(), "allow")]);
+    let owners = &gui.server.outbox.0;
+    owners.set_claude_code_policy(crate::policy::ClaudeCodePolicy {
+        local: crate::test_support::local_policy(&temp.0),
+        shell_rules: Default::default(),
+        approval: crate::config::ClaudeCodeApproval::Auto,
+        judge: Some(AutoJudge::TwoStage {
+            fast: fast.clone(),
+            review: Script::new([]),
+        }),
+    });
+    let channel = "telegram:123";
+    let app = &gui.server.app;
+    let tape = app.agent.tape(channel);
+    tape.append(
+        EntryKind::Message(Message::User("查看 src".into())),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    let ctx = ToolContext {
+        run: RunContext {
+            tape,
+            run_id: "test".into(),
+            state: Arc::default(),
+            step: 1,
+        },
+        call: call("claude_code", json!({})),
+    };
+    let session = SessionInfo {
+        id: "fake".into(),
+        title: "fake".into(),
+        cwd: temp.0.clone(),
+    };
+    let p = Permission {
+        tool: "Read".into(),
+        input: json!({"file_path":"../src"}),
+        blocked_path: None,
+        description: None,
+        can_always: false,
+    };
+    let approve = || async {
+        owners
+            .approve(&ctx, &session, &p, &mut OwnerWait::default())
+            .await
+    };
+    let (decision, ()) = tokio::join!(approve(), async {
+        time::timeout(Duration::from_secs(3), async {
+            while fast.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.hub.cancel_conversation(app, channel).await;
+        release.notify_one();
+    });
+    assert_eq!(
+        decision,
+        Approval::Deny(Some(crate::policy::REVOKED.into()))
+    );
+    assert_eq!(approve().await, decision);
+    assert_eq!(fast.requests.lock().unwrap().len(), 1);
+    gui.close().await;
+}

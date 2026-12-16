@@ -59,10 +59,11 @@ use app::{App, AppSettings, consolidate};
 use channels::{Channels, Host, RouterOutbox};
 use claude_prompts::Owners;
 use config::{
-    Command, Config, JudgeConfig, ShellApproval, ShellSetup, reused_non_reasoning_openai,
+    ClaudeCodeApproval, Command, Config, JudgeConfig, ShellApproval, ShellSetup,
+    reused_non_reasoning_openai,
 };
 use hub::{StopTarget, Submission, Surface};
-use policy::{AutoJudge, LocalPolicy, ShellPolicy};
+use policy::{AutoJudge, ClaudeCodePolicy, LocalPolicy, ShellPolicy};
 use terminal::Terminal;
 
 const CLI_TAPE: &str = "cli";
@@ -155,6 +156,9 @@ async fn run_command(
     } else {
         JudgeKind::OpenAi
     };
+    let claude_fast = (command != Command::Dream)
+        .then(|| claude_code_judge_config(&config))
+        .flatten();
     let browser_fast = (command != Command::Dream)
         .then(|| browser_judge_config(&config))
         .flatten();
@@ -222,6 +226,30 @@ async fn run_command(
     let terminal = (command == Command::Chat).then(Terminal::default);
     let owners = Arc::new(Owners::new(desktop.clone(), terminal.clone()));
     let outbox = Arc::new(RouterOutbox(owners.clone()));
+    if config.claude_code.is_some() {
+        let mut local = config.local_policy.clone();
+        if let Some(home) = config
+            .shell
+            .as_ref()
+            .and_then(|shell| shell.env.get("HOME"))
+        {
+            local.paths.set_shell_home(std::path::Path::new(home));
+        }
+        let fast = claude_fast.map(OpenAiModel::new).transpose()?;
+        owners.set_claude_code_policy(ClaudeCodePolicy {
+            local,
+            shell_rules: config
+                .shell
+                .as_ref()
+                .map(|shell| shell.rules.clone())
+                .unwrap_or_default(),
+            approval: config.claude_code_approval,
+            judge: fast.map(|fast| AutoJudge::TwoStage {
+                fast: Arc::new(fast),
+                review: model.clone(),
+            }),
+        });
+    }
     let claude_code = config
         .claude_code
         .map(|settings| ClaudeCode::open(settings, owners.clone()))
@@ -414,6 +442,15 @@ fn browser_judge_config(config: &Config) -> Option<OpenAiConfig> {
     if !mcp.servers.iter().any(|server| server.sites) {
         return None;
     }
+    Some(fast_judge_config(config))
+}
+
+fn claude_code_judge_config(config: &Config) -> Option<OpenAiConfig> {
+    (config.claude_code.is_some() && config.claude_code_approval == ClaudeCodeApproval::Auto)
+        .then(|| fast_judge_config(config))
+}
+
+fn fast_judge_config(config: &Config) -> OpenAiConfig {
     let shell = config
         .shell
         .as_ref()
@@ -425,7 +462,7 @@ fn browser_judge_config(config: &Config) -> Option<OpenAiConfig> {
         (Some(JudgeConfig::OpenAi(judge)), _) | (_, Some(JudgeConfig::OpenAi(judge))) => judge,
         _ => &config.openai,
     };
-    Some(reused_non_reasoning_openai(fast))
+    reused_non_reasoning_openai(fast)
 }
 
 fn build_shell_config(

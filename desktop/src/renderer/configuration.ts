@@ -10,7 +10,7 @@ export const categories = [
   { key: 'topic', title: '话题与压缩', icon: 'layers', keywords: '上下文 话题判断 摘要 TypeSafe 预算 token' },
   { key: 'files', title: '文件读写', icon: 'folder', keywords: '权限 审批 允许 询问 图片' },
   { key: 'shell', title: 'Shell', icon: 'terminal', keywords: '命令 终端 权限 执行 环境变量 自动审批' },
-  { key: 'claude_code', title: 'Claude Code', icon: 'code', keywords: '编程 命令 启动参数' },
+  { key: 'claude_code', title: 'Claude Code', icon: 'code', keywords: '编程 命令 启动参数 审批' },
   { key: 'mcp', title: 'MCP 服务器', icon: 'mcp', keywords: '工具 接入 授权 OAuth 连接 服务器' },
   { key: 'channels', title: 'Telegram 与飞书', icon: 'channels', keywords: '通道 机器人 token 白名单 lark 轮询 代答 附件' },
 ] as const satisfies readonly { key: string; title: string; icon: IconName; keywords: string }[];
@@ -95,6 +95,8 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
   claude_code: [
     { title: '本机 Claude Code', path: ['claude_code'], detail: '使用本机已登录的 Claude Code 会话处理编程任务。', fields: [
       text('command', '启动命令', 'claude'), args,
+      select('approval', '审批方式', [['', '自动（由 Cortana 审批）'], ['ask', '每次询问我']],
+        '自动时，Cortana 审批权限和计划，只把无法代答的问题交给你。每次询问时，所有审批和提问都交给你。'),
     ] },
   ],
   mcp: [

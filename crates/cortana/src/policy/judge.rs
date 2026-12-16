@@ -38,7 +38,8 @@ pub(crate) const BROWSER_REVIEW_FAILED: &str = "未能完成风险评估，请�
 
 pub(crate) const JUDGE_CHOICES: &[(&str, &str)] = &[("allow", ALLOW_POLICY), ("ask", ASK_POLICY)];
 
-const JUDGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Total time available for screening and full review.
+pub(super) const JUDGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub(crate) enum AutoJudge {
@@ -47,6 +48,15 @@ pub(crate) enum AutoJudge {
         fast: Arc<dyn Model>,
         review: Arc<dyn Model>,
     },
+}
+
+impl AutoJudge {
+    /// Full model for Claude Code plan review, permissions and questions.
+    pub(super) fn review(&self) -> &dyn Model {
+        match self {
+            Self::Single(model) | Self::TwoStage { review: model, .. } => model.as_ref(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -180,7 +190,8 @@ async fn judge_action(
     }
 }
 
-async fn answer(
+/// Run one model stage within a shared deadline, accepting text replies only.
+pub(super) async fn answer(
     model: &dyn Model,
     request: &LlmRequest,
     deadline: Instant,
@@ -210,22 +221,30 @@ enum ReviewDecision {
 }
 
 fn parse_review(text: &str) -> Option<Review> {
-    let mut text = text.trim();
-    if let Some(fenced) = text.strip_prefix("```") {
-        let (_, body) = fenced.split_once('\n')?;
-        text = body.strip_suffix("```")?.trim();
-    }
-    serde_json::from_str(text).ok()
+    serde_json::from_str(strip_json_fence(text)).ok()
+}
+
+/// Accept a complete Markdown code block around a model's JSON response.
+pub(super) fn strip_json_fence(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix("```")
+        .and_then(|fenced| fenced.split_once('\n'))
+        .and_then(|(_, body)| body.strip_suffix("```"))
+        .map_or(text, str::trim)
 }
 
 /// Make a judge's reason a short, single line suitable for an approval card.
-fn sanitize_review_reason(reason: &str) -> Option<String> {
+pub(super) fn sanitize_review_reason(reason: &str) -> Option<String> {
+    bounded_review_reason(reason, 160)
+}
+
+/// Normalize reviewer feedback and limit it by Unicode character count.
+pub(super) fn bounded_review_reason(reason: &str, mut left: usize) -> Option<String> {
     let visible: String = reason
         .chars()
         .filter(|&ch| !invisible(ch) || matches!(ch, '\n' | '\r' | '\t'))
         .collect();
     let mut reason = String::new();
-    let mut left = 160;
     for word in visible.split_whitespace() {
         if !reason.is_empty() {
             reason.push(' ');
