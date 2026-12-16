@@ -20,6 +20,7 @@ export interface Status {
     files: 'auto' | 'ask' | 'allow' | null;
     shell: 'auto' | 'ask' | 'allow' | null;
     mcp: boolean;
+    peekaboo?: { server: string; command: '/opt/homebrew/bin/peekaboo' | '/usr/local/bin/peekaboo' };
     sleep_idle_minutes: number;
   };
 }
@@ -567,6 +568,9 @@ export function readStatus(value: unknown): Status {
     throw new RpcError(`后端协议版本不兼容，需要版本 ${protocolVersion}。`);
   }
   const features = record(data.features);
+  const peekaboo = record(features?.peekaboo);
+  const server = asText(peekaboo?.server);
+  const command = peekaboo?.command;
   return {
     protocol: protocolVersion,
     version: asText(data.version) ?? '',
@@ -581,6 +585,8 @@ export function readStatus(value: unknown): Status {
       files: approvalMode(features?.files),
       shell: approvalMode(features?.shell),
       mcp: features?.mcp === true,
+      ...(features?.mcp === true && server && (command === '/opt/homebrew/bin/peekaboo' || command === '/usr/local/bin/peekaboo')
+        ? { peekaboo: { server, command } } : {}),
       sleep_idle_minutes: timestamp(features?.sleep_idle_minutes) ?? 0,
     },
   };

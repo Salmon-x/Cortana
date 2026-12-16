@@ -4,6 +4,7 @@ import type { IconName } from './components';
 
 export const categories = [
   { key: 'general', title: '通用', icon: 'desktop', keywords: '外观 主题 桌面通知 快捷键 登录 退出 状态 日志 配置文件' },
+  { key: 'permissions', title: '系统权限', icon: 'shield', keywords: 'Mac macOS Peekaboo 辅助功能 无障碍 设备控制与数据访问 录屏 屏幕录制 录屏与系统录音 授权 隐私与安全 Accessibility Screen Recording' },
   { key: 'assistant', title: '对话与记忆', icon: 'chat', keywords: '角色 指令 人设 时区 步数 时长 数据目录' },
   { key: 'model', title: '主模型', icon: 'model', keywords: 'OpenAI API 访问密钥 附加参数 推理' },
   { key: 'topic', title: '话题与压缩', icon: 'layers', keywords: '上下文 话题判断 摘要 TypeSafe 预算 token' },
@@ -41,7 +42,7 @@ const judge = [
   { ...key, help: 'OpenAI 兼容服务在地址相同时可沿用主模型密钥。' },
 ];
 
-export const groups: Record<Exclude<SettingsPage, 'general'>, Group[]> = {
+export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Group[]> = {
   assistant: [
     { title: '角色设定', path: [], fields: [
       { key: 'system_prompt', label: '系统提示词', kind: 'prompt', help: '决定 Cortana 理解请求和回应你的方式。' },
@@ -280,7 +281,7 @@ export function matchingSettings(query: string, data: ConfigTable, channels?: Ch
     if (page !== 'channels' || channels) {
       if (matches([page, title, keywords].join(' '))) hits.push({ page, title });
     }
-    if (page === 'general' || page === 'channels') continue;
+    if (page === 'general' || page === 'permissions' || page === 'channels') continue;
     for (const group of groups[page]) {
       for (const field of group.fields) {
         const path = fieldPath(group, field, data).join('.');

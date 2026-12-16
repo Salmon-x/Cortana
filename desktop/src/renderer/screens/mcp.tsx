@@ -15,7 +15,8 @@ function needsAttention(server: McpServer) {
   return server.denied || !!server.last_error || server.state === 'failed';
 }
 
-function Server({ server, command, compact, configure }: {
+function Server({ server, command, compact, configure, permissions }: {
+  permissions?: () => void;
   server: McpServer; compact: boolean; command: (text: string) => void; configure: (server?: string) => void;
 }) {
   const oauth = server.logged_in === null ? '未启用' : server.logged_in ? '已登录' : '待登录';
@@ -44,6 +45,7 @@ function Server({ server, command, compact, configure }: {
     <ErrorLine>{server.last_error}</ErrorLine>
     <div className="actions server-actions">
       <button className="button" onClick={() => configure(server.name)}><Icon name="edit" />编辑配置</button>
+      {permissions && <button className="button" onClick={permissions}><Icon name="shield" />系统权限</button>}
       {server.logged_in !== null && <button className="button quiet" onClick={() => command('/mcp login ' + server.name)}>
         {server.logged_in ? '重新登录' : '登录'}<Icon name="arrow" /></button>}
     </div>
@@ -72,7 +74,8 @@ function PromptForm({ prompt, command }: { prompt: McpPrompt; command: (text: st
   </details>;
 }
 
-export function McpScreen({ command, notify, actions, configure }: {
+export function McpScreen({ command, notify, actions, configure, permissions }: {
+  permissions?: { server: string; open: () => void };
   command: (text: string) => void; notify: Notify; actions: HTMLElement | null; configure: (server?: string) => void;
 }) {
   const status = useResource(loadStatus, 10_000);
@@ -86,7 +89,7 @@ export function McpScreen({ command, notify, actions, configure }: {
   const mcp = status.data?.enabled ? status.data : null;
   const term = filter.trim().toLocaleLowerCase();
   const servers = mcp?.servers.filter(({ name, description }) => !term ||
-    [name, description].some((field) => field?.toLocaleLowerCase().includes(term)))
+    [name, description, name === permissions?.server ? 'Peekaboo 系统权限' : ''].some((field) => field?.toLocaleLowerCase().includes(term)))
     .sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a))) ?? [];
   const compact = (mcp?.servers.length ?? 0) > 4;
   const visible = showAll ? servers : servers.slice(0, 6);
@@ -133,7 +136,8 @@ export function McpScreen({ command, notify, actions, configure }: {
       <button className="button primary" onClick={() => configure()}>配置服务器</button></div>}
     {mcp && <>
       {visible.length ? <div className="server-grid">{visible.map((server) =>
-        <Server key={server.name} server={server} compact={compact} command={command} configure={configure} />)}</div>
+        <Server key={server.name} server={server} compact={compact} command={command} configure={configure}
+          permissions={server.name === permissions?.server ? permissions.open : undefined} />)}</div>
         : <Empty>{term ? '没有匹配的服务器。' : '没有已启用的 MCP 服务器。'}</Empty>}
       {servers.length > 6 && <button type="button" className="button quiet show-servers" aria-expanded={showAll}
         onClick={() => setShowAll(!showAll)}>{showAll ? '收起服务器列表' : `查看全部 ${servers.length} 台服务器`}</button>}

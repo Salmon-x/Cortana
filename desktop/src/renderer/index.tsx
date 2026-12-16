@@ -21,6 +21,7 @@ import { useDesktop } from './use-desktop';
 import './styles.css';
 import './material.css';
 import './screens/configuration.css';
+import './screens/permissions.css';
 
 const root = document.getElementById('root')!;
 root.className = 'app-shell';
@@ -59,6 +60,7 @@ function App() {
   const phase = backend?.phase ?? 'starting';
   const ready = backend?.phase === 'ready';
   const timezone = backend?.status?.timezone ?? '+00:00';
+  const peekaboo = backend?.status?.features.peekaboo?.server;
   const { busy, sleeping, queued, tasks_running } = chat.activity;
   const runningTasks = runningTaskCount(desktop.tasksState, tasks_running);
   const canStop = ready && (busy || queued > 0 || chat.items.some((item) =>
@@ -260,7 +262,7 @@ function App() {
               </button>
             </div>
           </>}
-        </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuButton}
+        </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuButton} peekaboo={peekaboo}
           presence={presence} presenceLabel={presenceLabels[presence]} onSearch={searchRecords}
           onLocalFile={viewer.open} fileViewerDocked={fileViewerDocked}
           featureMenuOpen={menuOpen} sleepPending={sleep.pending} canStop={canStop} stopping={stopping}
@@ -276,6 +278,7 @@ function App() {
                 notify={notify} actions={headerActions} />
                 : view === 'records' ? <RecordsScreen searchRef={recordSearch} timezone={timezone} actions={headerActions} onLocalFile={viewer.open} />
                   : view === 'mcp' ? <McpScreen command={command} notify={notify} actions={headerActions}
+                    permissions={peekaboo ? { server: peekaboo, open: () => navigate('settings', undefined, { page: 'permissions' }) } : undefined}
                     configure={(server) => navigate('settings', undefined, { page: 'mcp', server })} />
                     : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={!!backend?.proxyConfigured}
                       timezone={timezone} refresh={refreshChannels} actions={headerActions} focusField={settingsEntry.field} />}

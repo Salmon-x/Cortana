@@ -12,9 +12,10 @@ import { batchUpdates } from './main/updates.js';
 import { attachmentPreview, inspectFiles, isAttachmentPath } from './main/attachments.js';
 import { FilePreviewService } from './main/files.js';
 import { MemoryNotes } from './main/memory.js';
+import { macPermissions, permissionAction } from './main/permissions.js';
 import { PreferenceStore, windowMinimum } from './main/preferences.js';
 import { backendEnvironment, DiagnosticLog } from './main/system.js';
-import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type InspectedFiles, type Preferences, type RevealItem } from './shared/desktop.js';
+import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type InspectedFiles, type PermissionAction, type Preferences, type RevealItem } from './shared/desktop.js';
 import { rpcFailure, turnKey, type Params, type Result } from './shared/protocol.js';
 
 const testMode = process.env.CORTANA_DESKTOP_E2E === '1';
@@ -430,6 +431,12 @@ function configureIpc() {
     return editConfiguration(backendBinary(), path, backendCwd(), env, request);
   });
   handle('logs', () => log.tail());
+  async function permissionHost() {
+    if (testMode || process.platform !== 'darwin') throw new Error('当前环境不支持 macOS 系统权限。');
+    return { env: await environment, cwd: backendCwd(), peekaboo: backend.state.status?.features.peekaboo };
+  }
+  handle('mac-permissions', async () => macPermissions(await permissionHost()));
+  handle('permission-action', async (input: PermissionAction) => permissionAction(await permissionHost(), input));
   handle('preferences', (patch: unknown) => {
     const oldShortcut = preferences.values.globalShortcut;
     const values = patch && typeof patch === 'object' ? patch as Partial<Preferences> : {};

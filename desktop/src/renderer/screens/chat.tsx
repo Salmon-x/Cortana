@@ -12,6 +12,7 @@ import { runningTaskCount, type TasksState } from '../tasks';
 import type { useMessageDraft } from '../use-desktop';
 import { TaskStarters } from './work';
 import { ActivityRail, StopRepliesButton } from './activity';
+import { needsMacPermissions, PermissionHint } from './permissions';
 import { hasProgress, TaskTraceLoader, TurnProgress } from './progress';
 
 const commands = [
@@ -28,7 +29,13 @@ const ReplyActions = createContext<{
   select?: (target: ReplyReference) => void;
   locate: (id: number) => void;
   selectedId?: number;
+  peekaboo?: string;
 } | null>(null);
+
+function replyPreview(text: string) {
+  const chars = Array.from(text.slice(0, 401));
+  return chars.length > 200 ? chars.slice(0, 200).join('') + '…' : text;
+}
 
 function ReplyButton({ id, role, text, attachments }: {
   id?: number; role: ReplyReference['role']; text: string; attachments?: PublicAttachment[];
@@ -38,9 +45,7 @@ function ReplyButton({ id, role, text, attachments }: {
   if (!select || !id || (!text.trim() && !attachments?.length)) return null;
   const choose = () => {
     const preview = [text, ...(attachments ?? []).map((file) => '[附件] ' + file.name)].filter(Boolean).join('\n');
-    const limit = 200;
-    const chars = Array.from(preview.slice(0, limit * 2 + 1));
-    select({ id, role, text: chars.length > limit ? chars.slice(0, limit - 1).join('') + '…' : preview });
+    select({ id, role, text: replyPreview(preview) });
   };
   const selected = actions.selectedId === id;
   return <button type="button" className="button quiet icon-button reply-button" aria-label="回复此消息"
@@ -298,11 +303,12 @@ function OwnerMessage({ text, at, timezone, id, status, error, attachments, hist
   </article>;
 }
 
-function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, children, historyId }: {
+function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, children, historyId, trace }: {
   id: string; at: number; timezone: string; text: string; task?: number | null; taskReplyId?: number | null;
-  taskResult?: boolean; children?: ReactNode; historyId?: number;
+  taskResult?: boolean; children?: ReactNode; historyId?: number; trace?: TurnTrace;
 }) {
   const onLocalFile = useContext(LocalFileContext);
+  const actions = useContext(ReplyActions);
   const { body, taskId } = taskResult ? taskResultText(text, task) : { body: text, taskId: null };
   return <article className="message assistant" id={id} data-history-id={historyId} aria-label={taskResult ? '后台任务结果' : 'Cortana 回复'}>
     {taskResult && <header className="task-origin"><Icon name="result" />
@@ -311,6 +317,10 @@ function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, 
     {taskResult && taskId != null && <TaskTraceLoader taskId={taskId} replyId={taskReplyId}
       onlyIfSingle={taskReplyId == null} timezone={timezone} />}
     {body && <Markdown text={body} onLocalFile={onLocalFile} />}
+    {trace?.status !== 'running' && needsMacPermissions(body, trace?.steps, actions?.peekaboo) &&
+      <PermissionHint onReply={historyId && text.trim() && actions?.select && !actions.selectedId
+        ? () => actions.select?.({ id: historyId, role: 'cortana', text: replyPreview(text) })
+        : undefined} />}
     <footer className="message-meta">
       <Time at={at} timezone={timezone} />
       <ReplyButton id={historyId} role="cortana" text={text} />
@@ -336,7 +346,7 @@ const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt
       const trace: TurnTrace = { status: status[item.state], steps: item.steps,
         started_at: startedAt, finished_at: item.finishedAt,
         duration_ms: item.finishedAt === undefined ? undefined : Math.max(0, item.finishedAt - startedAt) };
-      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.text}
+      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.text} trace={trace}
         historyId={item.state === 'done' ? item.historyId : undefined}>
         <TurnProgress trace={trace} timezone={timezone} waiting={hasPendingPrompt} replying={!!item.text}
           stopped={item.state === 'cancelled'} />
@@ -368,7 +378,7 @@ const HistoryMessage = memo(function HistoryMessage({ item, timezone }: { item: 
       tools: item.tools.map((tool, index) => ({ ...tool, call_id: String(index), status: tool.is_error ? 'error' : 'done' })),
     }] } : undefined;
   const trace = item.trace ?? legacy;
-  return <Reply {...props} task={item.task} taskReplyId={item.task_reply_id} taskResult={item.source === 'task'}>
+  return <Reply {...props} trace={trace} task={item.task} taskReplyId={item.task_reply_id} taskResult={item.source === 'task'}>
     {trace && <TurnProgress trace={trace} timezone={timezone} />}
   </Reply>;
 });
@@ -382,13 +392,14 @@ function dated(days: Set<string>, day: string, key: string, content: ReactNode) 
 export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, timezone, history, historyError, restoreError, loadOlder, loadHistory,
   send, answer, answering, target, clearTarget, readingPosition, menuButton, featureMenuOpen, sleepPending,
   canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory, tasksState, tasksError, refreshTasks,
-  onLocalFile, fileViewerDocked = false, canReply = false }: {
+  onLocalFile, fileViewerDocked = false, canReply = false, peekaboo }: {
   readingPosition?: RefObject<{ key: string; offset: number } | null>;
   draft: MessageDraft; presence?: string; presenceLabel?: string; onSearch?: () => void;
   onLocalFile?: OpenLocalFile; fileViewerDocked?: boolean;
   chat: Conversation; timezone: string; history?: HistoryPage; historyError: string; restoreError: string;
   loadOlder: (limit?: number) => Promise<boolean>; loadHistory: () => Promise<unknown>;
   canReply?: boolean;
+  peekaboo?: string;
   send: (text: string, attachments?: DraftAttachment[], replyTo?: ReplyReference) => Promise<boolean>;
   answer: (id: string, value: Answer) => Promise<void>;
   answering: string[]; target: { key: string } | null; clearTarget: () => void;
@@ -587,6 +598,7 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
   }, [target, chat.items, history, clearTarget, pending, openPrompts]);
 
   const replies = useMemo(() => ({
+    peekaboo,
     selectedId: replyTo?.id,
     select: canReply && !sending ? (reference: ReplyReference) => {
       setError('');
@@ -597,7 +609,7 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
       if (overlay) closeRail(false);
       setLocating(id);
     },
-  }), [canReply, sending, replyTo?.id, setReplyTo, setError, overlay, closeRail]);
+  }), [canReply, sending, replyTo?.id, setReplyTo, setError, overlay, closeRail, peekaboo]);
 
   useEffect(() => {
     if (!locating || !history || paging || !scroll.current) return;

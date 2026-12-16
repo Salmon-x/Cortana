@@ -736,6 +736,41 @@ async fn telegram_pending_work_is_claimed_only_for_currently_authorized_chats() 
 }
 
 #[test]
+fn advertises_only_direct_peekaboo_launches_for_permission_checks() {
+    let temp = Temp::new();
+    let path = temp.0.join("config.toml");
+    for (command, args, extra, supported) in [
+        ("/opt/homebrew/bin/peekaboo", "mcp", "", true),
+        ("/usr/local/bin/peekaboo", "mcp", "", true),
+        ("/tmp/peekaboo", "mcp", "", false),
+        (
+            "/opt/homebrew/bin/peekaboo",
+            "mcp",
+            "enabled = false",
+            false,
+        ),
+        (
+            "/opt/homebrew/bin/peekaboo",
+            "mcp",
+            "env.KEY = 'secret'",
+            false,
+        ),
+        ("/opt/homebrew/bin/peekaboo", "other", "", false),
+    ] {
+        let config = Config::parse(
+            &format!("[model]\nname = 'offline'\n[mcp.servers.my_mac]\ncommand = '{command}'\nargs = ['{args}']\n{extra}"),
+            &temp.0,
+            false,
+        ).unwrap();
+        let status = status(&path, &config).unwrap();
+        assert_eq!(
+            status["features"].get("peekaboo").cloned(),
+            supported.then(|| json!({"server": "my_mac", "command": command}))
+        );
+    }
+}
+
+#[test]
 fn reports_configured_file_approval_modes_and_disablement() {
     let temp = Temp::new();
     let path = temp.0.join("config.toml");
@@ -756,6 +791,26 @@ fn reports_configured_file_approval_modes_and_disablement() {
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn desktop_directs_mac_permission_failures_to_the_system_permissions_guide() {
+    let temp = Temp::new();
+    fs::write(
+        temp.0.join("config.toml"),
+        "[model]\nname = 'offline'\n[mcp.servers.mac]\ncommand = 'unused-test-command'\n",
+    )
+    .unwrap();
+    let model = Script::new([Step::Reply("Done")]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    gui.send("check", "Check the desktop").await;
+    gui.event("turn_finished").await;
+    assert!(
+        model.requests.lock().unwrap()[0]
+            .system
+            .contains("Cortana → 设置 → 系统权限")
+    );
+    gui.close().await;
 }
 
 #[tokio::test]

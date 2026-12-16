@@ -10,6 +10,7 @@ import {
   settingsChanges, tableAt, valueAt, withField, type SettingsPage, type SettingsTarget,
 } from '../configuration';
 import { GeneralSettings } from './settings';
+import { PermissionGuide } from './permissions';
 import { EditDialog, FieldGroups } from './setting-fields';
 
 const serverPath = ['mcp', 'servers'];
@@ -300,6 +301,7 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
       </div>}
       <div className="config-body" ref={body} key={page + ':' + (server ?? '')}>
         {page === 'general' ? <GeneralSettings {...general} editDirectory={() => navigate({ page: 'assistant', field: 'data_dir' })} />
+          : page === 'permissions' ? <div className="surface config-group"><PermissionGuide key={backend.generation} /></div>
           : loading ? <p className="meta" role="status">正在读取设置…</p>
           : snapshot && <fieldset className="config-sections" disabled={saving}>
             {optional && <div className="row-heading config-tool-title">

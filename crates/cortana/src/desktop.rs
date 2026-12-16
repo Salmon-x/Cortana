@@ -194,7 +194,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
     } else {
         &config.data_dir
     })?;
-    Ok(json!({
+    let mut status = json!({
         "protocol": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
         "config_path": config_path.display().to_string(),
@@ -210,7 +210,32 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
             "mcp": config.mcp.is_some(),
             "sleep_idle_minutes": config.live.idle.as_secs() / 60,
         }
-    }))
+    });
+    // Only advertise direct Homebrew launches that the desktop can reproduce
+    // without forwarding arbitrary commands, arguments or secrets.
+    if let Some(mcp) = &config.mcp {
+        for server in &mcp.servers {
+            if let cortana_mcp::Transport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } = &server.transport
+                && matches!(
+                    command.to_str(),
+                    Some("/opt/homebrew/bin/peekaboo" | "/usr/local/bin/peekaboo")
+                )
+                && args == &["mcp"]
+                && env.is_empty()
+                && cwd.is_none()
+            {
+                status["features"]["peekaboo"] =
+                    json!({"server": server.name.as_ref(), "command": command});
+                break;
+            }
+        }
+    }
+    Ok(status)
 }
 
 pub(super) struct Server {

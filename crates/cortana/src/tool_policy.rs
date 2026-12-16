@@ -67,7 +67,7 @@ impl ToolPolicy {
 impl Hook for ToolPolicy {
     async fn before_llm_call(
         &self,
-        _: &RunContext,
+        run: &RunContext,
         request: &mut LlmRequest,
     ) -> Result<Option<String>, BoxError> {
         let guide = if request.tools.iter().any(|tool| tool.name == "lark_search") {
@@ -76,6 +76,15 @@ impl Hook for ToolPolicy {
             &self.guidance
         };
         request.system.push_str(guide);
+        if cortana_live::origin(run) == crate::desktop::DESKTOP_TAPE
+            && request.tools.iter().any(|tool| tool.name == "mcp_call")
+        {
+            request.system.push_str(
+                "\n\nIf Peekaboo reports missing macOS permissions, name the missing access and \
+                 direct the owner to Cortana → 设置 → 系统权限. Do not guess which app to enable, \
+                 request system access via shell, or claim that granting access resumes the task.",
+            );
+        }
         Ok(None)
     }
 

@@ -67,6 +67,7 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
 - `features.shell` is `"auto"`, `"ask"`, `"allow"`, or `null` when `[shell]` is absent.
 - `channels` summarizes each slot at startup. Query `channels` for settings and follow the `channel` events for state changes.
 - `features.sleep_idle_minutes` is `0` when automatic sleep is off.
+- Optional `features.peekaboo` identifies the first enabled direct Homebrew MCP launch as `{"server":"mac","command":"/opt/homebrew/bin/peekaboo"}`. Only this path and `/usr/local/bin/peekaboo` with the single argument `mcp`, no environment overrides and no custom working directory qualify. The desktop checks permissions on demand using the running configuration.
 - `tape` is the stable desktop conversation key `desktop`.
 
 When startup fails, the backend emits `{"event": "fatal", "error": "..."}`, writes the same error to stderr, and exits with a nonzero code. The error follows the CLI's wording for config errors, which never quotes credentials.

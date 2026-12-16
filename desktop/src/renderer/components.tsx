@@ -6,6 +6,7 @@ import { errorText } from './format';
 import { renderMarkdown, sanitizePrompt } from './sanitize';
 
 const iconPaths = {
+  pointer: <path d="m4 3 16 9-7 1.3L10 20 4 3Zm10 11 5 6"/>,
   model: <><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></>,
   layers: <path d="m3 8 9-5 9 5-9 5ZM3 12l9 5 9-5M3 16l9 5 9-5"/>,
   terminal: <><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></>,
