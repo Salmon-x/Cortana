@@ -20,6 +20,7 @@ const api: DesktopBridge = {
   logs: () => ipcRenderer.invoke('desktop:logs'),
   preferences: (patch) => ipcRenderer.invoke('desktop:preferences', patch),
   macPermissions: () => ipcRenderer.invoke('desktop:mac-permissions'),
+  dragPermissionApp: () => ipcRenderer.invoke('desktop:drag-permission-app'),
   permissionAction: (action) => ipcRenderer.invoke('desktop:permission-action', action),
   memoryList: (query) => ipcRenderer.invoke('desktop:memory-list', query),
   memoryRead: (path) => ipcRenderer.invoke('desktop:memory-read', path),

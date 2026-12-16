@@ -9,5 +9,5 @@
     "outDir": "dist",
     "noEmit": false
   },
-  "include": ["src/main.ts", "src/main/**/*.ts", "src/preload.cts", "src/shared/**/*.ts"]
+  "include": ["src/main.ts", "src/main/**/*.ts", "src/preload.cts", "src/permission-drag.cts", "src/shared/**/*.ts"]
 }

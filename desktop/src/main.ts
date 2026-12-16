@@ -13,6 +13,7 @@ import { attachmentPreview, inspectFiles, isAttachmentPath } from './main/attach
 import { FilePreviewService } from './main/files.js';
 import { MemoryNotes } from './main/memory.js';
 import { macPermissions, permissionAction } from './main/permissions.js';
+import { dragPermissionApp, permissionIcon, showPermissionPanel } from './main/permission-drag.js';
 import { PreferenceStore, windowMinimum } from './main/preferences.js';
 import { backendEnvironment, DiagnosticLog } from './main/system.js';
 import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type InspectedFiles, type PermissionAction, type Preferences, type RevealItem } from './shared/desktop.js';
@@ -435,8 +436,23 @@ function configureIpc() {
     if (testMode || process.platform !== 'darwin') throw new Error('当前环境不支持 macOS 系统权限。');
     return { env: await environment, cwd: backendCwd(), peekaboo: backend.state.status?.features.peekaboo };
   }
-  handle('mac-permissions', async () => macPermissions(await permissionHost()));
-  handle('permission-action', async (input: PermissionAction) => permissionAction(await permissionHost(), input));
+  handle('mac-permissions', async () => {
+    const host = await permissionHost();
+    const [status, icon] = await Promise.all([macPermissions(host), permissionIcon()]);
+    if (icon) status.app.icon = icon;
+    return status;
+  });
+  handle('drag-permission-app', () => {
+    if (testMode || !window || process.platform !== 'darwin') throw new Error('无法拖动应用。');
+    dragPermissionApp(window.webContents);
+  });
+  handle('permission-action', async (input: PermissionAction) => {
+    const owner = window;
+    await permissionAction(await permissionHost(), input);
+    if (input.action === 'settings' && input.showDrag === true && owner && owner === window && owner.isVisible()) {
+      showPermissionPanel(owner, dist);
+    }
+  });
   handle('preferences', (patch: unknown) => {
     const oldShortcut = preferences.values.globalShortcut;
     const values = patch && typeof patch === 'object' ? patch as Partial<Preferences> : {};

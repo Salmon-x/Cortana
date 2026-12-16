@@ -7,7 +7,8 @@ import type { MacPermissions, PermissionAction } from '../shared/desktop.js';
 import type { Status } from '../shared/protocol.js';
 
 const exec = promisify(execFile);
-const appPath = dirname(dirname(dirname(process.execPath)));
+/** The bundle running this process, shared by reveal and native file dragging. */
+export const appPath = dirname(dirname(dirname(process.execPath)));
 const panes = {
   accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
   'screen-recording': 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
@@ -59,16 +60,18 @@ export function selectedPermissions(json: string): Pick<MacPermissions, 'source'
   };
 }
 
+function appGrants(): MacPermissions['grants'] {
+  const screen = systemPreferences.getMediaAccessStatus('screen');
+  return {
+    accessibility: systemPreferences.isTrustedAccessibilityClient(false),
+    'screen-recording': screen === 'unknown' ? null : screen === 'granted',
+  };
+}
+
 /** The Electron host alone cannot attest to a separate Peekaboo runtime. */
 export async function macPermissions(host: Host): Promise<MacPermissions> {
   const base = { macOS: parseInt(process.getSystemVersion()), app: { name: basename(appPath, '.app'), path: appPath } };
-  if (!host.peekaboo) {
-    const screen = systemPreferences.getMediaAccessStatus('screen');
-    return { ...base, source: 'app', grants: {
-      accessibility: systemPreferences.isTrustedAccessibilityClient(false),
-      'screen-recording': screen === 'unknown' ? null : screen === 'granted',
-    } };
-  }
+  if (!host.peekaboo) return { ...base, source: 'app', grants: appGrants() };
   const file = await executable(host);
   if (file) {
     try {
@@ -80,7 +83,9 @@ export async function macPermissions(host: Host): Promise<MacPermissions> {
           const { success, data } = JSON.parse(await peekaboo(host, file, ['bridge', 'status']));
           const handshake = data?.selected?.handshake;
           if (success === true && data.selected.source === 'remote' && handshake?.hostKind === 'onDemand') {
-            return { ...base, source: 'daemon', executable: file, grants: status.grants };
+            // macOS can attribute this daemon's requests to the app that
+            // launched it. Granting the CLI file alone won't satisfy that check.
+            return { ...base, source: 'daemon', executable: file, grants: status.grants, appGrants: appGrants() };
           }
         } catch { /* Keep the selected Bridge grants when host details are unavailable. */ }
       }
@@ -107,15 +112,16 @@ export async function permissionAction(host: Host, input: PermissionAction) {
   if (input.action === 'settings') return shell.openExternal(panes[kind]);
   const current = await macPermissions(host);
   if (current.grants[kind] === true) return;
-  if (current.source === 'local' && current.executable) {
+  const forApp = current.source === 'daemon' && current.appGrants?.[kind] === false;
+  if ((forApp || current.source === 'app') && kind === 'accessibility') {
+    systemPreferences.isTrustedAccessibilityClient(true);
+    return;
+  }
+  if ((current.source === 'local' || forApp) && current.executable) {
     try {
       await peekaboo(host, current.executable, ['permissions', 'request', kind, '--no-remote']);
       return;
     } catch { throw new Error('未能完成系统请求，请打开系统设置手动授权。'); }
-  }
-  if (current.source === 'app' && kind === 'accessibility') {
-    systemPreferences.isTrustedAccessibilityClient(true);
-    return;
   }
   throw new Error('请打开系统设置手动授权。');
 }

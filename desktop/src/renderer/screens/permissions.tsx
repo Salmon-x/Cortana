@@ -39,8 +39,8 @@ function GrantFiles({ data, ready, reveal }: {
   }}>
     <summary><Icon name="down" />{ready ? '查看 Peekaboo 的位置' : '列表里找不到应用？'}</summary>
     {!ready && <p>复制路径，在权限列表下点「＋」。按 <kbd>⇧⌘G</kbd>，粘贴路径，回车后点「打开」。</p>}
-    {!daemon && file('app', data.app.name + '.app', data.app.path)}
-    {data.executable && <>
+    {!ready && file('app', data.app.name + '.app', data.app.path)}
+    {data.executable && (!daemon || ready) && <>
       {!daemon && <p>如果系统提示的是 <strong>peekaboo</strong>，请选择这个文件。</p>}
       {file('peekaboo', 'peekaboo', data.executable)}
     </>}
@@ -87,20 +87,41 @@ export function PermissionGuide({ close, reply }: { close?: () => void; reply?: 
   const bridge = status?.source === 'bridge';
   const daemon = status?.source === 'daemon';
   const app = status?.app.name;
+  const waitingForDaemon = daemon && kinds.some((key) => status.grants[key] === false && status.appGrants?.[key] === true);
+  const needsApp = daemon && kinds.some((key) => status.grants[key] === false && status.appGrants?.[key] !== true);
+  const canDrag = !!status?.app.icon && !ready && (needsApp || status.source === 'local' || status.source === 'app');
   return <section className="permission-guide" aria-label="系统权限">
     <header className="row-heading">
-      <PresenceMark state={loading ? 'busy' : 'idle'} />
+      {!canDrag && <PresenceMark state={loading ? 'busy' : 'idle'} />}
       <div className="grow"><h2>{ready ? (status?.source === 'app' ? app : 'Peekaboo') + ' 已获得两项权限' : '允许 Cortana 查看和操作 Mac'}</h2>
         <p>{!ready ? '系统设置 → 隐私与安全' : daemon ? '当前使用命令行版的后台进程，无需再找 Peekaboo.app。'
           : '你可以随时在系统设置中撤销权限。'}</p>
       </div>
-      <span className="permission-count" role="status">{loading ? '检查中…' : unknown ? '待确认' : `已开启 ${count}/2`}</span>
+      <span className="permission-count" role="status">{loading ? '检查中…' : unknown ? '待确认'
+        : daemon ? `后台可用 ${count}/2` : `已开启 ${count}/2`}</span>
     </header>
     {status && <>
-      {!ready && <div className="permission-host">
-        {daemon ? <>当前使用 <strong>peekaboo</strong> 后台进程。请在权限列表中找 <strong>peekaboo</strong>，或按系统提示选择对应的应用。</>
+      {canDrag ? <div className="permission-drag">
+        <button type="button" draggable className="permission-drag-app"
+          title={`拖动 ${app}.app · 点击在访达中显示`}
+          onClick={() => void act({ action: 'reveal', target: 'app' })}
+          onDragStart={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setIssue('');
+            void api.dragPermissionApp().catch(() => setIssue('无法开始拖动。请点击图标，在访达中拖入应用。'));
+          }}>
+          <img src={status.app.icon} alt="" draggable={false} />
+          <Icon name="pointer" />
+        </button>
+        <div className="grow"><h3>将 {app} 拖入权限列表</h3>
+          <p>点「打开设置」，把图标拖进列表，再打开开关。已有 {app} 时直接开启。</p>
+        </div>
+      </div> : !ready && <div className="permission-host">
+        {needsApp ? <>请在权限列表中打开 <strong>{app}</strong> 的开关。macOS 会检查启动 Peekaboo 的应用，只给命令行文件授权可能不会生效。</>
+          : daemon ? <><strong>{app}</strong> 已获授权，Peekaboo 后台进程还无法使用。请重启 Peekaboo 后台进程，并确认启动它的应用已获授权。</>
           : bridge ? <>当前连接到 <strong>{status.bridge || 'Peekaboo Bridge'}</strong>。请在权限列表中为运行它的应用打开开关。</>
-          : status.source === 'local' ? <>Peekaboo 是命令行工具。请在权限列表中打开 <strong>{app}</strong> 的开关。若系统提示其他名称，以弹窗为准。</>
+          : status.source === 'local' ? <>请在权限列表中打开 <strong>{app}</strong> 的开关。</>
           : status.source === 'unavailable' ? '无法读取 Peekaboo 的权限。请检查 MCP 服务器配置和安装位置，再重新检查。'
           : <>请在权限列表中找到 <strong>{app}</strong>。此处仅检查该应用自身的权限。</>}
       </div>}
@@ -109,28 +130,33 @@ export function PermissionGuide({ close, reply }: { close?: () => void; reply?: 
           const control = kind === 'accessibility';
           const title = control ? modern ? '设备控制与数据访问' : '辅助功能' : '录屏与系统录音';
           const granted = status.grants[kind];
-          const request = !attempted.includes(kind) && (status.source === 'local' || status.source === 'app' && control);
+          const appGrant = daemon ? status.appGrants?.[kind] : undefined;
+          const request = !attempted.includes(kind) && (status.source === 'local' || status.source === 'app' && control || appGrant === false);
           return <div className="permission-row" key={kind} role="group" aria-label={title}>
             <span className="permission-icon"><Icon name={control ? 'pointer' : 'desktop'} /></span>
             <div className="grow"><h3>{title}</h3>
-              <p>{control ? (modern ? '辅助功能 · ' : '') + '点击、输入和切换窗口' : '查看屏幕内容，识别按钮和文字'}</p>
+              <p>{!granted && appGrant === true ? `${app} 已开启，后台未生效`
+                : control ? (modern ? '辅助功能 · ' : '') + '点击、输入和切换窗口' : '查看屏幕内容，识别按钮和文字'}</p>
             </div>
             {granted ? <span className="permission-granted"><Icon name="check" />已开启</span>
               : <div className="actions">
-                {request && <button type="button" className="button primary" disabled={!!pending || loading}
-                  aria-label={'申请' + title} onClick={() => void act({ action: 'request', permission: kind })}>
+                {request && <button type="button" className={canDrag ? 'button quiet' : 'button primary'} disabled={!!pending || loading}
+                  aria-label={(daemon ? '为 ' + app + ' ' : '') + '申请' + title} onClick={() => void act({ action: 'request', permission: kind })}>
                   {pending === kind ? '申请中…' : '申请'}</button>}
-                <button type="button" className={request ? 'button quiet' : 'button primary'}
-                  aria-label={'打开' + title + '设置'} onClick={() => void act({ action: 'settings', permission: kind })}>
+                <button type="button" className={request && !canDrag ? 'button quiet' : 'button primary'}
+                  aria-label={'打开' + title + '设置'} onClick={() => void act({ action: 'settings', permission: kind,
+                    ...(canDrag && appGrant !== true && { showDrag: true }) })}>
                   打开设置<Icon name="external" /></button>
               </div>}
           </div>;
         })}
       </div>
-      {!bridge && (!ready || daemon) && <GrantFiles data={status} ready={ready} reveal={(target) => void act({ action: 'reveal', target })} />}
+      {!bridge && (daemon ? needsApp || ready : !ready) &&
+        <GrantFiles data={status} ready={ready} reveal={(target) => void act({ action: 'reveal', target })} />}
     </>}
     <ErrorLine>{error ? '无法检查系统权限，请在 Mac 上重新检查。' : !ready && issue}</ErrorLine>
     {status && <p className="permission-hint">{ready ? close ? '如需继续，请回到对话中回复原消息。' : '具体操作仍遵循原有审批规则。'
+      : waitingForDaemon ? '重新检查会读取后台进程的实际权限，不会中断正在执行的任务。'
       : opened ? '如果已开启但仍未生效，请按系统提示退出并重新打开对应应用。'
       : attempted.length ? '没有出现弹窗？点「打开设置」手动开启，返回后会自动检查。'
       : '返回 Cortana 时会自动检查。授权不会自动执行之前的操作。'}</p>}

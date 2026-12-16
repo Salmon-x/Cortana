@@ -30,6 +30,43 @@
 .permission-guide header p, .permission-row p { margin-top: 3px; }
 .permission-count, .permission-granted { font-size: 12px; color: var(--accent); font-weight: 550; }
 .permission-count { white-space: nowrap; }
+.permission-drag {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  background: var(--accent-wash);
+  border-radius: 16px;
+  padding: 12px 15px 12px 12px;
+  margin: 15px 0 5px;
+}
+.permission-drag h3 { font-size: 14px; color: var(--on-accent); }
+.permission-drag p { margin-top: 4px; text-wrap: pretty; }
+.permission-drag-app {
+  position: relative;
+  display: grid;
+  flex: none;
+  padding: 2px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 46%, transparent);
+  border-radius: 17px;
+  background: var(--raised);
+  cursor: grab;
+  user-select: none;
+  -webkit-user-drag: element;
+}
+.permission-drag-app img { width: 60px; height: 60px; pointer-events: none; }
+.permission-drag-app .icon {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+  pointer-events: none;
+  width: 21px;
+  height: 21px;
+  fill: var(--text);
+  stroke: var(--surface);
+  filter: drop-shadow(0 1px 2px #0003);
+}
+.permission-drag-app:hover { border-color: var(--accent); box-shadow: var(--lens-shadow); }
+.permission-drag-app:active { cursor: grabbing; }
 .permission-host {
   margin-block: 17px 6px;
   padding: 10px 13px;
@@ -78,6 +115,8 @@
   .permission-guide header .presence-mark { width: 32px; height: 32px; }
 }
 @media (prefers-reduced-motion: no-preference) {
+  .permission-drag-app img { transition: transform var(--spring); }
+  .permission-drag-app:hover img { transform: translateY(-2px) scale(1.04); }
   .permission-hint-button .icon:last-child { transition: translate var(--spring); }
   .permission-hint-button:hover .icon:last-child { translate: 2px 0; }
   .permission-granted .icon { animation: expand-glass var(--spring); }

@@ -83,15 +83,44 @@ it('never merges local grants into a Bridge snapshot or prompts the wrong host',
   expect(() => selectedPermissions(status('unknown'))).toThrow();
 });
 
-it('identifies a Homebrew daemon even when permissions status calls it Peekaboo Bridge', async () => {
+function useDaemon() {
   const handshake = { hostKind: 'onDemand', hostIdentity: { bundleIdentifier: 'boo.peekaboo.peekaboo' } };
   const details = JSON.stringify({ success: true, data: { selected: { source: 'remote', handshake } } });
   mocks.execute.mockImplementation((_path, args, _options, done) =>
     done(null, { stdout: args[0] === 'bridge' ? details : status('bridge') }));
+}
+
+it('keeps app grants separate when a shared daemon cannot use them', async () => {
+  useDaemon();
+  mocks.trusted.mockReturnValue(true);
+  mocks.screen.mockReturnValue('granted');
   expect(await macPermissions(host)).toMatchObject({
     source: 'daemon', executable: binary, grants: { accessibility: true, 'screen-recording': false },
+    appGrants: { accessibility: true, 'screen-recording': true },
   });
   await expect(permissionAction(host, { action: 'request', permission: 'screen-recording' })).rejects.toThrow();
+  expect(mocks.execute.mock.calls.every(([, args]) => args[1] === 'status')).toBe(true);
+});
+
+it('requests a missing daemon grant for the launching app only after an explicit action', async () => {
+  useDaemon();
+  mocks.trusted.mockReturnValue(false);
+  mocks.screen.mockReturnValue('denied');
+  await permissionAction(host, { action: 'request', permission: 'screen-recording' });
+  expect(mocks.execute.mock.calls.at(-1)?.[1]).toEqual(['permissions', 'request', 'screen-recording', '--no-remote', '--json']);
+  expect(mocks.trusted).not.toHaveBeenCalledWith(true);
+  await permissionAction(host, { action: 'request', permission: 'accessibility' });
+  expect(mocks.trusted).not.toHaveBeenCalledWith(true);
+});
+
+it('uses the desktop accessibility prompt for a missing grant, never a daemon restart', async () => {
+  useDaemon();
+  mocks.trusted.mockReturnValue(false);
+  const snapshot = JSON.parse(status('bridge'));
+  snapshot.data.sources[1].permissions[0].isGranted = false;
+  mocks.execute.mockImplementationOnce((_path, _args, _options, done) => done(null, { stdout: JSON.stringify(snapshot) }));
+  await permissionAction(host, { action: 'request', permission: 'accessibility' });
+  expect(mocks.trusted.mock.calls).toEqual([[false], [true]]);
   expect(mocks.execute.mock.calls.every(([, args]) => args[1] === 'status')).toBe(true);
 });
 

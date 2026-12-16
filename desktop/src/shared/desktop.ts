@@ -28,17 +28,20 @@ export interface LogTail {
 
 export type MacPermission = 'accessibility' | 'screen-recording';
 export type PermissionAction =
-  | { action: 'request' | 'settings'; permission: MacPermission }
+  | { action: 'request'; permission: MacPermission }
+  | { action: 'settings'; permission: MacPermission; showDrag?: boolean }
   | { action: 'reveal'; target: 'app' | 'peekaboo' };
 
 /** Only the selected runtime's grants count. A failed check is never a denial or a grant. */
 export interface MacPermissions {
   macOS: number;
-  app: { name: string; path: string };
+  app: { name: string; path: string; icon?: string };
   executable?: string;
   source: 'app' | 'local' | 'daemon' | 'bridge' | 'unavailable';
   bridge?: string;
   grants: Record<MacPermission, boolean | null>;
+  /** Diagnostic only. A shared daemon can have a different responsible application. */
+  appGrants?: Record<MacPermission, boolean | null>;
 }
 
 /** A null in a snapshot indicates a stored secret. It is never the credential itself. */
@@ -103,6 +106,8 @@ export interface DesktopApi {
   logs(): Promise<LogTail>;
   preferences(patch: Partial<Preferences>): Promise<Preferences>;
   macPermissions(): Promise<MacPermissions>;
+  /** Start a native file drag of this application's bundle. */
+  dragPermissionApp(): Promise<void>;
   permissionAction(action: PermissionAction): Promise<void>;
   memoryList(query: string): Promise<{ path: string; bytes: number }[]>;
   memoryRead(path: string): Promise<string>;

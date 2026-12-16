@@ -7,7 +7,7 @@ import { needsMacPermissions, PermissionGuide } from '../src/renderer/screens/pe
 import type { MacPermissions } from '../src/shared/desktop';
 import type { StepTrace } from '../src/shared/protocol';
 
-const api = vi.hoisted(() => ({ macPermissions: vi.fn(), permissionAction: vi.fn(), copy: vi.fn() }));
+const api = vi.hoisted(() => ({ macPermissions: vi.fn(), permissionAction: vi.fn(), dragPermissionApp: vi.fn(), copy: vi.fn() }));
 vi.mock('../src/renderer/api', () => ({ api }));
 
 it('offers the guide for a blocked reply, a mounted tool or an MCP denial, without invoking the system', () => {
@@ -97,6 +97,27 @@ it('offers manual recovery after a dismissed prompt and never displays stale suc
   expect(document.querySelector('[role=alert]')).toBeTruthy();
 });
 
+it('points to the running app when the daemon reports 0/2, then distinguishes a stale daemon', async () => {
+  data = { ...data, source: 'daemon', appGrants: { accessibility: false, 'screen-recording': false } };
+  await act(async () => root.render(createElement(PermissionGuide)));
+  expect(document.body.textContent).toContain('后台可用 0/2');
+  expect(document.body.textContent).toContain(data.app.path);
+  expect(document.body.textContent).not.toContain(data.executable);
+  expect(api.permissionAction).not.toHaveBeenCalled();
+  await click('在访达中显示 Cortana.app');
+  expect(api.permissionAction).toHaveBeenCalledWith({ action: 'reveal', target: 'app' });
+  data = { ...data, appGrants: { accessibility: true, 'screen-recording': false } };
+  await click('为 Cortana 申请设备控制与数据访问');
+  expect(document.body.textContent).toContain('Cortana 已开启，后台未生效');
+  expect(document.querySelectorAll('button[aria-label^="为 Cortana 申请"]')).toHaveLength(1);
+  data = { ...data, appGrants: { accessibility: true, 'screen-recording': true } };
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(document.body.textContent).toContain('后台可用 0/2');
+  expect(document.body.textContent).toContain('请重启 Peekaboo 后台进程');
+  expect(document.querySelectorAll('button[aria-label^="为 Cortana 申请"]')).toHaveLength(0);
+  expect(document.querySelector('details')).toBeNull();
+});
+
 it('keeps the daemon binary accessible even when both permissions are already granted', async () => {
   data = { ...data, source: 'daemon', grants: { accessibility: true, 'screen-recording': true } };
   await act(async () => root.render(createElement(PermissionGuide)));
@@ -105,4 +126,41 @@ it('keeps the daemon binary accessible even when both permissions are already gr
   await click('在访达中显示 peekaboo');
   expect(api.permissionAction).toHaveBeenCalledWith({ action: 'reveal', target: 'peekaboo' });
   expect(document.querySelectorAll('.permission-row button')).toHaveLength(0);
+});
+
+it('starts only the app drag, requests a floating icon with settings and verifies grants on return', async () => {
+  data = { ...data, source: 'daemon', app: { ...data.app, icon: 'data:image/png;base64,AQ==' },
+    appGrants: { accessibility: false, 'screen-recording': false } };
+  api.dragPermissionApp.mockResolvedValue(undefined);
+  await act(async () => root.render(createElement(PermissionGuide)));
+  const drag = document.querySelector<HTMLButtonElement>('.permission-drag-app')!;
+  expect(drag.draggable).toBe(true);
+  const event = new Event('dragstart', { bubbles: true, cancelable: true });
+  await act(async () => { drag.dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+  expect(api.dragPermissionApp.mock.calls).toEqual([[]]);
+  expect(api.permissionAction).not.toHaveBeenCalled();
+  expect(document.body.textContent).toContain('后台可用 0/2');
+  await click('打开设备控制与数据访问设置');
+  expect(api.permissionAction).toHaveBeenCalledWith({ action: 'settings', permission: 'accessibility', showDrag: true });
+  data = { ...data, grants: { accessibility: true, 'screen-recording': true } };
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(document.querySelector('.permission-drag-app')).toBeNull();
+  expect(document.body.textContent).toContain('后台可用 2/2');
+});
+
+it('retains Finder fallback on drag failure and never offers the app for an independent Bridge', async () => {
+  data.app.icon = 'data:image/png;base64,AQ==';
+  api.dragPermissionApp.mockRejectedValue(new Error('private'));
+  await act(async () => root.render(createElement(PermissionGuide)));
+  const drag = document.querySelector<HTMLButtonElement>('.permission-drag-app')!;
+  await act(async () => { drag.dispatchEvent(new Event('dragstart', { bubbles: true, cancelable: true })); });
+  expect(document.querySelector('[role=alert]')?.textContent).toContain('访达');
+  await act(async () => drag.click());
+  expect(api.permissionAction).toHaveBeenCalledWith({ action: 'reveal', target: 'app' });
+  data = { ...data, source: 'bridge', bridge: 'Another app' };
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(document.querySelector('.permission-drag-app')).toBeNull();
+  await click('打开录屏与系统录音设置');
+  expect(api.permissionAction).toHaveBeenLastCalledWith({ action: 'settings', permission: 'screen-recording' });
 });

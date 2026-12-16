@@ -9,6 +9,12 @@ const desktop = fileURLToPath(new URL('../', import.meta.url));
 const output = resolve(desktop, 'dist/main/glass.node');
 rmSync(output, { force: true });
 if (process.platform === 'darwin') {
+  // Electron can return a generic document icon for .app and cannot decode
+  // every ICNS representation. Prepare a Retina drag image from the app icon.
+  const icon = spawnSync('/usr/bin/sips', [
+    '-s', 'format', 'png', '-Z', '128', 'build/icon.icns', '--out', 'dist/main/permission-icon.png',
+  ], { cwd: desktop });
+  if (icon.status !== 0) throw new Error('无法生成 Cortana 拖动图标。');
   const include = resolve(dirname(process.execPath), '../include/node');
   const sdk = spawnSync('xcrun', ['--sdk', 'macosx', '--show-sdk-path'], { encoding: 'utf8' });
   if (sdk.status !== 0 || !existsSync(resolve(include, 'node_api.h')) ||
