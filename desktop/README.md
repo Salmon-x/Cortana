@@ -16,7 +16,13 @@ npm start
 
 首次打包前运行 `npm run setup-signing`，在登录钥匙串创建并信任 10 年期的 `Cortana Local Signing` 证书。再次执行时会复用该证书。打包优先使用它，其次使用钥匙串中唯一有效的 `Developer ID Application` 证书。已有签名证书时，也可以运行 `CORTANA_SIGN_IDENTITY="<证书名或 SHA-1>" npm run package` 指定身份。CI 可以通过 `CSC_LINK` 和 `CSC_KEY_PASSWORD` 提供已有的 `.p12`。
 
-构建后端后，运行 `npm run package`。在 Finder 中打开生成的 `release/mac-*/Cortana.app`（Intel 上是 `release/mac/Cortana.app`），也可以先把它移到「应用程序」。应用和内置的 `Contents/Resources/bin/cortana` 使用同一持久签名身份，以便更新时沿用 macOS 系统授权。首次从旧版 ad-hoc 签名切换时，请在「系统设置」重新授权一次。也可以先运行 `tccutil reset All dev.abersheeran.cortana` 清除 Cortana 之前的 TCC 授权记录，再重新授权。Apple 建议使用由 Apple 签发的签名身份，以可靠保留本地网络权限。[Apple 本地网络隐私说明](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
+运行 `npm run package` 构建后端和桌面端并安装到固定位置 `release/mac-arm64/Cortana.app`（Intel 为 `release/mac/Cortana.app`）。首次安装后从访达打开这里的应用。应用和内置后端使用同一持久签名身份，以便更新时沿用 macOS 系统授权。Apple 建议使用由 Apple 签发的签名身份，以可靠保留本地网络权限。[Apple 本地网络隐私说明](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
+
+### 本地更新
+
+以后仍运行 `npm run package`。打包期间原版继续运行。签名验证通过后，如果本仓库正式版或 `test-results` 下的预览版正在托管默认的 `~/.cortana`，会自动正常退出并从固定位置启动新版。打包前请先保存编辑中的内容，重启会关闭窗口、清除未发送的草稿并短暂中断通道。应用未运行时只安装。其他位置的副本不参与自动更新。
+
+更新会核对应用和后端的签名要求。构建或签名失败时保留原版。切换后检查界面、后端和之前持有的通道锁，启动失败会自动恢复并重新打开原版。上一版存放在命令打印的 `Cortana.previous`，回退只替换应用，保留当前用户数据。指定不同的 `CORTANA_PACKAGE_OUT` 只生成独立测试包，临时 ad-hoc 签名也应使用独立目录。
 
 打包版从登录 shell 补全环境，默认读取 `~/.cortana/config.toml`。需要打包其他已构建的后端时，通过 `CORTANA_BIN` 指定其可执行文件路径。
 

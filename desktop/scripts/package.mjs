@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { updateLocalApp } from './update.mjs';
 import {
   BACKEND_IDENTIFIER, importSigningIdentity, inspectKeychainIdentities, requestedSigningIdentity, runSigningCommand,
   selectSigningPlan, verifySignedBundle, withTemporarySigningKeychain,
@@ -124,7 +125,8 @@ async function main() {
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   try {
-    await main();
+    if (outDir === resolve(desktop, 'release')) await updateLocalApp(desktop);
+    else await main();
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

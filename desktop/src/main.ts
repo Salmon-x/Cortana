@@ -1,6 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, shell } from 'electron';
 import type { MessageBoxOptions, Rectangle } from 'electron';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
@@ -12,7 +12,7 @@ import { batchUpdates } from './main/updates.js';
 import { attachmentPreview, inspectFiles, isAttachmentPath } from './main/attachments.js';
 import { FilePreviewService } from './main/files.js';
 import { MemoryNotes } from './main/memory.js';
-import { macPermissions, permissionAction } from './main/permissions.js';
+import { appPath, macPermissions, permissionAction } from './main/permissions.js';
 import { dragPermissionApp, permissionIcon, showPermissionPanel } from './main/permission-drag.js';
 import { PreferenceStore, windowMinimum } from './main/preferences.js';
 import { backendEnvironment, DiagnosticLog } from './main/system.js';
@@ -28,6 +28,9 @@ const entry = join(dist, 'renderer/index.html');
 const entryUrl = pathToFileURL(entry).href;
 const hotkey = 'Control+Option+Space';
 const loginItemAvailable = app.isPackaged && process.platform === 'darwin';
+const updateId = process.env.CORTANA_DESKTOP_UPDATE;
+let rendererConnected = false;
+let updateReported = false;
 
 let window: BrowserWindow | null = null;
 let backend: Backend;
@@ -286,7 +289,22 @@ const send = batchUpdates((updates) => {
   }
 });
 
+// A running process alone doesn't mean the new renderer and backend can talk.
+function reportUpdateReady() {
+  if (updateReported || !rendererConnected || backend.state.phase !== 'ready' || !app.isPackaged ||
+      testMode || !updateId || !/^[a-f0-9]{32}$/.test(updateId)) return;
+  updateReported = true;
+  try {
+    writeFileSync(join(dirname(appPath), '.ready-' + updateId), `${process.pid} ${backend.state.pid}`, {
+      flag: 'wx', mode: 0o600,
+    });
+  } catch {
+    log.add('无法向本地更新程序报告启动状态。');
+  }
+}
+
 function publish(update: DesktopUpdate) {
+  if (update.type === 'backend') reportUpdateReady();
   if (update.type === 'event') files.observe(update.event);
   if (update.type === 'backend' && update.state.phase !== 'ready') files.clearTurns();
   send(update);
@@ -389,6 +407,8 @@ function configureIpc() {
   }
 
   handle('snapshot', () => {
+    rendererConnected = true;
+    reportUpdateReady();
     const navigation = pendingNavigation;
     pendingNavigation = null;
     return { backend: backend.state, preferences: preferences.values, navigation, loginItemAvailable };
