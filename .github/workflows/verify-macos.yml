@@ -1,0 +1,59 @@
+name: Compare macOS desktop tests with a temporary CI keychain search list
+on:
+  push:
+    branches:
+      - verify/macos-desktop-*
+permissions:
+  contents: read
+jobs:
+  macos-desktop:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [ed24510c85e4c0045da6932c3db2f2525f64a3b0, 909be6103c97280c14a7cc5c78a6f07e6fee20e6]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run stock Electron tests on the exact checkout
+        working-directory: desktop
+        run: |
+          sw_vers
+          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
+          npm ci --no-fund --no-audit
+          npm run typecheck
+          python3 - <<'PY'
+          # Only the test-generated keychain is added on this single-use runner.
+          # The application, certificate fixture, signing commands and assertions stay unchanged.
+          import subprocess as sp, tempfile, os, time, glob
+          def search(*args):
+              return sp.check_output(['/usr/bin/security','list-keychains','-d','user',*args],text=True)
+          original=[s.strip().strip('"') for s in search().splitlines() if s.strip()]
+          with tempfile.TemporaryDirectory() as scratch:
+              env=dict(os.environ,TMPDIR=scratch)
+              proc=sp.Popen(['npm','test'],env=env)
+              added=False
+              try:
+                  while proc.poll() is None:
+                      matches=glob.glob(scratch+'/cortana-signing-*/signing.keychain*')
+                      if matches and not added:
+                          path=next((p for p in matches if p.endswith(('signing.keychain','signing.keychain-db'))),None)
+                          if path and os.path.isfile(path):
+                              search('-s',path,*original)
+                              print("Registered disposable signing test keychain in the CI user's search list",flush=True)
+                              added=True
+                      time.sleep(0.01)
+              finally:
+                  if proc.poll() is None: proc.terminate()
+                  search('-s',*original)
+              assert added, "Signing fixture did not run"
+              raise SystemExit(proc.returncode)
+          PY
+          git diff --exit-code
+
