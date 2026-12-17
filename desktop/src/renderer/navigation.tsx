@@ -1,3 +1,4 @@
+import { shortcut, ariaShortcut } from './platform';
 import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import type { Status } from '../shared/protocol.js';
 import { Icon, PresenceMark, type IconName } from './components';
@@ -37,10 +38,10 @@ function ViewLink({ page, links, shortcuts = false }: { page: View; links: Navig
   const badge = page === 'chat' ? { count: pending, tone: 'warning', label: '项待确认' }
     : page === 'tasks' ? { count: runningTasks, tone: 'accent', label: '项任务运行中' }
     : page === 'channels' ? { count: channelAlerts, tone: 'danger', label: '个通道异常' } : null;
-  const keys = page === 'settings' ? '⌘, / ⌘8' : '⌘' + (index + 1);
+  const keys = page === 'settings' ? shortcut(',') + ' / ' + shortcut('8') : shortcut(String(index + 1));
   return <button type="button" className="menu-item" aria-current={view === page ? 'page' : undefined}
     aria-label={label} aria-description={badge?.count ? `${badge.count} ${badge.label}` : undefined}
-    aria-keyshortcuts={`Meta+${index + 1}${page === 'settings' ? ' Meta+,' : ''}`}
+    aria-keyshortcuts={ariaShortcut(String(index + 1)) + (page === 'settings' ? ' ' + ariaShortcut(',') : '')}
     title={`${label} · ${keys}`} onClick={() => navigate(page)}>
     <Icon name={icon} /><span>{label}</span>
     {!!badge?.count && <span className={`nav-badge ${badge.tone}`} aria-hidden="true">{badge.count}</span>}

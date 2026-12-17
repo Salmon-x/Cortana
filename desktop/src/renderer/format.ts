@@ -1,3 +1,4 @@
+import { isWindows } from './platform';
 import type { TokenUsage } from '../shared/protocol.js';
 
 export function tapeLabel(name: string): string {
@@ -87,6 +88,7 @@ export function mcpPromptCommand(server: string, name: string, args: ReadonlyArr
 }
 
 export function shellQuote(value: string): string {
+  if (isWindows) return "'" + value.replaceAll("'", "''") + "'";
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 

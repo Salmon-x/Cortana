@@ -256,7 +256,7 @@ export class FilePreviewService {
   async preview(target: unknown, basePath?: string): Promise<FilePreview> {
     const path = this.#authorized(target, basePath);
     const { real, stat } = await inspect(path, this.#relativeRoots.get(path));
-    const displayPath = path.startsWith(this.home + sep) ? '~' + path.slice(this.home.length) : path;
+    const displayPath = path.startsWith(this.home + sep) ? '~' + path.slice(this.home.length).split(sep).join('/') : path;
     const info = { path, name: basename(path), size: stat.size, displayPath };
     const binary = { ...info, kind: 'unsupported', reason: 'binary' } as const;
     if (stat.isDirectory()) return { ...info, kind: 'unsupported', reason: 'directory' };

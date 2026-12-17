@@ -1,3 +1,4 @@
+import { isWindows } from './platform';
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import { externalUrl } from '../shared/desktop.js';
@@ -13,7 +14,9 @@ function clean(html: string, tags: string[], attributes: string[], localFiles = 
   return DOMPurify.sanitize(html, {
     ALLOWED_TAGS: tags, ALLOWED_ATTR: attributes,
     // Keep local hrefs only long enough to replace them with inert, validated controls.
-    ...(localFiles && { ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|file:\/\/(?:localhost)?\/|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i }),
+    ...(localFiles && { ALLOWED_URI_REGEXP: isWindows
+      ? /^(?:(?:https?|mailto):|[a-z]:[\\/]|file:\/\/(?:localhost)?\/|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+      : /^(?:(?:https?|mailto):|file:\/\/(?:localhost)?\/|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i }),
     ALLOW_ARIA_ATTR: false, ALLOW_DATA_ATTR: false, RETURN_DOM_FRAGMENT: true,
   });
 }

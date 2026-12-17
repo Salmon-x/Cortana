@@ -26,8 +26,8 @@ function fixture() {
 
 it('matches an exact bundle and its own backend only', () => {
   const app = '/path with spaces/Cortana.app';
-  const main = app + '/Contents/MacOS/Cortana';
-  const backend = app + '/Contents/Resources/bin/cortana';
+  const main = join(app, 'Contents/MacOS/Cortana');
+  const backend = join(app, 'Contents/Resources/bin/cortana');
   const rows = [
     { pid: 1, parent: 0, path: '/elsewhere' + main }, { pid: 2, parent: 1, path: backend },
     { pid: 3, parent: 0, path: main }, { pid: 4, parent: 3, path: backend },

@@ -1,3 +1,4 @@
+import { isWindows, commandKey, shortcut, ariaShortcut } from './platform';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api } from './api';
@@ -60,7 +61,7 @@ function App() {
   const phase = backend?.phase ?? 'starting';
   const ready = backend?.phase === 'ready';
   const timezone = backend?.status?.timezone ?? '+00:00';
-  const peekaboo = backend?.status?.features.peekaboo?.server;
+  const peekaboo = isWindows ? undefined : backend?.status?.features.peekaboo?.server;
   const { busy, sleeping, queued, tasks_running } = chat.activity;
   const runningTasks = runningTaskCount(desktop.tasksState, tasks_running);
   const canStop = ready && (busy || queued > 0 || chat.items.some((item) =>
@@ -139,6 +140,13 @@ function App() {
     if (next !== 'settings' && settingsGuard.current) settingsGuard.current(proceed);
     else proceed();
   }, [closeViewer]);
+  const firstSetup = useRef(false);
+  const missingConfig = isWindows && phase === 'fatal' && backend?.error?.includes('was not found. Create it');
+  useEffect(() => {
+    if (!missingConfig || firstSetup.current) return;
+    firstSetup.current = true;
+    navigate('settings', undefined, { page: 'model' });
+  }, [missingConfig, navigate]);
   const searchRecords = useCallback(() => {
     navigate('records');
     recordSearch.current?.focus();
@@ -162,7 +170,7 @@ function App() {
         }
         return;
       }
-      if (!event.metaKey || event.shiftKey || event.altKey || event.ctrlKey) return;
+      if (!commandKey(event) || event.shiftKey || event.altKey) return;
       const index = /^[1-8]$/.test(event.key) ? Number(event.key) - 1 : -1;
       if (event.key.toLowerCase() === 'f' && ready && !viewerOpen && (view === 'chat' || view === 'records')) {
         event.preventDefault();
@@ -208,13 +216,13 @@ function App() {
   const controls = <>
     <button type="button" className="button quiet icon-button menu-trigger" ref={menuTrigger}
       aria-label="功能菜单" aria-haspopup="true" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
-      aria-keyshortcuts="Meta+K" aria-description={channelAlerts ? `${channelAlerts} 个通道异常` : undefined}
-      title="功能菜单 · ⌘K" onClick={() => setMenuOpen(!menuOpen)}>
+      aria-keyshortcuts={ariaShortcut('K')} aria-description={channelAlerts ? `${channelAlerts} 个通道异常` : undefined}
+      title={'功能菜单 · ' + shortcut('K')} onClick={() => setMenuOpen(!menuOpen)}>
       <Icon name="menu" />{channelAlerts > 0 && <span className="menu-alert" aria-hidden="true" />}
     </button>
     {sidebarAvailable && <button className="button quiet icon-button sidebar-toggle" aria-expanded={sidebar}
-      title={sidebar ? '收起侧栏 · ⌘\\' : '展开侧栏 · ⌘\\'} aria-label={sidebar ? '收起侧栏' : '展开侧栏'}
-      aria-keyshortcuts="Meta+Backslash" onClick={() => setCollapsed(!collapsed)}><Icon name="panelLeft" /></button>}
+      title={(sidebar ? '收起侧栏 · ' : '展开侧栏 · ') + shortcut('\\')} aria-label={sidebar ? '收起侧栏' : '展开侧栏'}
+      aria-keyshortcuts={ariaShortcut('Backslash')} onClick={() => setCollapsed(!collapsed)}><Icon name="panelLeft" /></button>}
   </>;
   const menuGroup = <div className="toolbar-group">{controls}</div>;
   const menuButton = sidebar ? null : menuGroup;
@@ -231,7 +239,7 @@ function App() {
     {phase === 'stopping' ? null : connecting ? <header className="chat-topbar">{menuButton}</header> : view !== 'chat' && <header className="view-header">
       <div className="toolbar-group">
         {!sidebar && controls}
-        <button type="button" className="button quiet back-button" aria-label="返回对话" title="返回对话 · ⌘1" aria-keyshortcuts="Meta+1"
+        <button type="button" className="button quiet back-button" aria-label="返回对话" title={'返回对话 · ' + shortcut('1')} aria-keyshortcuts={ariaShortcut('1')}
           aria-description={pending ? `${pending} 项待确认` : undefined} onClick={() => navigate('chat')}>
           <Icon name="back" />{pending > 0 && <Badge tone="warning">{pending}</Badge>}
         </button>
@@ -249,8 +257,9 @@ function App() {
         <h2>{backend?.stoppingChannels ? '正在停止通道…' : '正在停止后端…'}</h2>
       </section> : connecting ? <section className="connection-screen">
           <PresenceMark state={presence} />
-          <h2>{desktop.startupError || phase === 'fatal' ? 'Cortana 启动失败' : phase === 'exited' ? '后端已断开' : '正在连接 Cortana'}</h2>
-          <ErrorLine>{desktop.startupError || backend?.error}</ErrorLine>
+          <h2>{missingConfig ? '配置主模型' : desktop.startupError || phase === 'fatal' ? 'Cortana 启动失败' : phase === 'exited' ? '后端已断开' : '正在连接 Cortana'}</h2>
+          {missingConfig ? <p className="meta">填写主模型名称、接口地址和密钥，保存后重启后端即可开始对话。</p>
+            : <ErrorLine>{desktop.startupError || backend?.error}</ErrorLine>}
           {retryAt !== null && <p className="meta" role="status">{secondsUntil(retryAt, now)} 秒后重试</p>}
           {(phase === 'fatal' || phase === 'exited') && <>
             {backend?.configPath && <p className="path meta">{backend.configPath}</p>}

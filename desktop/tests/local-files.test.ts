@@ -6,6 +6,21 @@ import {
 import { renderMarkdown } from '../src/renderer/sanitize';
 
 describe('local file recognition', () => {
+  it('handles Windows drive paths and rejects devices, alternate streams and network paths', () => {
+    if (process.platform !== 'win32') {
+      expect(localFileLink('C:/docs/local.md')).toBeNull();
+      return;
+    }
+    const html = renderMarkdown('[示例](C:\\docs\\note.md)', false, '', { localFiles: true });
+    expect(html).toContain('data-local-file="C:/docs/note.md"');
+    expect(extractLocalFilePaths('报告 E:\\目录\\新建.md。')).toEqual(['E:/目录/新建.md']);
+    expect(localFileLink('file:///C:/My%20Docs/note.md:7#abc')).toEqual({ path: 'C:/My Docs/note.md', fragment: 'abc' });
+    expect(inlineLocalFile('D:\\My Docs\\note.md')?.path).toBe('D:/My Docs/note.md');
+    for (const invalid of ['C:\\NUL.txt', 'C:\\log.txt:secret', '\\\\host\\x', '\\\\.\\COM1', 'file://example.com/C:/a']) {
+      expect(localFileLink(invalid)).toBeNull();
+    }
+  });
+
   it('decodes local destinations once and separates positions and headings', () => {
     expect(localFileLink('file:///Users/aber/My%20Docs/%E6%8A%A5%E5%91%8A.md:12:5#%E7%BB%93%E8%AE%BA'))
       .toEqual({ path: '/Users/aber/My Docs/报告.md', fragment: '结论' });

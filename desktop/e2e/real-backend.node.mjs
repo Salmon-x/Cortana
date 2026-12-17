@@ -1,4 +1,15 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+
+function assertPrivateAcl(path) {
+  const descriptor = execFileSync(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), [
+    '-NoProfile', '-NonInteractive', '-Command', '[System.IO.File]::GetAccessControl($env:CORTANA_TEST_FILE).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)',
+  ], { env: { ...process.env, CORTANA_TEST_FILE: path }, windowsHide: true, encoding: 'utf8' });
+  assert.match(descriptor, /D:P/);
+  assert.match(descriptor, /;;;OW\)/);
+  assert.doesNotMatch(descriptor, /;;;(?:WD|BU|AU)\)/);
+}
+
 import { existsSync } from 'node:fs';
 import { access, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -279,14 +290,22 @@ test('real backend accepts Desktop files, hydrates images, and replays attachmen
   const stored = attachments[1].path;
   assert.equal(dirname(stored), join(fixture.data, 'attachments'));
   assert.deepEqual(await readFile(stored), bytes);
-  assert.equal((await stat(stored)).mode & 0o777, 0o600);
-  assert.equal((await stat(dirname(stored))).mode & 0o777, 0o700);
+  if (process.platform === 'win32') {
+    assertPrivateAcl(stored);
+  } else {
+    assert.equal((await stat(stored)).mode & 0o777, 0o600);
+    assert.equal((await stat(dirname(stored))).mode & 0o777, 0o700);
+  }
   const vision = fixture.mock.attachmentInputs.find(({ text }) => text.startsWith('/dream'));
   assert.match(vision.text, /\[Attached files\][\s\S]*\[image attached\]/);
   assert.deepEqual(vision.images, [`data:image/png;base64,${png}`, `data:image/png;base64,${png}`]);
   assert.ok(!vision.tools.includes('send_file'));
   const visionDir = join(fixture.data, 'message-images');
-  assert.equal((await stat(visionDir)).mode & 0o777, 0o700);
+  if (process.platform === 'win32') {
+    for (const name of await readdir(visionDir)) assertPrivateAcl(join(visionDir, name));
+  } else {
+    assert.equal((await stat(visionDir)).mode & 0o777, 0o700);
+  }
   assert.equal((await readdir(visionDir)).length, 2);
   assert.deepEqual(await send('images', [{ data_base64: png }], '/dream'), { attachments });
   assert.equal((await readdir(visionDir)).length, 2);

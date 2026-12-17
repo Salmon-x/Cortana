@@ -7,6 +7,7 @@ const extensions = new Set(['.md', '.markdown', '.txt', '.text']);
 
 function visiblePath(path: string) {
   return path.length > 0 && !isAbsolute(path) && !path.includes('\0') &&
+    (process.platform !== 'win32' || !/[\\:]/.test(path)) &&
     path.split('/').every((part) => part.length > 0 && !part.startsWith('.'));
 }
 

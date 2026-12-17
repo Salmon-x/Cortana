@@ -17,6 +17,7 @@ function running(pid: number) {
 
 const test = base.extend<{ launch: Launch }>({
   launch: async ({}, use) => {
+    if (process.platform === 'win32') base.setTimeout(150_000);
     const root = await mkdtemp(join(tmpdir(), 'cortana-e2e-'));
     const data = join(root, 'data');
     const home = join(root, 'home');
@@ -42,11 +43,18 @@ const test = base.extend<{ launch: Launch }>({
       await use(async ({ invalid = false, worker = false, taskSubsteps = false, scene = '' } = {}) => {
         await writeFile(config, invalid ? '# invalid fixture\n' : '# isolated test config\n');
         app = await _electron.launch({
-          args: [resolve('.')],
+          args: process.platform === 'win32'
+            ? ['--force-device-scale-factor=1', '--disable-backgrounding-occluded-windows',
+                '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion', resolve('.')]
+            : [resolve('.')],
           cwd: resolve('.'),
           chromiumSandbox: true,
-          timeout: 15_000,
+          timeout: 25_000,
           env: {
+            ...(process.platform === 'win32' ? {
+              SystemRoot: process.env.SystemRoot!, USERPROFILE: home, TEMP: root, TMP: root,
+              LOCALAPPDATA: home, APPDATA: home, WINDIR: process.env.WINDIR!,
+            } : {}),
             HOME: home,
             TMPDIR: root,
             CORTANA_DESKTOP_E2E: '1',
@@ -58,7 +66,7 @@ const test = base.extend<{ launch: Launch }>({
             CORTANA_FAKE_WORKER: worker ? '1' : '0',
             CORTANA_FAKE_TASK_SUBSTEPS: taskSubsteps ? '1' : '0',
             https_proxy: 'http://fixture-proxy.invalid:9000',
-            PATH: dirname(process.execPath) + ':/usr/bin:/bin',
+            PATH: process.platform === 'win32' ? process.env.PATH! : dirname(process.execPath) + ':/usr/bin:/bin',
           },
         });
         app.context().on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
@@ -71,7 +79,7 @@ const test = base.extend<{ launch: Launch }>({
       try {
         await close();
       } finally {
-        await rm(root, { recursive: true, force: true });
+        await rm(root, { recursive: true, force: true, maxRetries: 4 });
       }
     }
   },
@@ -125,7 +133,7 @@ async function expectChannelAlerts(page: Page, count: number) {
 }
 
 async function resize(app: ElectronApplication, page: Page, width: number, height: number) {
-  await app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setSize(w, h), [width, height]);
+  await app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), [width, height]);
   await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight])).toEqual([width, height]);
 }
 
@@ -400,7 +408,7 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
     window.setMinimumSize(680, 540);
-    window.setSize(680, 600);
+    window.setContentSize(680, 600);
   });
   await expect.poll(() => page.evaluate(() => innerWidth)).toBe(680);
   const geometry = await workspaceGeometry(page);
@@ -540,7 +548,7 @@ test('streams four replies, queues a same-context command, and stops from the ra
 
   await send(page, '并行 快捷键');
   await expect(stop).toBeVisible();
-  await page.keyboard.press('Meta+.');
+  await page.keyboard.press('ControlOrMeta+.');
   await expect(stop).toHaveCount(0);
   await send(page, '并行 停止指令');
   await expect(stop).toBeVisible();
@@ -607,7 +615,7 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
 });
 
 test('fits all eight views with wide navigation and compact chat in both themes', async ({ launch }, info) => {
-  test.setTimeout(90_000);
+  test.setTimeout(process.platform === 'win32' ? 240_000 : 90_000);
   const { app, page } = await launch();
   await expect(composer(page)).toBeEnabled();
   await send(page, '帮我检查备份状态');
@@ -778,7 +786,7 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
     .getByRole('button', { name: '取消排队', exact: true }).click();
   await expect(timeline.locator('.owner').filter({ hasText: '窄窗验证长消息' })).toContainText('已停止');
 
-  await page.keyboard.press('Meta+k');
+  await page.keyboard.press('ControlOrMeta+k');
   await expect(featureNav(page)).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(menuTrigger(page)).toBeFocused();
@@ -836,14 +844,14 @@ test('clears both menu surfaces in the renderer, even when changing menus during
     await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
     await composer(page).fill('/');
     await expect(commands).toBeVisible();
-    await page.keyboard.press('Meta+k');
+    await page.keyboard.press('ControlOrMeta+k');
     await expect(commands).toHaveCount(0);
     await expect(featureNav(page)).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.locator('.command-menu, .feature-menu')).toHaveCount(0);
     await expect(composer(page)).toHaveValue('/');
     for (const mode of ['feature', 'command']) {
-      const open = () => mode === 'feature' ? page.keyboard.press('Meta+k')
+      const open = () => mode === 'feature' ? page.keyboard.press('ControlOrMeta+k')
         : page.getByRole('button', { name: '应用命令', exact: true }).evaluate((el) => (el as HTMLElement).click());
       const menu = page.locator('.' + mode + '-menu');
       await open();
@@ -878,7 +886,7 @@ test('opens the feature menu with click or Command+K and navigates with focus, s
   const back = page.getByRole('button', { name: '返回对话', exact: true });
   await expect(composer(page)).toBeEnabled();
   await expect(trigger).toHaveAttribute('aria-expanded', 'false');
-  await page.keyboard.press('Meta+k');
+  await page.keyboard.press('ControlOrMeta+k');
   await expect(nav(page, '对话')).toBeFocused();
   await expect(nav(page, '对话')).toHaveAttribute('aria-current', 'page');
   await expect(trigger).toHaveAttribute('aria-controls', await page.locator('.feature-menu').getAttribute('id') ?? '');
@@ -908,7 +916,7 @@ test('opens the feature menu with click or Command+K and navigates with focus, s
   await expect(featureNav(page)).toHaveCount(0);
 
   await openMenu(page);
-  await page.keyboard.press('Meta+,');
+  await page.keyboard.press('ControlOrMeta+,');
   await expect(featureNav(page)).toHaveCount(0);
   await expect(page.locator('.view-header').getByRole('heading', { name: '设置', exact: true })).toBeVisible();
   const appearance = page.getByRole('combobox', { name: '外观' });
@@ -925,13 +933,13 @@ test('opens the feature menu with click or Command+K and navigates with focus, s
   await page.keyboard.press('Space');
   await expect(page.locator('.view-header').getByRole('heading', { name: 'Claude Code', exact: true })).toBeVisible();
   await expect(featureNav(page)).toHaveCount(0);
-  await page.keyboard.press('Meta+k');
+  await page.keyboard.press('ControlOrMeta+k');
   await expect(nav(page, 'Claude Code')).toBeFocused();
-  await page.keyboard.press('Meta+k');
+  await page.keyboard.press('ControlOrMeta+k');
   await expect(featureNav(page)).toHaveCount(0);
   await expect(trigger).toBeFocused();
   await openMenu(page);
-  await page.keyboard.press('Meta+1');
+  await page.keyboard.press('ControlOrMeta+1');
   await expect(composer(page)).toBeEnabled();
   await expect(featureNav(page)).toHaveCount(0);
 });
@@ -939,7 +947,7 @@ test('opens the feature menu with click or Command+K and navigates with focus, s
 test('performs task, memory, transcript, and MCP actions', async ({ launch }) => {
   const { page } = await launch();
   await expect(composer(page)).toBeEnabled();
-  await page.keyboard.press('Meta+2');
+  await page.keyboard.press('ControlOrMeta+2');
   await expect(page.getByRole('heading', { name: '任务', exact: true })).toBeVisible();
   await expect(page.locator('.task-card').filter({ has: page.getByRole('heading', { name: '任务 #4', exact: true }) })
     .locator('.card-subtitle')).toHaveText('桌面 · 后台');
@@ -1030,10 +1038,11 @@ test('shows an automatic retry, recovers from backend exit and supports immediat
     return { phases, unsubscribe };
   });
   await send(page, '模拟连接中断');
-  await page.keyboard.press('Meta+8');
+  await page.keyboard.press('ControlOrMeta+8');
   await expect(page.getByText(/已断开 · [1-9]\d* 秒后重试/)).toBeVisible();
   await expect.poll(() => first.every((pid) => !running(pid))).toBe(true);
-  await expect(page.getByText('已连接', { exact: true })).toBeVisible();
+  // A slow initial repair may have advanced the exponential backoff several times.
+  await expect(page.getByText('已连接', { exact: true })).toBeVisible({ timeout: 35_000 });
   expect(await phases.evaluate(({ phases, unsubscribe }) => { unsubscribe(); return phases; })).toContain('exited');
   const second = [await readPid('backend'), await readPid('worker')];
   expect(second[0]).not.toBe(first[0]);
@@ -1053,7 +1062,7 @@ test('shows an automatic retry, recovers from backend exit and supports immediat
 test('shows every channel state, owner badge, runtime facts and diagnostics', async ({ launch }) => {
   const { page, data } = await launch();
   await expect(composer(page)).toBeEnabled();
-  await page.keyboard.press('Meta+7');
+  await page.keyboard.press('ControlOrMeta+7');
   await expect(page.getByRole('heading', { name: '通道', exact: true })).toBeVisible();
   const card = telegram(page);
   await expect(page.getByRole('article', { name: '桌面' }).getByText('始终开启')).toBeVisible();
@@ -1119,9 +1128,11 @@ test('shows every channel state, owner badge, runtime facts and diagnostics', as
   await card.getByRole('button', { name: '应用' }).click();
   await expect(card.getByRole('button', { name: '应用' })).toHaveCount(0);
   expect(await requests(data)).toEqual(Array.from({ length: 3 }, () => ({ method: 'channel_restart', name: 'telegram' })));
-  await page.keyboard.press('Meta+8');
+  await page.keyboard.press('ControlOrMeta+8');
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible();
-  await expect(page.getByRole('switch', { name: '登录时启动（在后台）' })).toBeDisabled();
+  const autoStart = page.getByRole('switch', { name: '登录时启动（在后台）' });
+  if (process.platform === 'win32') await expect(autoStart).toHaveCount(0);
+  else await expect(autoStart).toBeDisabled();
   const confirmQuit = page.getByRole('switch', { name: '退出时确认' });
   await expect(confirmQuit).toBeChecked();
   await confirmQuit.click();
@@ -1367,7 +1378,7 @@ test('offers editable task starters on an empty timeline and switches navigation
   await expect(sidebar.locator('.result-link')).toHaveCount(0);
   await page.getByRole('button', { name: '收起侧栏' }).click();
   await expect(sidebar).toHaveCount(0);
-  await page.keyboard.press('Meta+Backslash');
+  await page.keyboard.press('ControlOrMeta+Backslash');
   await expect(sidebar).toBeVisible();
   for (const [width, height] of [[1440, 900], [1080, 640], [1079, 640], [760, 540], [480, 540]]) {
     await resize(app, page, width, height);
@@ -1453,9 +1464,9 @@ test('preserves drafts with ten attachments across search, navigation and compac
   const firstFile = (await page.locator('.attachment-draft').first().boundingBox())!;
   const textInset = await composer(page).evaluate((node) => parseFloat(getComputedStyle(node).paddingLeft));
   expect(Math.abs(firstFile.x - draftBox.x - textInset)).toBeLessThanOrEqual(.5);
-  await page.keyboard.press('Meta+f');
+  await page.keyboard.press('ControlOrMeta+f');
   await expect(page.getByRole('textbox', { name: '搜索记录' })).toBeFocused();
-  await page.keyboard.press('Meta+2');
+  await page.keyboard.press('ControlOrMeta+2');
   await page.getByRole('button', { name: '新任务' }).click();
   await page.getByRole('button', { name: '后台任务' }).click();
   await expect(composer(page)).toHaveValue(draft);
@@ -1501,7 +1512,7 @@ test('jumps between the matching active task, pending approval and delivered res
   await expect(approvals(page)).toContainText('项目归档说明');
   await stopAll(page).click();
   await expect(rail(page).locator('.prompt-card')).toHaveCount(0);
-  await page.keyboard.press('Meta+4');
+  await page.keyboard.press('ControlOrMeta+4');
   await page.getByRole('region', { name: '最近任务结果' }).getByRole('button').first().click();
   await expect(page.locator('.message.notification-target')).toContainText('已完成本周备份检查');
   await expect(page.locator('.message.notification-target')).toBeInViewport();
@@ -1520,10 +1531,10 @@ test('paginates a long conversation and searches large task, session and source 
   await expect(message).toBeInViewport();
   await expect(page.getByRole('button', { name: '回到底部' })).toBeVisible();
   const offset = (await message.boundingBox())!.y;
-  await page.keyboard.press('Meta+4');
+  await page.keyboard.press('ControlOrMeta+4');
   await expect(page.getByLabel('记忆浏览')).toBeVisible();
   await resize(app, page, 760, 540);
-  await page.keyboard.press('Meta+1');
+  await page.keyboard.press('ControlOrMeta+1');
   await expect(message).toBeInViewport();
   expect(Math.abs((await message.boundingBox())!.y - offset)).toBeLessThanOrEqual(1);
   await resize(app, page, 1120, 760);
@@ -1551,19 +1562,19 @@ test('paginates a long conversation and searches large task, session and source 
   await cards.nth(1).locator('summary').click();
   await expect(cards.nth(1).locator('.markdown')).toContainText('LongIdentifier');
   expect((await workspaceGeometry(page)).overflowing).toEqual([]);
-  await page.keyboard.press('Meta+3');
+  await page.keyboard.press('ControlOrMeta+3');
   await expect(page.locator('.session-card')).toHaveCount(40);
   await page.getByLabel('搜索会话').fill('other-59');
   await expect(page.locator('.session-card')).toHaveCount(1);
   await page.locator('.session-card summary').click();
   await expect(page.getByRole('button', { name: '复制继续命令' })).toBeVisible();
   expect((await workspaceGeometry(page)).overflowing).toEqual([]);
-  await page.keyboard.press('Meta+4');
+  await page.keyboard.press('ControlOrMeta+4');
   await page.getByLabel('搜索记忆').fill('离线副本');
   await expect(page.getByLabel('选择记忆笔记')).toHaveValue('');
   await page.getByLabel('选择记忆笔记').selectOption('主题/备份.md');
   await expect(page.getByRole('heading', { name: '核对清单' })).toBeVisible();
-  await page.keyboard.press('Meta+5');
+  await page.keyboard.press('ControlOrMeta+5');
   const sources = page.getByLabel('选择记录来源');
   await expect(sources.locator('option')).toHaveCount(95);
   await sources.selectOption('cortana:task:189');
@@ -1581,7 +1592,7 @@ test('keeps server discovery and diagnostics accessible in compact layouts', asy
   const { app, page } = await launch({ scene: 'large' });
   await expect(composer(page)).toBeEnabled();
   await resize(app, page, 480, 540);
-  await page.keyboard.press('Meta+6');
+  await page.keyboard.press('ControlOrMeta+6');
   const servers = page.locator('.server-card');
   await expect(servers).toHaveCount(6);
   await page.getByRole('button', { name: '查看全部 20 台服务器' }).click();
@@ -1595,7 +1606,7 @@ test('keeps server discovery and diagnostics accessible in compact layouts', asy
   await page.getByRole('button', { name: '发现提示词' }).click();
   await expect(page.getByText('工作小结')).toBeVisible();
   expect((await workspaceGeometry(page)).overflowing).toEqual([]);
-  await page.keyboard.press('Meta+,');
+  await page.keyboard.press('ControlOrMeta+,');
   await expect(page.getByLabel('外观')).toBeInViewport();
   await expect(page.locator('.log-tail')).toBeHidden();
   await page.locator('.backend-log summary').click();
@@ -1670,7 +1681,7 @@ test('keeps the document opaque and separates the scrolled toolbar and floating 
     await expect(page.getByRole('button', { name: '回到底部' })).toBeVisible();
     await expectComposerAccessible(page);
 
-    await page.keyboard.press('Meta+2');
+    await page.keyboard.press('ControlOrMeta+2');
     const newTask = page.getByRole('button', { name: '新任务', exact: true });
     expect(await fillAlpha(newTask)).toBeLessThanOrEqual(.25);
     await expect(newTask).toHaveCSS('background-image', /gradient/);
@@ -1693,7 +1704,7 @@ test('keeps the document opaque and separates the scrolled toolbar and floating 
       await expect(toolbar).toHaveCSS('backdrop-filter', /blur/);
       expect(Math.abs((await toolbar.boundingBox())!.y - bar.y)).toBeLessThanOrEqual(.5);
     }
-    await page.keyboard.press('Meta+1');
+    await page.keyboard.press('ControlOrMeta+1');
     await setMedia('reduce', 'reduce');
     await expect(input).toHaveCSS('backdrop-filter', 'none');
     await expect(title).toHaveCSS('backdrop-filter', 'none');
@@ -1719,7 +1730,7 @@ test('keeps the document opaque and separates the scrolled toolbar and floating 
     await expect(input).toHaveCSS('backdrop-filter', 'none');
     await expect.poll(() => fillAlpha(bubble)).toBe(1);
     await expectComposerAccessible(page);
-    await page.keyboard.press('Meta+2');
+    await page.keyboard.press('ControlOrMeta+2');
     await expect.poll(() => fillAlpha(newTask)).toBe(1);
     await expect.poll(() => fillAlpha(segment, '::before')).toBe(1);
     await expect(newTask).not.toHaveCSS('background-image', /gradient/);
@@ -1764,8 +1775,8 @@ test('replies to a chosen bubble, preserves the draft and follows the reference 
   await expect(input).toHaveValue('明天再提醒我一次');
   await pick(257);
   await expect(draft).toContainText('本周阅读清单已整理');
-  await page.keyboard.press('Meta+2');
-  await page.keyboard.press('Meta+1');
+  await page.keyboard.press('ControlOrMeta+2');
+  await page.keyboard.press('ControlOrMeta+1');
   await expect(draft).toContainText('本周阅读清单已整理');
   await expect(input).toHaveValue('明天再提醒我一次');
   for (const [width, height] of [[1120, 760], [760, 540], [480, 540]]) {

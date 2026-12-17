@@ -166,6 +166,12 @@ it('reads the NUL-delimited login environment and ignores startup banners', asyn
   const shell = join(root, 'test-shell');
   const previous = process.env.SHELL;
   try {
+    if (process.platform === 'win32') {
+      const env = await backendEnvironment(true);
+      expect(env.HOME).toBe(process.env.HOME || process.env.USERPROFILE);
+      expect(env.PATH).toBe(process.env.PATH);
+      return;
+    }
     await writeFile(shell, [
       '#!/bin/sh',
       'printf "login banner\\n"',

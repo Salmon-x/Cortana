@@ -6,7 +6,10 @@ export interface LocalFile {
   fragment?: string;
 }
 
-const root = /(?:~|\/(?:Users|home|tmp|private|var|Volumes|Library|Applications|opt|etc))\//;
+const windowsPaths = typeof process === 'undefined' ? /\bWindows\b/i.test(navigator.userAgent) : process.platform === 'win32';
+const posixRoot = /(?:~|\/(?:Users|home|tmp|private|var|Volumes|Library|Applications|opt|etc))\//;
+const root = windowsPaths ? new RegExp('(?:[a-zA-Z]:[\\\\/]|' + posixRoot.source + ')') : posixRoot;
+const drive = /^[a-zA-Z]:[\\/](?![\\/])/;
 const fileUrl = /^file:\/\/(?:localhost)?(?=\/)/i;
 const unsafe = /[\0\r\n\\]/;
 const command = /[|`;<>]|&&|\$\(|\s--?\S|\s(?:~?\/|file:\/\/)/;
@@ -38,9 +41,17 @@ function decodeTarget(value: string): LocalFile | null {
   }
 }
 
-/** Explicit Markdown destinations may use any absolute POSIX path. */
+/** Accept local drive paths, local file URLs and absolute POSIX paths only. */
 export function localFileLink(value: string): LocalFile | null {
-  const file = decodeTarget(value.replace(fileUrl, ''));
+  const local = value.replace(fileUrl, '');
+  const address = windowsPaths ? local.replace(/^\/(?=[a-zA-Z]:\/)/, '') : local;
+  if (windowsPaths && drive.test(address)) {
+    const file = decodeTarget(address.replaceAll('\\', '/'));
+    if (!file || !drive.test(file.path) || file.path.slice(2).includes(':') ||
+        file.path.split('/').slice(1).some((part) => /^(?:con|nul|prn|aux|com\d|lpt\d)(?:\.|$)/i.test(part))) return null;
+    return file;
+  }
+  const file = decodeTarget(address);
   if (!file || !/^(?:~?\/)(?!\/)/.test(file.path)) return null;
   return file;
 }
@@ -67,7 +78,7 @@ export function relativeFileLink(value: string): LocalFile | null {
 export function plainLocalFiles(text: string) {
   const matches: (LocalFile & { start: number; end: number })[] = [];
   // Consume network addresses in one pass too, so a directory in a remote URL cannot become a local grant.
-  const prefix = new RegExp(String.raw`(?<![\w.%/~\\-])(?:file://(?:localhost)?/|${root.source})|//`, 'gi');
+  const prefix = new RegExp(String.raw`(?<![\w.%/~\\-])(?:file://(?:localhost)?/(?:[a-z]:/)?|${root.source})|//`, 'gi');
   const stop = /[\s,;!?'"\[\]{}<>`|\\，。；：！？、（）【】《》「」『』“”‘’]/;
   let match: RegExpExecArray | null;
   while ((match = prefix.exec(text))) {
@@ -77,7 +88,7 @@ export function plainLocalFiles(text: string) {
     let opening = 0;
     for (; end < text.length; end++) {
       const char = text[end];
-      if (stop.test(char) || (char === ':' && !/\d/.test(text[end + 1]))) break;
+      if ((stop.test(char) && !(char === '\\' && drive.test(match[0]))) || (char === ':' && !/\d/.test(text[end + 1]))) break;
       if (char === '(' && depth++ === 0) opening = end;
       if (char === ')' && depth-- === 0) break;
     }
@@ -128,7 +139,28 @@ export function fileMarkdown(text: string) {
     for (const match of plainLocalFiles(value)) paths.add(match.path);
   };
   marked.walkTokens(tokens, (token) => {
-    if (token.type === 'link' || token.type === 'image') link(token.href, token.type === 'image');
+    // Markdown parses the separator before .cortana as an escaped dot.
+    // Rejoin only drive paths, so the renderer and grants see the same text.
+    if (windowsPaths && (token.type === 'paragraph' || token.type === 'heading')) {
+      const row = token.tokens ?? [];
+      for (let i = 1; i < row.length; i++) {
+        const previous = row[i - 1];
+        const escape = row[i];
+        const next = row[i + 1];
+        if (previous.type === 'text' && !previous.tokens && escape.type === 'escape' &&
+            escape.raw === '\\.' && next?.type === 'text' && !next.tokens &&
+            /[a-zA-Z]:[\\/][^\s]*$/.test(previous.text)) {
+          previous.text += escape.raw + next.text;
+          previous.raw += escape.raw + next.raw;
+          row.splice(i--, 2);
+        }
+      }
+    }
+    if (token.type === 'link' || token.type === 'image') {
+      // Marked would otherwise turn backslashes into %5C after authorization.
+      if (windowsPaths && drive.test(token.href)) token.href = token.href.replaceAll('\\', '/');
+      link(token.href, token.type === 'image');
+    }
     else if (token.type === 'codespan' && !/[\r\n]/.test(token.raw)) {
       const file = inlineLocalFile(token.text);
       if (file) paths.add(file.path);
@@ -147,7 +179,7 @@ export function fileMarkdown(text: string) {
 
 /** Absolute and home-relative file references in a conversation or tool result. */
 export function extractLocalFilePaths(text: string): string[] {
-  return text.includes('/') || /%2f/i.test(text) ? [...fileMarkdown(text).paths] : [];
+  return text.includes('/') || text.includes(':\\') || /%2f/i.test(text) ? [...fileMarkdown(text).paths] : [];
 }
 
 /** Relative link and image destinations actually written in a Markdown document. */
