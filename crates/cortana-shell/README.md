@@ -1,8 +1,8 @@
 # cortana-shell
 
-Create `Shell` with a `ShellConfig` and an application-provided `Approver`, then register `Shell::tool()`. The settings supply the complete child environment, the default working directory and the default timeout. The crate depends only on `cortana-core` within the workspace.
+Create `Shell` with a `ShellConfig` and an application-provided `Approver`, then register `Shell::tool()`. The settings supply the complete child environment, the default working directory and the default timeout. On Windows, the tool uses the system Windows PowerShell 5.1 without a profile or interactive input. A Windows Job Object owns the process tree. The application asks before each command unless the owner explicitly allows it.
 
-The tool runs `/bin/zsh -f -c` with empty stdin in an existing absolute directory. The approver receives the validated command, working directory and timeout. It can allow execution with an audit basis, deny it with optional directions, or defer execution until the owner responds. An existing approval ID lets the caller reuse a pending request.
+On macOS, the tool runs `/bin/zsh -f -c` with empty stdin in an existing absolute directory. The approver receives the validated command, working directory and timeout. It can allow execution with an audit basis, deny it with optional directions, or defer execution until the owner responds. An existing approval ID lets the caller reuse a pending request.
 
 Each invocation has its own process group. Background processes in that group are cleaned up on exit, timeout or cancellation. The app defaults to 60 seconds and calls can request 1–600 seconds. Results include the exit code or signal, bounded stdout and stderr, and placeholders for binary streams. The `shell` audit event records the authorization basis, any automatic outcome and execution metadata. Command text stays out of the audit event.
 

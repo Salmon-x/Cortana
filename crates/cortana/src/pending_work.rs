@@ -1,9 +1,8 @@
 //! Foreground work saved across a graceful process exit.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufReader},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -175,6 +174,7 @@ impl PendingWorkStore {
                 } else {
                     write(&directory, &path, &pending)?;
                 }
+                #[cfg(unix)]
                 File::open(directory)?.sync_all()?;
             }
             Ok(result)
@@ -184,8 +184,7 @@ impl PendingWorkStore {
 }
 
 fn lock(directory: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .mode(0o600)
+    let file = cortana_platform::private_options()
         .create(true)
         .truncate(false)
         .write(true)
@@ -202,11 +201,7 @@ fn write(directory: &Path, path: &Path, pending: &PendingFile) -> io::Result<()>
         Err(error) => return Err(error),
     }
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .mode(0o600)
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
+        let mut file = cortana_platform::create_private(&temp)?;
         serde_json::to_writer(&mut file, pending)?;
         file.sync_all()?;
         fs::rename(&temp, path)

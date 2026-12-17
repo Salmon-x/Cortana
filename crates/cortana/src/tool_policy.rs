@@ -411,9 +411,15 @@ fn path_matches(path: &Path, target: &Path, descendants: bool) -> bool {
     if path == target || (descendants && path.starts_with(target)) {
         return true;
     }
+    #[cfg(windows)]
+    return if descendants {
+        crate::policy::under(path, target)
+    } else {
+        crate::policy::same(path, target)
+    };
     #[cfg(target_os = "macos")]
     return matches_filesystem_case(path, target, descendants);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     false
 }
 

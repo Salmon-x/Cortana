@@ -55,7 +55,7 @@ pub(crate) fn extension_window_transport(
     server: &ServerConfig,
     launchers_dir: &Path,
 ) -> io::Result<Option<Transport>> {
-    if !is_playwright_extension(server) {
+    if cfg!(windows) || !is_playwright_extension(server) {
         return Ok(None);
     }
     let mut transport = server.transport.clone();
@@ -128,13 +128,16 @@ const STDERR_TAIL: usize = 4_096;
 /// How long a failed start waits for the rest of the server's stderr.
 const STDERR_DRAIN: Duration = Duration::from_secs(1);
 /// How long a process group has between SIGTERM and SIGKILL.
+#[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(2);
 /// How often to check whether a process group has exited.
+#[cfg(unix)]
 const POLL: Duration = Duration::from_millis(100);
 
 /// A running stdio server: the MCP client session plus the process group it leads.
 pub(crate) struct StdioProcess {
     // Declared first so it drops, and kills the group, while the leader is still unreaped.
+    #[cfg(unix)]
     group: Group,
     peer: Peer<RoleClient>,
     service: Mutex<Option<RunningService<RoleClient, Watcher>>>,
@@ -167,11 +170,14 @@ impl StdioProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
             .kill_on_drop(true);
         if let Some(cwd) = cwd {
             child.current_dir(cwd);
         }
+        #[cfg(unix)]
+        child.process_group(0);
+        #[cfg(windows)]
+        let child = cortana_platform::job(child);
         let (child, stderr) = TokioChildProcess::builder(child)
             .stderr(Stdio::piped())
             .spawn()
@@ -179,6 +185,7 @@ impl StdioProcess {
                 ConnectError::new(format!("cannot start {}: {error}", command.display()))
             })?;
         // `process_group(0)` makes the leader's pid the group id.
+        #[cfg(unix)]
         let group = Group(Mutex::new(child.id()));
         let tail = Arc::<Mutex<String>>::default();
         let reader = stderr
@@ -190,6 +197,7 @@ impl StdioProcess {
                     .set_response_cache_config(ClientCacheConfig::disabled())
                     .await;
                 Ok(Self {
+                    #[cfg(unix)]
                     group,
                     peer: service.peer().clone(),
                     service: Mutex::new(Some(service)),
@@ -197,6 +205,7 @@ impl StdioProcess {
                 })
             }
             Err(error) => {
+                #[cfg(unix)]
                 drop(group);
                 if let Some(reader) = reader {
                     let _ = time::timeout(STDERR_DRAIN, reader).await;
@@ -228,8 +237,10 @@ impl StdioProcess {
         if let Some(mut service) = service {
             let _ = service.close_with_timeout(grace).await;
         }
+        #[cfg(unix)]
         if let Some(pgid) = self.group.take() {
             // Keep the kill-on-drop fallback while graceful termination is in progress.
+            #[cfg(unix)]
             let group = Group(Mutex::new(Some(pgid)));
             terminate_group(pgid).await;
             group.take();
@@ -286,14 +297,17 @@ fn push_tail(tail: &mut String, text: &str) {
 
 /// The process group a server leads. Dropping it before [`Group::take`] kills the group, so a
 /// cancelled start or a dropped connection leaves no orphaned grandchildren.
+#[cfg(unix)]
 struct Group(Mutex<Option<u32>>);
 
+#[cfg(unix)]
 impl Group {
     fn take(&self) -> Option<u32> {
         self.0.lock().unwrap().take()
     }
 }
 
+#[cfg(unix)]
 impl Drop for Group {
     fn drop(&mut self) {
         let Some(pgid) = self.take() else {
@@ -309,6 +323,7 @@ impl Drop for Group {
 }
 
 /// Sends SIGTERM to the group, waits up to [`TERM_GRACE`] for it to empty, then SIGKILL.
+#[cfg(unix)]
 async fn terminate_group(pgid: u32) {
     if !signal(pgid, "TERM").await {
         return;
@@ -325,6 +340,7 @@ async fn terminate_group(pgid: u32) {
 
 /// Sends `signal` to every process in the group. False when the group is gone or `kill`
 /// failed; signal `0` only checks that the group exists.
+#[cfg(unix)]
 async fn signal(pgid: u32, signal: &str) -> bool {
     Command::from(kill(pgid, signal))
         .status()
@@ -333,6 +349,7 @@ async fn signal(pgid: u32, signal: &str) -> bool {
 }
 
 /// `kill -s <signal> -- -<pgid>`. Shelling out avoids a libc dependency for one call.
+#[cfg(unix)]
 fn kill(pgid: u32, signal: &str) -> std::process::Command {
     let mut kill = std::process::Command::new("kill");
     kill.args(["-s", signal, "--", &format!("-{pgid}")])

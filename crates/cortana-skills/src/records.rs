@@ -6,9 +6,11 @@ use std::{
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+#[cfg(unix)]
+use cap_std::fs::{DirBuilderExt, OpenOptionsExt};
 use cap_std::{
     ambient_authority,
-    fs::{Dir, DirBuilder, DirBuilderExt, OpenOptions, OpenOptionsExt},
+    fs::{Dir, DirBuilder, OpenOptions},
 };
 use cortana_core::BoxError;
 use serde::{Deserialize, Serialize};
@@ -32,12 +34,17 @@ pub(crate) struct Store {
 pub(crate) struct Stage {
     pub(crate) dir: Dir,
     pub(crate) path: PathBuf,
-    parent: Dir,
-    name: String,
     _lease: DirectoryLock,
+    // Windows requires the directory and its lease to close before removal.
+    _cleanup: StageCleanup,
 }
 
-impl Drop for Stage {
+struct StageCleanup {
+    parent: Dir,
+    name: String,
+}
+
+impl Drop for StageCleanup {
     fn drop(&mut self) {
         let _ = self.parent.remove_dir_all(&self.name);
     }
@@ -68,7 +75,7 @@ impl Store {
         fs::create_dir_all(records_dir)?;
         fs::create_dir_all(dir)?;
         let root = open_dir(&std::path::absolute(dir)?)?;
-        match root.create_dir_with(STAGING, DirBuilder::new().mode(0o700)) {
+        match root.create_dir_with(STAGING, &private_dir_builder()) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error.into()),
@@ -82,7 +89,7 @@ impl Store {
 
     fn clean_stages(root: &Dir) -> io::Result<()> {
         let parent = root.open_dir_nofollow(STAGING)?;
-        let _lock = lock(&parent)?;
+        let _lock = staging_lock(root, &parent)?;
         for entry in parent.entries()? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -94,13 +101,18 @@ impl Store {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let lease = dir.into_std_file();
+            let lease = lock_file(&dir)?;
             match lease.try_lock() {
-                Ok(()) => match parent.remove_dir_all(&name) {
-                    Ok(()) => (),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                    Err(error) => return Err(error),
-                },
+                Ok(()) => {
+                    drop(dir);
+                    #[cfg(windows)]
+                    drop(lease);
+                    match parent.remove_dir_all(&name) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(error),
+                    }
+                }
                 Err(TryLockError::WouldBlock) => (),
                 Err(TryLockError::Error(error)) => return Err(error),
             }
@@ -109,10 +121,11 @@ impl Store {
     }
 
     pub(crate) fn stage(&self) -> io::Result<Stage> {
-        let parent = self.root()?.open_dir_nofollow(STAGING)?;
-        let _lock = lock(&parent)?;
+        let root = self.root()?;
+        let parent = root.open_dir_nofollow(STAGING)?;
+        let _lock = staging_lock(&root, &parent)?;
         let name = random_name();
-        parent.create_dir_with(&name, DirBuilder::new().mode(0o700))?;
+        parent.create_dir_with(&name, &private_dir_builder())?;
         let opened = parent.open_dir_nofollow(&name).and_then(|dir| {
             let lease = lock(&dir)?;
             Ok((dir, lease))
@@ -127,9 +140,8 @@ impl Store {
         Ok(Stage {
             dir,
             path: self.path.join(STAGING).join(&name),
-            parent,
-            name,
             _lease: lease,
+            _cleanup: StageCleanup { parent, name },
         })
     }
 
@@ -156,11 +168,10 @@ impl Store {
         name.push(".lock");
         let file = self.records_dir()?.open_with(
             name,
-            OpenOptions::new()
+            private_options()
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .mode(0o600)
                 .follow(FollowSymlinks::No)
                 .nonblock(true),
         )?;
@@ -201,10 +212,7 @@ impl Store {
     fn prepare_records(&self, skills: Vec<SkillRecord>) -> Result<PendingRecords, BoxError> {
         let dir = self.records_dir()?;
         let name = format!(".skills-{}.tmp", random_name());
-        let mut file = dir.open_with(
-            &name,
-            OpenOptions::new().write(true).create_new(true).mode(0o600),
-        )?;
+        let mut file = dir.open_with(&name, private_options().write(true).create_new(true))?;
         let pending = PendingRecords { dir, name };
         serde_json::to_writer(
             &mut file,
@@ -286,7 +294,7 @@ impl Store {
             return Err("skill 暂存内容在检查期间发生变化，请重新安装".into());
         }
         let root = self.root()?;
-        let _lock = lock(&root.open_dir_nofollow(STAGING)?)?;
+        let _lock = staging_lock(&root, &root.open_dir_nofollow(STAGING)?)?;
         let _records = self.records_lock()?;
         let mut records = self.load()?;
         match records.binary_search_by(|other| other.name.cmp(&record.name)) {
@@ -314,7 +322,7 @@ impl Store {
 
     pub(crate) fn enable(&self, name: &str) -> Result<EnableResult, BoxError> {
         let root = self.root()?;
-        let _lock = lock(&root.open_dir_nofollow(STAGING)?)?;
+        let _lock = staging_lock(&root, &root.open_dir_nofollow(STAGING)?)?;
         let _records = self.records_lock()?;
         let mut records = self.load()?;
         let Some(record) = records.iter_mut().find(|record| record.name == name) else {
@@ -335,7 +343,7 @@ impl Store {
     pub(crate) fn remove(&self, name: &str) -> Result<bool, BoxError> {
         let stage = self.stage()?;
         let root = self.root()?;
-        let _lock = lock(&root.open_dir_nofollow(STAGING)?)?;
+        let _lock = staging_lock(&root, &root.open_dir_nofollow(STAGING)?)?;
         let _records = self.records_lock()?;
         let mut records = self.load()?;
         let Some(index) = records.iter().position(|record| record.name == name) else {
@@ -370,8 +378,54 @@ impl Drop for DirectoryLock {
     }
 }
 
+fn private_dir_builder() -> DirBuilder {
+    #[cfg(unix)]
+    {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(windows)]
+    DirBuilder::new()
+}
+
+fn private_options() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.mode(0o600);
+        opts
+    }
+    #[cfg(windows)]
+    OpenOptions::new()
+}
+
+fn lock_file(dir: &Dir) -> io::Result<File> {
+    #[cfg(unix)]
+    return Ok(dir.try_clone()?.into_std_file());
+    #[cfg(windows)]
+    {
+        let file = dir.open_with(
+            ".lease",
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .follow(FollowSymlinks::No),
+        )?;
+        Ok(file.into_std())
+    }
+}
+
+fn staging_lock(_root: &Dir, _staging: &Dir) -> io::Result<DirectoryLock> {
+    #[cfg(unix)]
+    return lock(_staging);
+    #[cfg(windows)]
+    lock(_root)
+}
+
 fn lock(dir: &Dir) -> io::Result<DirectoryLock> {
-    let file = dir.try_clone()?.into_std_file();
+    let file = lock_file(dir)?;
     file.lock()?;
     Ok(DirectoryLock(file))
 }

@@ -441,6 +441,7 @@ fn pending_document(temp: &Temp) -> Value {
 
 #[tokio::test]
 async fn desktop_eof_checkpoints_databases_and_preserves_a_continuation_across_two_restarts() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     let temp = Temp::new();
@@ -480,6 +481,7 @@ async fn desktop_eof_checkpoints_databases_and_preserves_a_continuation_across_t
             saved["kind"],
             json!({"type":"continue", "interrupted_tool":false})
         );
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&pending_path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -1546,7 +1548,11 @@ async fn model_failure_closes_the_desktop_step_before_the_turn() {
 async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() {
     let temp = Temp::new();
     let script = Script::new([
-        shell_call("printf 'desktop shell ok '; printf '%08010d' 0"),
+        shell_call(if cfg!(windows) {
+            "[Console]::Write('desktop shell ok ' + ('0' * 8010))"
+        } else {
+            "printf 'desktop shell ok '; printf '%08010d' 0"
+        }),
         Step::Reply("Allowed"),
         shell_call("touch should-not-exist"),
         Step::Reply("Denied"),
@@ -2896,7 +2902,11 @@ async fn desktop_waits_for_a_legacy_poller_and_takes_its_place() {
     );
     let lock = OpenOptions::new()
         .write(true)
-        .open(temp.0.join("telegram.lock"))
+        .open(temp.0.join(if cfg!(windows) {
+            "telegram.lock.guard"
+        } else {
+            "telegram.lock"
+        }))
         .unwrap();
     lock.try_lock().unwrap();
     drop(lock);
@@ -2941,7 +2951,11 @@ async fn sustained_poll_conflicts_release_the_lease_until_explicit_retry() {
     );
     let lock = OpenOptions::new()
         .write(true)
-        .open(temp.0.join("telegram.lock"))
+        .open(temp.0.join(if cfg!(windows) {
+            "telegram.lock.guard"
+        } else {
+            "telegram.lock"
+        }))
         .unwrap();
     lock.try_lock().unwrap();
     drop(lock);
@@ -2995,7 +3009,11 @@ async fn shutdown_signal_drains_active_messages_before_releasing_the_lease() {
     assert!(!gui.server.outbox.accepts(&format!("telegram:{USER}")));
     let lock = OpenOptions::new()
         .write(true)
-        .open(temp.0.join("telegram.lock"))
+        .open(temp.0.join(if cfg!(windows) {
+            "telegram.lock.guard"
+        } else {
+            "telegram.lock"
+        }))
         .unwrap();
     assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
     release.notify_one();
@@ -3961,8 +3979,10 @@ async fn deferred_task_approval_and_concurrent_tasks_do_not_cross_steps() {
     gui.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn task_claude_code_streams_redacted_substeps_and_approval_wait() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let temp = Temp::new();
@@ -4349,7 +4369,9 @@ async fn lark_reply_displays_exact_text_requires_approval_and_rechecks_the_chat_
     let archive = cortana_channel_lark::LarkArchive::open(temp.0.join("lark"))
         .await
         .unwrap();
-    time::timeout(Duration::from_secs(5), async {
+    // Git for Windows spawns an additional process per offline CLI call.
+    let startup_secs = if cfg!(windows) { 20 } else { 5 };
+    time::timeout(Duration::from_secs(startup_secs), async {
         for (id, _, _) in items {
             while archive.show_context(id, 0, 0).await.unwrap().is_none() {
                 time::sleep(Duration::from_millis(10)).await;

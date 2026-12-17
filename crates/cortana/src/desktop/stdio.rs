@@ -1,19 +1,25 @@
 use std::{
-    fs::File,
-    io::{self, Read as _},
-    os::{
-        fd::AsFd,
-        unix::{fs::FileTypeExt, net},
-    },
+    io::{self, Read},
     pin::Pin,
 };
 
 use cortana_core::BoxError;
 use serde_json::json;
+#[cfg(unix)]
+use std::{
+    fs::File,
+    os::{
+        fd::AsFd,
+        unix::{fs::FileTypeExt, net},
+    },
+};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{UnixStream, unix::pipe},
     runtime::Handle,
+};
+#[cfg(unix)]
+use tokio::{
+    net::{UnixStream, unix::pipe},
     signal::unix::{Signal, SignalKind, signal},
 };
 
@@ -28,6 +34,9 @@ pub(crate) struct Stdout {
 impl Stdout {
     pub(crate) fn open() -> Self {
         Self {
+            #[cfg(windows)]
+            writer: Box::pin(tokio::io::stdout()),
+            #[cfg(unix)]
             writer: stdout_pipe().unwrap_or_else(|_| Box::pin(tokio::io::stdout())),
             ready: false,
         }
@@ -39,6 +48,7 @@ impl Stdout {
     }
 }
 
+#[cfg(unix)]
 fn stdout_pipe() -> io::Result<Writer> {
     let file = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let kind = file.metadata()?.file_type();
@@ -56,20 +66,27 @@ pub(crate) struct Stdin {
 
 impl Stdin {
     pub(crate) fn open() -> io::Result<Self> {
-        let signals = Signals {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-        };
-        let file = File::from(io::stdin().as_fd().try_clone_to_owned()?);
-        let kind = file.metadata()?.file_type();
-        let reader: Pin<Box<dyn AsyncRead + Send>> = if kind.is_socket() {
-            Box::pin(socket(file)?)
-        } else if kind.is_fifo() {
-            Box::pin(pipe::Receiver::from_file(file)?)
-        } else {
-            // A terminal or special file may not register with the async I/O driver.
-            // A blocked read on this thread doesn't keep the runtime alive on shutdown.
-            Box::pin(blocking_input(file)?)
+        #[cfg(windows)]
+        let (signals, reader): (Signals, Pin<Box<dyn AsyncRead + Send>>) =
+            (Signals, Box::pin(blocking_input(io::stdin())?));
+        #[cfg(unix)]
+        let (signals, reader) = {
+            let signals = Signals {
+                interrupt: signal(SignalKind::interrupt())?,
+                terminate: signal(SignalKind::terminate())?,
+            };
+            let file = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+            let kind = file.metadata()?.file_type();
+            let reader: Pin<Box<dyn AsyncRead + Send>> = if kind.is_socket() {
+                Box::pin(socket(file)?)
+            } else if kind.is_fifo() {
+                Box::pin(pipe::Receiver::from_file(file)?)
+            } else {
+                // A terminal or special file may not register with the async I/O driver.
+                // A blocked read on this thread doesn't keep the runtime alive on shutdown.
+                Box::pin(blocking_input(file)?)
+            };
+            (signals, reader)
         };
         Ok(Self {
             reader: BufReader::new(reader),
@@ -105,11 +122,26 @@ impl Stdin {
     }
 }
 
+#[cfg(windows)]
+struct Signals;
+
+#[cfg(windows)]
+impl Signals {
+    async fn wait(&mut self) {
+        // GUI parents close stdin to request shutdown. No console is required.
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(unix)]
 struct Signals {
     interrupt: Signal,
     terminate: Signal,
 }
 
+#[cfg(unix)]
 impl Signals {
     async fn wait(&mut self) {
         tokio::select! {
@@ -119,6 +151,7 @@ impl Signals {
     }
 }
 
+#[cfg(unix)]
 fn socket(file: File) -> io::Result<UnixStream> {
     // Node's child_process pipes on Unix are socket pairs.
     let stream = net::UnixStream::from(std::os::fd::OwnedFd::from(file));
@@ -126,7 +159,7 @@ fn socket(file: File) -> io::Result<UnixStream> {
     UnixStream::from_std(stream)
 }
 
-fn blocking_input(mut file: File) -> io::Result<tokio::io::DuplexStream> {
+fn blocking_input(mut file: impl Read + Send + 'static) -> io::Result<tokio::io::DuplexStream> {
     let (reader, mut writer) = tokio::io::duplex(8192);
     let handle = Handle::current();
     std::thread::Builder::new()

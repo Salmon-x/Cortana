@@ -8769,6 +8769,16 @@ async fn external_phase_legacy_and_cli_wording_never_exposes_topic_jargon() {
         .truncate(true)
         .open(&lease_path)
         .unwrap();
+    #[cfg(windows)]
+    let lease_guard = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(temp_cli.0.join("telegram.lock.guard"))
+        .unwrap();
+    #[cfg(windows)]
+    lease_guard.try_lock().unwrap();
+    #[cfg(unix)]
     cli_lock.try_lock().unwrap();
     std::io::Write::write_all(
         &mut &cli_lock,
@@ -10328,6 +10338,16 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
         .await,
     );
 
+    fn touch(path: &std::path::Path) -> String {
+        if cfg!(windows) {
+            format!(
+                "[IO.File]::WriteAllText('{}', '')",
+                path.display().to_string().replace('\'', "''")
+            )
+        } else {
+            format!("touch {}", path.display())
+        }
+    }
     let marker_shell = temp.0.join("home").join("r5_b1_shell.marker");
     let marker_valid = temp.0.join("home").join("r5_b1_valid.marker");
     let marker_file = temp.0.join("home").join("r5_b1_write.txt");
@@ -10373,7 +10393,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
                             id: "call-r5-shell".into(),
                             name: "shell".into(),
                             arguments: json!({
-                                "command": format!("touch {}", self.marker_shell.display())
+                                "command": touch(&self.marker_shell)
                             }),
                         }],
                         ..Default::default()
@@ -10420,7 +10440,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
                             id: "call-r5-valid".into(),
                             name: "shell".into(),
                             arguments: json!({
-                                "command": format!("touch {}", self.marker_valid.display())
+                                "command": touch(&self.marker_valid)
                             }),
                         }],
                         ..Default::default()
@@ -10603,7 +10623,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
         !marker_shell.exists(),
         "mid-close demotion MUST prevent shell command execution"
     );
-    let shell_cmd_revoked = format!("touch {}", marker_shell.display());
+    let shell_cmd_revoked = touch(&marker_shell);
     let shell_line_revoked = CommandLine::parse(&shell_cmd_revoked);
     assert!(
         !h.server.app.approvals.shell_allowed(
@@ -11078,7 +11098,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
         marker_valid.exists(),
         "valid approval MUST still execute after close()"
     );
-    let shell_cmd_valid = format!("touch {}", marker_valid.display());
+    let shell_cmd_valid = touch(&marker_valid);
     let shell_line_valid = CommandLine::parse(&shell_cmd_valid);
     assert!(
         h.server.app.approvals.shell_allowed(

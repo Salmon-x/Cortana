@@ -178,6 +178,11 @@ fn shell_topic_cards_describe_the_grant_before_the_full_command() {
         };
         let scope = ShellTopicScope::for_command(&dir.0, &CommandLine::parse(command)).unwrap();
         let body = card(Format::Plain, &chat, &request, "确认", Some(&scope)).unwrap();
+        let expected = if cfg!(windows) {
+            format!("中的命令 {command}")
+        } else {
+            expected.to_owned()
+        };
         assert!(body.ends_with(&format!("{expected}\n{command}")));
     }
     let options = ApprovalOptions::Topic;

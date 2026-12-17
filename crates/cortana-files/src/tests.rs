@@ -1,12 +1,15 @@
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{
-    fs::{self, File, Permissions},
+    fs::{self, File},
     io::Write,
-    os::unix::fs::{PermissionsExt, symlink},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use cortana_core::{EntryKind, InMemoryTapeStore, ToolCall};
+#[cfg(unix)]
+use std::fs::Permissions;
 use tokio::{sync::Notify, time::timeout};
 
 use super::*;
@@ -23,7 +26,9 @@ impl Temp {
         let path =
             std::env::temp_dir().join(format!("cortana-files-{}-{next}", std::process::id()));
         fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        #[cfg(unix)]
+        let path = path.canonicalize().unwrap();
+        Self(path)
     }
 
     fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
@@ -380,6 +385,7 @@ async fn distinguishes_binary_content_from_invalid_text_after_the_probe() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn lists_sorted_entries_without_following_links_and_clamps_directory_pages() {
     let test = Fixture::new();
@@ -424,12 +430,14 @@ async fn lists_sorted_entries_without_following_links_and_clamps_directory_pages
     assert!(page.ends_with("[Continue with offset=201.]"));
 }
 
+#[cfg(unix)]
 fn fifo(path: &Path) {
     let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: c_path is terminated and lives through the call.
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn rejects_fifos_without_blocking_read_write_or_edit() {
     let mut test = Fixture::new();
@@ -513,6 +521,7 @@ async fn validates_schema_parameters_and_paths_before_approval_or_audit() {
     assert!(!path.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn writes_through_existing_links_and_preserves_permissions() {
     let mut test = Fixture::new();
@@ -522,6 +531,7 @@ async fn writes_through_existing_links_and_preserves_permissions() {
     let result = test.write(&path, "你好\nworld\n").await.unwrap();
     assert!(result.ends_with("Created 13 bytes, 2 lines."));
     assert_eq!(fs::read_to_string(&path).unwrap(), "你好\nworld\n");
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         fs::metadata(&baseline).unwrap().permissions().mode() & 0o777
@@ -533,6 +543,7 @@ async fn writes_through_existing_links_and_preserves_permissions() {
     assert!(result.ends_with("Overwrote 7 bytes, 1 lines."));
     assert_eq!(fs::read_to_string(&path).unwrap(), "changed");
     assert_eq!(fs::read_link(&link).unwrap(), path);
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o640
@@ -541,6 +552,7 @@ async fn writes_through_existing_links_and_preserves_permissions() {
     assert!(test.owner.asked.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn refuses_to_replace_directories_or_dangling_links_and_removes_failed_temps() {
     let mut test = Fixture::new();
@@ -555,7 +567,7 @@ async fn refuses_to_replace_directories_or_dangling_links_and_removes_failed_tem
     assert_eq!(fs::read_link(dangling).unwrap(), missing);
     assert!(!missing.exists());
     assert!(dir.is_dir());
-    assert!(disk::replace(&dir, b"no", Some(0o600)).is_err());
+    assert!(disk::replace(&dir, b"no", None, true).is_err());
     assert_eq!(fs::read_dir(&test.dir.0).unwrap().count(), 2);
 }
 
@@ -568,6 +580,7 @@ async fn edits_unique_and_all_matches_and_audits_without_text() {
         ..Default::default()
     });
     let path = test.dir.write("note", "短语 and 短语\nunique");
+    #[cfg(unix)]
     fs::set_permissions(&path, Permissions::from_mode(0o741)).unwrap();
     test.edit(&path, "unique", "new text", false).await.unwrap();
     let result = test.edit(&path, "短语", "句子", true).await.unwrap();
@@ -576,6 +589,7 @@ async fn edits_unique_and_all_matches_and_audits_without_text() {
         fs::read_to_string(&path).unwrap(),
         "句子 and 句子\nnew text"
     );
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o741
@@ -679,6 +693,7 @@ async fn concurrent_edits_from_one_handle_do_not_lose_changes() {
     assert_eq!(fs::read_to_string(path).unwrap(), "A B");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn denial_hides_edit_existence_and_match_results_and_prevents_parent_creation() {
     let test = Fixture::new();
@@ -748,6 +763,7 @@ impl Approver for Gate {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn refuses_a_link_that_changed_while_awaiting_approval() {
     let test = Fixture::new();
@@ -945,6 +961,7 @@ async fn deferred_image_read_records_the_image_for_its_approval() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn deferred_mutation_rechecks_symlinks_and_reports_an_execution_error() {
     let test = Fixture::new();

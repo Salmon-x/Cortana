@@ -1,5 +1,12 @@
 use super::*;
 
+fn fixture_shell() -> &'static std::path::Path {
+    #[cfg(windows)]
+    return crate::test_support::fixture::shell();
+    #[cfg(unix)]
+    std::path::Path::new("/bin/sh")
+}
+
 async fn answer(gui: &mut Gui, prompt: &Value, button: &str) {
     gui.result(
         "answer",
@@ -49,6 +56,7 @@ fn file_ask_rules(temp: &Temp, paths: &[std::path::PathBuf]) {
     .unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn auto_shell_continues_independent_tools_and_injects_mid_turn_output() {
     let temp = Temp::new();
@@ -178,7 +186,11 @@ async fn auto_shell_continues_independent_tools_and_injects_mid_turn_output() {
 #[tokio::test]
 async fn post_turn_allow_reuses_a_single_card_and_follows_up_in_the_original_topic() {
     let temp = Temp::new();
-    let command = "printf approved >> only-once; printf 'the file is ready'";
+    let command = if cfg!(windows) {
+        "[IO.File]::AppendAllText((Join-Path $PWD 'only-once'),'approved'); [Console]::Write('the file is ready')"
+    } else {
+        "printf approved >> only-once; printf 'the file is ready'"
+    };
     let script = Script::new([
         Step::Reply("First topic ready."),
         Step::Calls(vec![
@@ -312,7 +324,11 @@ async fn approval_arriving_during_the_final_step_is_forwarded_after_the_turn() {
     let temp = Temp::new();
     let gate = Arc::new(Notify::new());
     let script = Script::new([
-        shell_call("printf approved-on-final-step; :"),
+        shell_call(if cfg!(windows) {
+            "[Console]::Write('approved-on-final-step')"
+        } else {
+            "printf approved-on-final-step; :"
+        }),
         Step::Stream(gate.clone(), "Still working on the status reply."),
         Step::Reply("Approval result received."),
     ]);
@@ -598,7 +614,11 @@ async fn auto_task_card_survives_completion_and_delivers_to_its_conversation() {
     let temp = Temp::new();
     add_background_task(&temp);
     let script = Script::new([
-        shell_call("printf confirmed-task-output; :"),
+        shell_call(if cfg!(windows) {
+            "[Console]::Write('confirmed-task-output')"
+        } else {
+            "printf confirmed-task-output; :"
+        }),
         Step::Reply("The background check is pending approval."),
         Step::Reply("The approved background check completed."),
     ]);
@@ -650,7 +670,11 @@ async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
     let second = work.0.join("second.txt");
     let nested = work.0.join("nested/draft.txt");
     let secret = work.0.join(".env");
-    let command = "printf approved >> marker";
+    let command = if cfg!(windows) {
+        "[IO.File]::AppendAllText((Join-Path $PWD 'marker'),'approved')"
+    } else {
+        "printf approved >> marker"
+    };
     let writes = |path: &std::path::Path| {
         Step::Calls(vec![call(
             "file_write",
@@ -669,12 +693,11 @@ async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
     let (mut gui, _) = Gui::start(&temp, script, true).await;
     gui.send("topic-fixture", "Prepare the local files").await;
     let shell = gui.event("prompt").await;
-    assert!(
-        shell["html"]
-            .as_str()
-            .unwrap()
-            .contains("中的命令 printf approved")
-    );
+    assert!(shell["html"].as_str().unwrap().contains(if cfg!(windows) {
+        "中的命令 [IO.File]"
+    } else {
+        "中的命令 printf approved"
+    }));
     assert_eq!(shell["buttons"][0][1]["data"], "session");
     assert_eq!(shell["buttons"][0][1]["label"], "暂时允许");
     assert!(!shell["html"].as_str().unwrap().contains("话题"));
@@ -725,6 +748,7 @@ async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
     gui.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn deferred_script_topic_grants_match_the_digest_on_every_call() {
     let temp = Temp::new();
@@ -936,12 +960,20 @@ async fn new_owner_input_flushes_a_batch_and_explicit_stop_discards_an_idle_batc
         gui.send("before", "Prepare two drafts").await;
         let first = gui
             .find(|frame| {
-                frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("/first")
+                frame["event"] == "prompt"
+                    && frame["html"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{}first", std::path::MAIN_SEPARATOR))
             })
             .await;
         let second = gui
             .find(|frame| {
-                frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("/second")
+                frame["event"] == "prompt"
+                    && frame["html"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{}second", std::path::MAIN_SEPARATOR))
             })
             .await;
         assert_eq!(
@@ -1146,6 +1178,7 @@ async fn desktop_browser_uses_owner_intent_for_form_steps_and_asks_before_broade
     let temp = Temp::new();
     let server = temp.0.join("browser-fixture.sh");
     fs::write(&server, r#"
+export PATH=/usr/bin:$PATH
 reply() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -1172,8 +1205,8 @@ done
     fs::write(
         temp.0.join("config.toml"),
         format!(
-            "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n[mcp.servers.edge]\ncommand = '/bin/sh'\nargs = [{}]\nsites = true\n",
-            json!(server),
+            "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n[mcp.servers.edge]\ncommand = {}\nargs = [{}]\nsites = true\n",
+            json!(fixture_shell()), json!(server),
         ),
     ).unwrap();
 
@@ -1551,6 +1584,7 @@ async fn desktop_background_task_deferred_approval_cleans_up_tabs_on_follow_up_a
             &server,
             format!(
                 r####"
+export PATH=/usr/bin:$PATH
 log={log}
 state={state}
 release={release}
@@ -1604,8 +1638,8 @@ done
         fs::write(
             temp.0.join("config.toml"),
             format!(
-                "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n[mcp.servers.edge]\ncommand = '/bin/sh'\nargs = [{}]\nsites = true\n",
-                json!(server),
+                "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n[mcp.servers.edge]\ncommand = {}\nargs = [{}]\nsites = true\n",
+                json!(fixture_shell()), json!(server),
             ),
         )
         .unwrap();
@@ -1718,11 +1752,13 @@ done
 
 // Let the task start, but hold its first model step until the owner's
 // follow-up has been recorded in the same desktop conversation.
+#[cfg(unix)]
 struct ClaudeTask {
     cwd: std::path::PathBuf,
     release: Arc<Notify>,
 }
 
+#[cfg(unix)]
 #[async_trait]
 impl Model for ClaudeTask {
     async fn complete(
@@ -1757,9 +1793,11 @@ impl Model for ClaudeTask {
     }
 }
 
+#[cfg(unix)]
 const CLAUDE_GOAL: &str =
     "请在 platform-api 离线开发，可以读取和修改 apps/models/models.py，不要联网。";
 
+#[cfg(unix)]
 fn claude_models_edit(temp: &Temp) -> Value {
     let file = temp.0.join("platform-api/apps/models/models.py");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1767,6 +1805,7 @@ fn claude_models_edit(temp: &Temp) -> Value {
     json!({"file_path":file,"old_string":"size = 1","new_string":"size = 2"})
 }
 
+#[cfg(unix)]
 async fn start_claude_task(
     temp: &Temp,
     permissions: &[(&str, Value)],
@@ -1774,6 +1813,7 @@ async fn start_claude_task(
     fast: Arc<Script>,
     review: Arc<Script>,
 ) -> Gui {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let cwd = temp.0.join("scratch");
     fs::create_dir(&cwd).unwrap();
@@ -1844,6 +1884,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"screening-test"}'
     gui
 }
 
+#[cfg(unix)]
 async fn claude_replies(mut gui: Gui, temp: &Temp, automatic: bool) -> Vec<Value> {
     let end = gui.event("task_finished").await;
     assert_eq!(end["outcome"], "completed", "{end}");
@@ -1886,6 +1927,7 @@ fn claude_payload(request: &LlmRequest) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn claude_auto_task_handles_permissions_plans_and_questions_without_cards_or_waits() {
     let temp = Temp::new();
@@ -1992,6 +2034,7 @@ async fn claude_auto_task_handles_permissions_plans_and_questions_without_cards_
     assert_eq!(claude_payload(&fast[2])["active_denials"], json!([]));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn claude_auto_forwards_only_unresolved_questions_to_the_owner() {
     let temp = Temp::new();
@@ -2034,6 +2077,7 @@ async fn claude_auto_forwards_only_unresolved_questions_to_the_owner() {
     assert!(fast.requests.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn claude_manual_sends_every_request_directly_and_restricts_hard_limits_to_once() {
     let temp = Temp::new();

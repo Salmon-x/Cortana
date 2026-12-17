@@ -364,6 +364,7 @@ fn background_cards_show_the_source_and_session() {
     assert!(!body.contains("话题："));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unavailable_destination_denies_without_waiting_or_resuming() {
     use cortana_claude_code::{Activity, ClaudeCode, ClaudeCodeConfig, Observer};

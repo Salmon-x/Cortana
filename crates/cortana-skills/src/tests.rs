@@ -1,11 +1,11 @@
+use std::{collections::VecDeque, fs, sync::Mutex as StdMutex};
+#[cfg(unix)]
 use std::{
-    collections::VecDeque,
-    fs::{self, Permissions},
+    fs::Permissions,
     os::unix::{
         fs::{PermissionsExt, symlink},
         net::UnixListener,
     },
-    sync::Mutex as StdMutex,
 };
 
 use async_trait::async_trait;
@@ -245,13 +245,15 @@ fn rejects_invalid_names_and_descriptions() {
 #[test]
 fn parses_local_and_https_sources_and_rejects_ambiguous_paths() {
     use Source::{Git, Local};
-    let home = Path::new("/home/owner");
+    let base = std::env::temp_dir();
+    let home = base.as_path();
+    let absolute = home.join("skill");
     for (source, path) in [
-        ("~/my skill", "/home/owner/my skill"),
-        ("/tmp/skill", "/tmp/skill"),
+        ("~/my skill", home.join("my skill")),
+        (absolute.to_str().unwrap(), absolute.clone()),
     ] {
         assert!(
-            matches!(Source::parse(source, None, Some(home)).unwrap(), Local(dir) if dir == Path::new(path))
+            matches!(Source::parse(source, None, Some(home)).unwrap(), Local(dir) if dir == path)
         );
     }
     assert!(Source::parse("~/skill", None, None).is_err());
@@ -344,6 +346,7 @@ fn parses_local_and_https_sources_and_rejects_ambiguous_paths() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetches_https_with_isolated_git_and_records_the_commit() {
     let temp = Temp::new();
@@ -456,25 +459,28 @@ async fn suggests_valid_skills_and_rejects_special_files_and_over_limit_sources(
         "{error}"
     );
     let source = temp.source("source", "test", "Test", "");
-    symlink(temp.0.join("collection"), source.join("symlink")).unwrap();
-    assert!(
-        install(&skills, &source)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("symlink")
-    );
-    fs::remove_file(source.join("symlink")).unwrap();
-    let socket = UnixListener::bind(source.join("socket")).unwrap();
-    assert!(
-        install(&skills, &source)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("socket")
-    );
-    drop(socket);
-    fs::remove_file(source.join("socket")).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(temp.0.join("collection"), source.join("symlink")).unwrap();
+        assert!(
+            install(&skills, &source)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("symlink")
+        );
+        fs::remove_file(source.join("symlink")).unwrap();
+        let socket = UnixListener::bind(source.join("socket")).unwrap();
+        assert!(
+            install(&skills, &source)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("socket")
+        );
+        drop(socket);
+        fs::remove_file(source.join("socket")).unwrap();
+    }
 
     fs::write(source.join("large.txt"), "a".repeat(2_000_000)).unwrap();
     assert!(
@@ -656,6 +662,7 @@ async fn retries_invalid_reviews_and_enables_flagged_or_failed_records_only_on_r
     temp.assert_clean();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn finds_executable_and_archive_binaries_without_the_reviewers_help() {
     let temp = Temp::new();
@@ -834,7 +841,12 @@ async fn reads_pages_and_binary_metadata_then_rejects_every_changed_tree() {
     assert!(call("empty.txt", 1).await.unwrap().contains("(empty file)"));
     assert!(!call("SKILL.md", 2).await.unwrap().contains("Other files"));
     let reply = call("image.png", 1).await.unwrap();
-    assert!(reply.contains("/paged/image.png (4 bytes)") && reply.contains("does not read binary"));
+    assert!(
+        reply
+            .replace('\\', "/")
+            .contains("/paged/image.png (4 bytes)")
+            && reply.contains("does not read binary")
+    );
     for value in [
         json!({"path":"/etc/passwd"}),
         json!({"path":"references/../SKILL.md"}),
@@ -874,12 +886,15 @@ async fn reads_pages_and_binary_metadata_then_rejects_every_changed_tree() {
     fs::remove_file(destination.join("empty.txt")).unwrap();
     verify(FileStatus::Changed).await;
     fs::write(destination.join("empty.txt"), "").unwrap();
-    fs::set_permissions(destination.join("SKILL.md"), Permissions::from_mode(0o755)).unwrap();
-    verify(FileStatus::Changed).await;
-    fs::set_permissions(destination.join("SKILL.md"), Permissions::from_mode(0o644)).unwrap();
-    fs::remove_file(destination.join("empty.txt")).unwrap();
-    symlink(source.join("empty.txt"), destination.join("empty.txt")).unwrap();
-    verify(FileStatus::Changed).await;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(destination.join("SKILL.md"), Permissions::from_mode(0o755)).unwrap();
+        verify(FileStatus::Changed).await;
+        fs::set_permissions(destination.join("SKILL.md"), Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(destination.join("empty.txt")).unwrap();
+        symlink(source.join("empty.txt"), destination.join("empty.txt")).unwrap();
+        verify(FileStatus::Changed).await;
+    }
     fs::remove_dir_all(destination).unwrap();
     verify(FileStatus::Missing).await;
 }

@@ -1,9 +1,18 @@
-use std::{io, path::Path, process::Command};
+#[cfg(unix)]
+use std::process::Command;
+use std::{io, path::Path};
 
 /// A process list source. Tests supply fixtures directly.
 pub(super) type Processes = fn() -> io::Result<String>;
 
 /// Read the local process list without interacting with the listed processes.
+#[cfg(windows)]
+pub(super) fn ps() -> io::Result<String> {
+    // All native Windows builds use channel leases. No pre-lease Windows binaries exist.
+    Ok(String::new())
+}
+
+#[cfg(unix)]
 pub(super) fn ps() -> io::Result<String> {
     let output = Command::new("/bin/ps")
         .arg("-axo")

@@ -3,7 +3,6 @@
 use std::{
     fs::{self, Metadata},
     io::Read,
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{Arc, Weak},
 };
@@ -19,6 +18,11 @@ use cortana_topic::run_topic;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use tokio::task::JoinHandle;
 
 use crate::{
@@ -613,6 +617,8 @@ fn pending_message(id: &str, duplicate: bool) -> String {
 struct CheckedFile {
     path: CheckedPath,
     metadata: Metadata,
+    #[cfg(windows)]
+    digest: [u8; 32],
     name: String,
     mime_type: &'static str,
     kind: SendMediaKind,
@@ -637,7 +643,29 @@ impl CheckedFile {
         } else {
             send_kind(mime_type)
         };
+        #[cfg(windows)]
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut reader = open_regular(&path.resolved)?.take(MAX_SEND_BYTES + 1);
+            let mut hash = Sha256::new();
+            let mut buffer = [0; 16_384];
+            let mut total = 0;
+            loop {
+                let n = reader.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                hash.update(&buffer[..n]);
+            }
+            if total != metadata.len() {
+                return Err("File changed before approval".into());
+            }
+            hash.finalize().into()
+        };
         Ok(Self {
+            #[cfg(windows)]
+            digest,
             path,
             metadata,
             name,
@@ -659,6 +687,13 @@ impl CheckedFile {
         if bytes.len() as u64 != self.metadata.len() || !self.matches_metadata(&file.metadata()?) {
             return Err(changed().into());
         }
+        #[cfg(windows)]
+        {
+            use sha2::{Digest, Sha256};
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.digest {
+                return Err(changed().into());
+            }
+        }
         Ok(OutboundMedia {
             kind: self.kind,
             file_name: self.name,
@@ -678,6 +713,15 @@ impl CheckedFile {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn matches_metadata(&self, current: &Metadata) -> bool {
+        current.is_file()
+            && current.len() == self.metadata.len()
+            && current.creation_time() == self.metadata.creation_time()
+            && current.last_write_time() == self.metadata.last_write_time()
+    }
+
+    #[cfg(unix)]
     fn matches_metadata(&self, current: &Metadata) -> bool {
         current.is_file()
             && current.dev() == self.metadata.dev()
@@ -748,6 +792,7 @@ impl Drop for Audit {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -857,6 +902,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_retargeted_symlink_or_replaced_file_invalidates_approval() {
         let dir = Temp::new();

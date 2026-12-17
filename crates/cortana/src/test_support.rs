@@ -252,28 +252,23 @@ pub(crate) fn local_policy(home: &std::path::Path) -> crate::policy::LocalPolicy
     }
 }
 
+#[path = "../../cortana-channel-lark/tests/fixtures/installer.rs"]
+pub(crate) mod fixture;
+
 pub(crate) struct LarkFixture {
     root: PathBuf,
 }
 
 impl LarkFixture {
     pub(crate) fn new(temp: &Temp) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let root = temp.0.join("fake-lark");
         fs::create_dir(&root).unwrap();
-        let fixture = Self { root };
-        let command = fixture.command();
-        fs::write(
-            &command,
-            include_str!("../../cortana-channel-lark/tests/fixtures/lark-cli.sh"),
-        )
-        .unwrap();
-        fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
-        fixture
+        fixture::install(&root);
+        Self { root }
     }
 
     pub(crate) fn command(&self) -> PathBuf {
-        self.root.join("cli")
+        fixture::command(&self.root)
     }
 
     pub(crate) fn response(&self, command: &str, response: Value) {

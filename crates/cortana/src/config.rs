@@ -164,6 +164,7 @@ impl ShellApproval {
         match self {
             Self::Ask => ApprovalMode::Ask,
             Self::Allow => ApprovalMode::Allow,
+            Self::Auto(_) if cfg!(windows) => ApprovalMode::Ask,
             Self::Auto(_) => ApprovalMode::Auto,
         }
     }
@@ -187,7 +188,15 @@ impl Config {
 
     /// Validate a candidate at the same path and with the same environment as startup.
     pub(super) fn parse_at(text: &str, path: &Path, telegram: bool) -> Result<Self, BoxError> {
-        Self::parse_with(text, path, telegram, &|name| env::var(name).ok())
+        Self::parse_with(text, path, telegram, &|name| {
+            env::var(name).ok().or_else(|| {
+                if cfg!(windows) && name == "HOME" {
+                    env::var("USERPROFILE").ok()
+                } else {
+                    None
+                }
+            })
+        })
     }
 
     /// Parse config using the process environment, as at startup.
@@ -832,6 +841,28 @@ impl ShellSettings {
     ) -> Result<ShellSetup, BoxError> {
         const PASSTHROUGH: &[&str] = &[
             "PATH",
+            #[cfg(windows)]
+            "SystemRoot",
+            #[cfg(windows)]
+            "WINDIR",
+            #[cfg(windows)]
+            "PATHEXT",
+            #[cfg(windows)]
+            "ComSpec",
+            #[cfg(windows)]
+            "USERPROFILE",
+            #[cfg(windows)]
+            "APPDATA",
+            #[cfg(windows)]
+            "LOCALAPPDATA",
+            #[cfg(windows)]
+            "ProgramFiles",
+            #[cfg(windows)]
+            "ProgramData",
+            #[cfg(windows)]
+            "TEMP",
+            #[cfg(windows)]
+            "TMP",
             "HOME",
             "USER",
             "LOGNAME",

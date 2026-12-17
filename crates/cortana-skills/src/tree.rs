@@ -4,9 +4,11 @@ use std::{
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+#[cfg(unix)]
+use cap_std::fs::{MetadataExt, Permissions, PermissionsExt};
 use cap_std::{
     ambient_authority,
-    fs::{Dir, File, MetadataExt, OpenOptions, Permissions, PermissionsExt},
+    fs::{Dir, File, OpenOptions},
 };
 use cortana_core::BoxError;
 use sha2::{Digest, Sha256};
@@ -88,7 +90,10 @@ impl Tree {
         let file = SkillFile {
             path,
             bytes,
+            #[cfg(unix)]
             executable: metadata.mode() & 0o111 != 0,
+            #[cfg(windows)]
+            executable: false,
         };
         self.bytes += file.bytes.len();
         if file.text().is_some() {
@@ -110,10 +115,12 @@ impl Tree {
             dir.create_dir(path)?;
         }
         for file in &self.files {
+            #[cfg(unix)]
             let mode = if file.executable { 0o755 } else { 0o644 };
             let mut output =
                 dir.open_with(&file.path, OpenOptions::new().write(true).create_new(true))?;
             output.write_all(&file.bytes)?;
+            #[cfg(unix)]
             output.set_permissions(Permissions::from_mode(mode))?;
         }
         Ok(())
@@ -171,7 +178,11 @@ pub(crate) fn relative_path(path: &str) -> bool {
 }
 
 pub(crate) fn normal_component(part: &str) -> bool {
-    !part.is_empty() && part != "." && part != ".." && !part.contains(['/', '\0'])
+    !(cfg!(windows) && (part.contains(['\\', ':']) || part.ends_with(['.', ' '])))
+        && !part.is_empty()
+        && part != "."
+        && part != ".."
+        && !part.contains(['/', '\0'])
 }
 
 pub(crate) fn suggestions(dir: &Dir) -> io::Result<Vec<String>> {

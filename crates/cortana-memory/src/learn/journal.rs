@@ -20,7 +20,12 @@ struct Manifest {
 }
 
 fn sync(dir: &Dir) -> io::Result<()> {
-    dir.try_clone()?.into_std_file().sync_all()
+    // Windows cannot flush a directory handle. write_file already flushes the file.
+    #[cfg(unix)]
+    dir.try_clone()?.into_std_file().sync_all()?;
+    #[cfg(windows)]
+    let _ = dir;
+    Ok(())
 }
 
 // Flush newly created parents as well as the final rename.
@@ -66,9 +71,10 @@ fn prune(root: &Dir, name: &str) -> io::Result<()> {
 
 // Removing the manifest is the commit point. Never discard a backup while
 // recovery could still see the manifest, even after a second crash.
-fn discard(root: &Dir, tx: &Dir) -> io::Result<()> {
+fn discard(root: &Dir, tx: Dir) -> io::Result<()> {
     tx.remove_file(MANIFEST)?;
-    sync(tx)?;
+    sync(&tx)?;
+    drop(tx);
     root.remove_dir_all(LEARN_TX_DIR)?;
     sync(root)
 }
@@ -79,6 +85,7 @@ pub(crate) fn recover_learn_tx(root: &Dir) -> io::Result<()> {
         other => other?,
     };
     let Some(file) = notes::optional_file(&tx, MANIFEST)? else {
+        drop(tx);
         root.remove_dir_all(LEARN_TX_DIR)?;
         return sync(root);
     };
@@ -101,7 +108,7 @@ pub(crate) fn recover_learn_tx(root: &Dir) -> io::Result<()> {
         let text = notes::read_text(&dir, file)?;
         put(root, name, text.as_bytes())?;
     }
-    discard(root, &tx)
+    discard(root, tx)
 }
 
 pub(super) fn commit(
@@ -164,8 +171,9 @@ pub(super) fn commit(
         check()
     };
     if let Err(error) = apply() {
+        drop(tx);
         recover_learn_tx(root)?;
         return Err(error);
     }
-    discard(root, &tx)
+    discard(root, tx)
 }

@@ -11,6 +11,10 @@ pub fn expand(path: &str, home: Option<&Path>) -> Result<PathBuf, ToolError> {
     if path.is_empty() || path.contains('\0') {
         return Err("path must be nonempty and cannot contain NUL bytes.".into());
     }
+    #[cfg(windows)]
+    let expanded = path.strip_prefix(r"~\").map(|part| format!("~/{part}"));
+    #[cfg(windows)]
+    let path = expanded.as_deref().unwrap_or(path);
     let path = if let Some(suffix) = path.strip_prefix('~') {
         if !suffix.is_empty() && !suffix.starts_with('/') {
             return Err("Only ~ and ~/ can be expanded in a file path.".into());
@@ -24,6 +28,20 @@ pub fn expand(path: &str, home: Option<&Path>) -> Result<PathBuf, ToolError> {
     };
     if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err("Expected an absolute path or a path starting with ~/.".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        // Never open device names, network shares or alternate data streams as ordinary files.
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            || path.components().any(|part| matches!(part, Component::Normal(name) if {
+                let name = name.to_string_lossy();
+                let base = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+                name.contains(':') || name.ends_with([' ', '.']) || matches!(base.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+                    || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit())
+            })) {
+            return Err("Expected a local drive path to an ordinary Windows file.".into());
+        }
     }
     Ok(path)
 }
@@ -45,6 +63,11 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     loop {
         match base.canonicalize() {
             Ok(mut resolved) => {
+                // Windows can report PathNotFound for a child of a regular file.
+                #[cfg(windows)]
+                if !missing.is_empty() && !resolved.is_dir() {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
                 for &component in missing.iter().rev() {
                     push_component(&mut resolved, component);
                 }

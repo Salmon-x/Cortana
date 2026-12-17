@@ -1,4 +1,6 @@
-use std::{os::unix::fs::symlink, path::Path, sync::atomic::AtomicUsize};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{path::Path, sync::atomic::AtomicUsize};
 
 use crate::policy::ApprovalMode;
 use cortana_core::{Tape, TapeEntry};
@@ -153,8 +155,12 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
         .unwrap();
         let data = dir.0.join("data");
         fs::create_dir_all(data.join("memory")).unwrap();
+        #[cfg(unix)]
         let data_alias = dir.0.join("data-alias");
+        #[cfg(unix)]
         symlink(&data, &data_alias).unwrap();
+        #[cfg(windows)]
+        let data_alias = data.clone();
         settings.data_dir = data_alias.clone();
         settings.live.tasks_path = dir.0.join("scheduler/tasks.json");
         let tasks_path = settings.live.tasks_path.clone();
@@ -172,13 +178,19 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
 
         let note = data.join("memory/MEMORY.md");
         fs::write(&note, "original").unwrap();
+        #[cfg(unix)]
         let note_alias = dir.0.join("note-link");
+        #[cfg(unix)]
         symlink(&note, &note_alias).unwrap();
         let outside = data.join("ordinary.txt");
         fs::write(&outside, "original").unwrap();
+        #[cfg(unix)]
         let link_out = data_alias.join("memory/link-out");
+        #[cfg(unix)]
         symlink(&outside, &link_out).unwrap();
+        #[cfg(unix)]
         let other_alias = dir.0.join("other-alias");
+        #[cfg(unix)]
         symlink(&data, &other_alias).unwrap();
         let skill = settings.skills.dir().join("foo/SKILL.md");
         fs::create_dir(skill.parent().unwrap()).unwrap();
@@ -196,6 +208,7 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
             state: Arc::default(),
             step: 1,
         };
+        #[cfg(unix)]
         for path in ["/memories", "/memories/SHORT-TERM.md"] {
             for name in FILE_TOOLS {
                 let mut call = call(name, file_arguments(name, json!(path)));
@@ -211,8 +224,11 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
         for path in [
             note.clone(),
             canonical_data.join("memory"),
+            #[cfg(unix)]
             note_alias,
+            #[cfg(unix)]
             link_out,
+            #[cfg(unix)]
             other_alias.join("memory/link-out"),
             data_alias.join("memory/../memory/MEMORY.md"),
             PathBuf::from("~/data/memory/MEMORY.md"),
@@ -234,7 +250,7 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
                 TRANSCRIPT_ADVICE,
             ));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if data.join("MEMORY").is_dir() {
             cases.push((
                 canonical_data.join("MEMORY/memory.md"),
@@ -260,8 +276,11 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
             fs::write(&path, "archive").unwrap();
             cases.push((path, lark_advice, lark_advice));
         }
+        #[cfg(unix)]
         let archive_alias = dir.0.join("archive-alias");
+        #[cfg(unix)]
         symlink(lark.join("archive.db"), &archive_alias).unwrap();
+        #[cfg(unix)]
         cases.push((archive_alias, lark_advice, lark_advice));
         let attachment = data_alias.join("lark/attachments/image.png");
         fs::write(&attachment, "fixture").unwrap();
@@ -393,7 +412,9 @@ async fn malformed_paths_keep_file_tools_validation_errors() {
         )),
         ..dir.settings(Arc::new(Script::default()))
     };
+    #[cfg(unix)]
     let dangling = dir.0.join("dangling");
+    #[cfg(unix)]
     symlink(dir.0.join("missing"), &dangling).unwrap();
     let mut calls = Vec::new();
     let mut errors = Vec::new();
@@ -407,6 +428,7 @@ async fn malformed_paths_keep_file_tools_validation_errors() {
                 Some(json!("nul\0byte")),
                 "path must be nonempty and cannot contain NUL bytes.",
             ),
+            #[cfg(unix)]
             (Some(json!(dangling)), "Could not resolve the file path"),
         ] {
             let missing = path.is_none();

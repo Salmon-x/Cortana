@@ -1,7 +1,6 @@
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -9,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Host, now};
 
-/// Owner information for display. Only flock determines whether a lease is held.
+/// Owner information for display. Only the OS file lock determines whether a lease is held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Holder {
     /// Process ID reported by the owner of the lease.
@@ -63,14 +62,23 @@ impl Lease {
             dir
         };
         fs::create_dir_all(dir)?;
-        let mut file = OpenOptions::new()
+        let mut file = cortana_platform::private_options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(0o600)
             .open(dir.join(format!("{name}.lock")))?;
-        match file.try_lock() {
+        // Windows locks are mandatory. Keep the public PID record readable
+        // while the actual lease is held on a separate stable handle.
+        #[cfg(windows)]
+        let guard = cortana_platform::private_options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{name}.lock.guard")))?;
+        #[cfg(unix)]
+        let guard = file.try_clone()?;
+        match guard.try_lock() {
             Ok(()) => {
                 let holder = Holder::current(host);
                 let record = Record {
@@ -80,7 +88,10 @@ impl Lease {
                 let bytes = serde_json::to_vec(&record)?;
                 file.set_len(0)?;
                 file.write_all(&bytes)?;
-                Ok(Self::Acquired { file, holder })
+                Ok(Self::Acquired {
+                    file: guard,
+                    holder,
+                })
             }
             Err(TryLockError::WouldBlock) => {
                 let mut bytes = Vec::new();

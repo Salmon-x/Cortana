@@ -1,12 +1,13 @@
 use std::{
     collections::HashMap,
-    fs::{self, File, Permissions},
+    fs::{self, File},
     io::{self, Read, Seek},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
+#[cfg(unix)]
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cortana_core::{EntryKind, Image, LlmRequest, Message, RunContext, ToolError};
@@ -110,21 +111,14 @@ pub(super) fn read_file(
     Ok(output)
 }
 
-fn open_directory(dir: &Path) -> io::Result<File> {
-    File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir)
-}
+use cortana_platform::directory_lock_file as open_directory;
 
 fn save(dir: &Path, format: Format, bytes: &[u8]) -> io::Result<SavedImage> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(dir)?;
+    cortana_platform::private_dir(dir)?;
     let directory = open_directory(dir)?;
     directory.lock()?;
+    #[cfg(unix)]
     directory.set_permissions(Permissions::from_mode(0o700))?;
     let sha256: String = Sha256::digest(bytes)
         .iter()
@@ -150,7 +144,7 @@ fn save(dir: &Path, format: Format, bytes: &[u8]) -> io::Result<SavedImage> {
             Ok(_) => (),
         }
     };
-    disk::replace(&path, bytes, Some(0o600))?;
+    disk::replace(&path, bytes, None, true)?;
     prune(dir, now);
     Ok(SavedImage {
         file,

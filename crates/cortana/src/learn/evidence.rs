@@ -144,7 +144,17 @@ impl Reads {
         };
         start <= end
             && self.files.iter().any(|f| {
-                (path == f.canonical || path == f.display_path || path == f.relative)
+                let matches = |candidate: &str| {
+                    #[cfg(windows)]
+                    {
+                        std::path::Path::new(path) == std::path::Path::new(candidate)
+                    }
+                    #[cfg(unix)]
+                    {
+                        path == candidate
+                    }
+                };
+                (matches(&f.canonical) || matches(&f.display_path) || matches(&f.relative))
                     && f.start <= start
                     && end <= f.end
             })

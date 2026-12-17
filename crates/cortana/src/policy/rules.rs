@@ -27,7 +27,11 @@ impl FilePattern {
             Some(dir) => (dir, true),
             None => (raw, false),
         };
-        if raw.contains(['*', '?', '[', ']']) {
+        #[cfg(windows)]
+        let pattern = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        #[cfg(unix)]
+        let pattern = raw;
+        if pattern.contains(['*', '?', '[', ']']) {
             return Err("Only a trailing /** path pattern is supported.".into());
         }
         let path = expand(raw, home)?;

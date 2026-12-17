@@ -147,6 +147,8 @@ impl ClaudeCode {
         let mut turn = Turn::prepare(registry, session, cwd, title, &prompt).await?;
         let info = &turn.session.info;
         let mut command = Command::new(&self.0.command);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         command.args([
             "-p",
             "--input-format",
