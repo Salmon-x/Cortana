@@ -1,8 +1,7 @@
 use std::{
     fmt::Write as _,
-    fs::{self, OpenOptions},
+    fs,
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -10,6 +9,8 @@ use std::{
 use cortana_core::{BoxError, Tool, tool};
 use serde::Deserialize;
 use serde_json::json;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use super::evidence::EvidenceLedger;
 use crate::policy::{LocalPolicy, hidden_path, redact_secrets, same, under};
@@ -19,6 +20,15 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_OUTPUT: usize = 32_000;
 
 fn broad(path: &Path, policy: &LocalPolicy) -> bool {
+    #[cfg(windows)]
+    if path.parent().is_none()
+        || policy
+            .paths
+            .home_roots()
+            .any(|home| home.parent().is_some_and(|parent| same(parent, path)))
+    {
+        return true;
+    }
     [
         "/",
         "/Users",
@@ -46,6 +56,10 @@ pub(super) fn workspace(policy: &LocalPolicy) -> Option<PathBuf> {
 }
 
 fn mentioned(messages: &[String], raw: &str) -> bool {
+    #[cfg(windows)]
+    let normalized = raw.replace('\\', "/");
+    #[cfg(windows)]
+    let raw = normalized.as_str();
     let raw = raw.trim_end_matches('/');
     if raw.is_empty() {
         return false;
@@ -53,6 +67,8 @@ fn mentioned(messages: &[String], raw: &str) -> bool {
     let boundary =
         |c: char| !c.is_ascii() || c.is_whitespace() || "'\"\x60<>()[]{},;:!?".contains(c);
     messages.iter().any(|text| {
+        #[cfg(windows)]
+        let text = text.replace('\\', "/");
         text.match_indices(raw).any(|(pos, _)| {
             let suffix = text[pos + raw.len()..].trim_start_matches('/');
             text[..pos].chars().next_back().is_none_or(boundary)
@@ -84,7 +100,14 @@ fn bind(
     use_cwd: bool,
 ) -> Result<Root, &'static str> {
     let raw = raw.trim_end_matches('/');
-    if raw.is_empty() || raw == "~" || raw == "$HOME" || hidden_path(Path::new(raw)) {
+    if raw.is_empty()
+        || raw == "~"
+        || raw == "$HOME"
+        || hidden_path(Path::new(raw))
+        || Path::new(raw)
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
         return Err("invalid or broad root");
     }
     let display = if raw.starts_with('~') || Path::new(raw).is_absolute() {
@@ -256,16 +279,24 @@ impl Files {
 
     fn text(&self, path: &Path) -> Result<String, BoxError> {
         let info = fs::symlink_metadata(path)?;
-        if !info.is_file() || info.nlink() != 1 || info.len() > MAX_FILE {
+        #[cfg(unix)]
+        if info.nlink() != 1 {
             return Err("not a small regular file".into());
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        let opened = file.metadata()?;
+        if !info.is_file() || info.len() > MAX_FILE {
+            return Err("not a small regular file".into());
+        }
+        let file = cortana_platform::read_regular(path)?;
         self.checked(path)?;
-        if (opened.dev(), opened.ino()) != (info.dev(), info.ino()) {
+        #[cfg(unix)]
+        let changed = {
+            let opened = file.metadata()?;
+            (opened.dev(), opened.ino()) != (info.dev(), info.ino())
+        };
+        #[cfg(windows)]
+        let changed = cortana_platform::single_link_identity(&file)?
+            != cortana_platform::single_link_identity(&cortana_platform::read_regular(path)?)?;
+        if changed {
             return Err("file changed while opening".into());
         }
         let mut text = String::new();

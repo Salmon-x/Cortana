@@ -1583,8 +1583,10 @@ async fn deferred_send_file_delivers_during_or_after_the_turn_and_deduplicates_c
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn deferred_send_file_rejects_a_retargeted_path_after_approval() {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     let temp = Temp::new();

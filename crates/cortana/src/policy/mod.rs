@@ -255,6 +255,24 @@ impl ShellPolicy {
         if self.mode == ApprovalMode::Allow {
             return (Verdict::Allow("allow_all"), None);
         }
+        // A zsh command prefix is not a PowerShell security boundary.
+        // Windows grants bind the complete command and its working directory.
+        if cfg!(windows) {
+            let cmd = request.command;
+            if hides_command_text(cmd) || self.rules.ask.iter().any(|entry| entry == cmd) {
+                return (
+                    Verdict::ask("Windows PowerShell 命令需要单次确认", true),
+                    None,
+                );
+            }
+            if self.rules.allow.iter().any(|entry| entry == cmd) {
+                return (Verdict::Allow("allow_list"), None);
+            }
+            if topic(&CommandLine::parse(cmd)) {
+                return (Verdict::Allow("owner_topic"), None);
+            }
+            return (Verdict::ask("Windows PowerShell 命令需要确认", false), None);
+        }
         let (cwd, command) = (request.cwd, request.command);
         let line = CommandLine::parse(command);
         let redlines = line.check_redlines(&self.local.paths, cwd);

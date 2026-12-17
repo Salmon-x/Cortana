@@ -99,6 +99,13 @@ async fn run() -> Result<(), BoxError> {
 /// The config file used without `--config`.
 fn default_config_path() -> Option<PathBuf> {
     env::var_os("HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                env::var_os("USERPROFILE")
+            } else {
+                None
+            }
+        })
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".cortana/config.toml"))
 }
@@ -182,6 +189,7 @@ async fn run_command(
     } else {
         resources.await?
     };
+    #[cfg(unix)]
     let mut terminate = desktop_input
         .is_none()
         .then(|| signal::unix::signal(signal::unix::SignalKind::terminate()))
@@ -194,6 +202,9 @@ async fn run_command(
                 }
             }
             _ = async {
+                #[cfg(windows)]
+                std::future::pending::<()>().await;
+                #[cfg(unix)]
                 if let Some(signal) = &mut terminate {
                     signal.recv().await;
                 } else {

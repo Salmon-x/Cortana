@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
@@ -31,6 +32,7 @@ fn create_at_first_launch_and_validate_before_overwriting() {
         {"path":["mcp"], "value":{}}
     ]);
     let current = change(&path, &missing, edits.clone()).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -80,6 +82,7 @@ fn create_at_first_launch_and_validate_before_overwriting() {
 #[test]
 fn credentials_and_comments_survive_targeted_updates_and_renames() {
     let temp = Temp::new();
+    #[cfg(unix)]
     let path = temp.0.join("current.toml");
     let real = temp.0.join("config.toml");
     let original = r#"# file comment
@@ -109,6 +112,9 @@ command = 'fixture'
 env = { EXAMPLE = 'fixture-private-mcp' }
 "#;
     fs::write(&real, original).unwrap();
+    #[cfg(windows)]
+    let path = real.clone();
+    #[cfg(unix)]
     symlink(&real, &path).unwrap();
     let base = handle(&path, Request::Read).unwrap();
     assert!(!base.to_string().contains("fixture-private"));
@@ -130,6 +136,7 @@ env = { EXAMPLE = 'fixture-private-mcp' }
     .unwrap();
     assert!(!saved.to_string().contains("fixture-private"));
     let updated = fs::read_to_string(&real).unwrap();
+    #[cfg(unix)]
     assert!(path.is_symlink());
     for line in [
         "# file comment",

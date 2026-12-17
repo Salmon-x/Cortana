@@ -9,6 +9,7 @@ use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use cortana_core::BoxError;
 use percent_encoding::percent_decode_str;
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -228,7 +229,6 @@ async fn run_git(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .kill_on_drop(true);
     // Repository discovery and storage must stay in the fresh checkout, even when
     // Cortana was launched from a Git hook or an alternate worktree.
@@ -241,16 +241,28 @@ async fn run_git(
     ] {
         command.env_remove(key);
     }
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    let mut command = cortana_platform::job(command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("无法启动 git {operation}：{error}"))?;
+    #[cfg(unix)]
     let _group = ProcessGroup(
         child
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw),
     );
+    #[cfg(windows)]
+    let (stdout, stderr) = (
+        child.stdout().take().expect("piped stdout"),
+        child.stderr().take().expect("piped stderr"),
+    );
+    #[cfg(unix)]
     let stdout = child.stdout.take().expect("piped stdout");
+    #[cfg(unix)]
     let stderr = child.stderr.take().expect("piped stderr");
     let (status, stdout, stderr) = time::timeout_at(deadline, async {
         tokio::try_join!(child.wait(), drain(stdout), drain(stderr))
@@ -264,8 +276,10 @@ async fn run_git(
     Ok(stdout)
 }
 
+#[cfg(unix)]
 struct ProcessGroup(Option<Pid>);
 
+#[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Some(group) = self.0 {

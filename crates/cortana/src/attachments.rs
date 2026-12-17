@@ -1,11 +1,12 @@
 //! Local attachment storage and transient vision context for owner messages.
 
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
-    fs::{self, File, Permissions},
+    fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
@@ -94,8 +95,7 @@ impl AttachmentStore {
             let dir = store.dir.join(name);
             match open_directory(&dir) {
                 Ok(file) => {
-                    if let Err(error) = file.lock().and_then(|()| private_permissions(&file, 0o700))
-                    {
+                    if let Err(error) = lock_cache(&file) {
                         tracing::warn!(%error, "Could not lock the attachment directory");
                     } else {
                         prune(&dir, SystemTime::now(), age, count);
@@ -493,31 +493,22 @@ fn load_image(path: &Path) -> io::Result<Image> {
     })
 }
 
-pub(super) fn open_regular(path: &Path) -> io::Result<File> {
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular file",
-        ));
-    }
-    Ok(file)
-}
+use cortana_platform::directory_lock_file as open_directory;
+pub(super) use cortana_platform::read_regular as open_regular;
 
-fn open_directory(path: &Path) -> io::Result<File> {
-    File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
-}
-
+#[cfg(unix)]
 fn private_permissions(file: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     if file.metadata()?.permissions().mode() & 0o7777 != mode {
         file.set_permissions(Permissions::from_mode(mode))?;
     }
+    Ok(())
+}
+
+fn lock_cache(file: &File) -> io::Result<()> {
+    file.lock()?;
+    #[cfg(unix)]
+    private_permissions(file, 0o700)?;
     Ok(())
 }
 
@@ -529,13 +520,9 @@ fn save_private(
     count: usize,
 ) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(dir)?;
+    cortana_platform::private_dir(dir)?;
     let directory = open_directory(dir)?;
-    directory.lock()?;
-    private_permissions(&directory, 0o700)?;
+    lock_cache(&directory)?;
     let now = SystemTime::now();
     let millis = now
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -560,19 +547,12 @@ fn save_private(
             Err(error) => return Err(error),
         }
         let pending = dir.join(format!(".tmp-{name}"));
-        let mut file = match File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&pending)
-        {
+        let mut file = match cortana_platform::create_private(&pending) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         };
         let written = (|| {
-            private_permissions(&file, 0o600)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             fs::rename(&pending, &final_path)
@@ -751,7 +731,9 @@ pub(super) fn mime_for_name(name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::fs::symlink, sync::Arc};
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Arc;
 
     use cortana_core::{AssistantMessage, Context, InMemoryTapeStore, LastAnchor, Tape, ToolCall};
     use cortana_topic::CompactContext;
@@ -813,6 +795,7 @@ mod tests {
             .join(IMAGES_DIR)
             .join(newest[1].image_file.as_ref().unwrap());
         fs::remove_file(&broken).unwrap();
+        #[cfg(unix)]
         symlink(
             dir.0
                 .join(IMAGES_DIR)
@@ -968,10 +951,12 @@ mod tests {
                 .to_string_lossy()
                 .ends_with("-unsafe.png")
         );
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(path.parent().unwrap())
                 .unwrap()

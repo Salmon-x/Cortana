@@ -1,4 +1,8 @@
-use std::os::unix::fs::symlink;
+#[cfg(unix)]
+use std::{
+    fs::Permissions,
+    os::unix::fs::{PermissionsExt, symlink},
+};
 
 use serde_json::{Value as Json, json};
 
@@ -65,6 +69,7 @@ fn present_files(path: &Path) -> Vec<String> {
     names
 }
 
+#[cfg(unix)]
 #[test]
 fn golden_update_preserves_the_document_and_tightens_permissions_through_a_symlink() {
     let dir = Temp::new();

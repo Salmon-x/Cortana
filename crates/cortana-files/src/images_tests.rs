@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::{fs::FileTimes, time::SystemTime};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -14,6 +15,7 @@ const WEBP: &[u8] = b"RIFF____WEBP";
 async fn views_magic_bytes_and_records_private_metadata() {
     let test = Fixture::new();
     fs::create_dir(&test.config.images_dir).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&test.config.images_dir, Permissions::from_mode(0o755)).unwrap();
     let path = test.dir.0.join("example.txt");
     let samples = [
@@ -32,6 +34,7 @@ async fn views_magic_bytes_and_records_private_metadata() {
         )));
         assert_eq!(result.rsplit_once("sha256 ").unwrap().1.len(), 13);
     }
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&test.config.images_dir)
             .unwrap()
@@ -56,6 +59,7 @@ async fn views_magic_bytes_and_records_private_metadata() {
             })
         );
         assert_eq!(fs::read(&cached).unwrap(), content);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(cached).unwrap().permissions().mode() & 0o777,
             0o600
@@ -97,6 +101,7 @@ async fn oversized_or_disabled_images_do_not_create_cache_files() {
     assert_eq!(test.events("file").await[1]["kind"], "image");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn prunes_old_and_excess_regular_files_and_leaves_links_alone() {
     let test = Fixture::new();
@@ -254,6 +259,7 @@ async fn attaches_only_recent_images_with_reused_ids_and_respects_anchors() {
     assert_eq!(images[before], [image("image/png", PNG)]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn skips_unsafe_or_missing_cached_images_and_refills_the_limit() {
     let mut test = Fixture::new();

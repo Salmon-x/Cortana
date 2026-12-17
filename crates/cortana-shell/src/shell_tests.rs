@@ -1,6 +1,5 @@
 use std::{
     fs,
-    process::Stdio,
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
@@ -8,7 +7,11 @@ use std::{
 };
 
 use cortana_core::{EntryKind, InMemoryTapeStore, RunContext, ToolCall};
-use tokio::{io::AsyncWriteExt, process::Command, time};
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
+use tokio::process::Command;
+use tokio::{io::AsyncWriteExt, time};
 
 use super::*;
 use crate::capture::{Capture, PIPE_OPEN, Reader};
@@ -24,7 +27,9 @@ impl Temp {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        #[cfg(unix)]
+        let path = path.canonicalize().unwrap();
+        Self(path)
     }
 
     fn config(&self) -> ShellConfig {
@@ -35,6 +40,7 @@ impl Temp {
         }
     }
 
+    #[cfg(unix)]
     fn pids(&self) -> Option<[u32; 2]> {
         let text = fs::read_to_string(self.0.join("pids")).ok()?;
         let (shell, child) = text.strip_suffix('\n')?.split_once(' ')?;
@@ -97,6 +103,14 @@ async fn invoke(tool: &dyn Tool, ctx: &ToolContext) -> Result<String, ToolError>
     tool.call(ctx, ctx.call.arguments.clone()).await
 }
 
+fn native(unix: &str, windows: &str) -> String {
+    if cfg!(windows) {
+        windows.to_owned()
+    } else {
+        unix.to_owned()
+    }
+}
+
 async fn shell(dir: &Temp, command: &str) -> String {
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
     invoke(&*tool, &context(json!({"command": command})))
@@ -116,8 +130,10 @@ async fn event(ctx: &ToolContext) -> Value {
     data.clone()
 }
 
+#[cfg(unix)]
 const BACKGROUND: &str = "unsetopt bg_nice; /bin/sleep 30 & printf '%s %s\\n' \"$$\" \"$!\" > pids";
 
+#[cfg(unix)]
 async fn exists(pid: u32) -> bool {
     assert!(pid > 1, "expected a test-owned process PID");
     Command::new("/bin/kill")
@@ -132,6 +148,7 @@ async fn exists(pid: u32) -> bool {
         .success()
 }
 
+#[cfg(unix)]
 async fn wait_for_exit([shell, child]: [u32; 2]) {
     time::timeout(Duration::from_secs(5), async {
         loop {
@@ -149,7 +166,9 @@ async fn wait_for_exit([shell, child]: [u32; 2]) {
 async fn approved_command_returns_stdout_and_records_its_audit() {
     let dir = Temp::new();
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
-    let ctx = context(json!({"command": "printf 'hello'; printf 'note' >&2"}));
+    let ctx = context(
+        json!({"command": native("printf 'hello'; printf 'note' >&2","[Console]::Write('hello'); [Console]::Error.Write('note')")}),
+    );
     assert_eq!(
         invoke(&*tool, &ctx).await.unwrap(),
         "exit code: 0\nstdout:\nhello\nstderr:\nnote"
@@ -174,6 +193,12 @@ async fn approved_command_returns_stdout_and_records_its_audit() {
 #[test]
 fn the_description_names_the_configured_shell_and_explains_code_mode() {
     let dir = Temp::new();
+    #[cfg(windows)]
+    let check_description = |description: &str| {
+        assert!(description.contains("PowerShell 5.1"));
+        assert!(description.contains("Background processes end with the command"));
+    };
+    #[cfg(unix)]
     let check_description = |description: &str| {
         for clause in [
             "Run a command on the owner's Mac with `/bin/zsh -f -c`",
@@ -204,11 +229,19 @@ fn the_description_names_the_configured_shell_and_explains_code_mode() {
 async fn nonzero_exit_is_a_normal_result() {
     let dir = Temp::new();
     assert_eq!(
-        shell(&dir, "printf 'failed' >&2; exit 7").await,
+        shell(
+            &dir,
+            &native(
+                "printf 'failed' >&2; exit 7",
+                "[Console]::Error.Write('failed'); exit 7"
+            )
+        )
+        .await,
         "exit code: 7\nstderr:\nfailed"
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn signal_exit_reports_the_signal_number() {
     let dir = Temp::new();
@@ -218,6 +251,7 @@ async fn signal_exit_reports_the_signal_number() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_timeout_kills_the_group_and_returns_partial_output() {
     let dir = Temp::new();
@@ -242,6 +276,7 @@ async fn a_timeout_kills_the_group_and_returns_partial_output() {
     assert_eq!(data["stderr_bytes"], 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn finishing_a_command_terminates_its_background_processes() {
     let dir = Temp::new();
@@ -250,6 +285,7 @@ async fn finishing_a_command_terminates_its_background_processes() {
     assert_eq!(result, "exit code: 0\n(no output)");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dropping_the_tool_future_kills_the_group() {
     let dir = Temp::new();
@@ -282,10 +318,10 @@ async fn dropping_the_tool_future_kills_the_group() {
 async fn both_pipes_keep_their_own_head_and_tail_and_count_omissions() {
     let dir = Temp::new();
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
-    let ctx = context(json!({"command": r#"
+    let ctx = context(json!({"command": native(r#"
         printf 'BEGIN'; /usr/bin/awk 'BEGIN { for (i=0; i<100000; i++) printf "x" }'; printf 'END'
         { printf 'FIRST'; /usr/bin/awk 'BEGIN { for (i=0; i<100000; i++) printf "y" }'; printf 'LAST'; } >&2
-    "#, "timeout_seconds": 5}));
+    "#, "[Console]::Write('BEGIN'+('x'*100000)+'END'); [Console]::Error.Write('FIRST'+('y'*100000)+'LAST')"), "timeout_seconds": 5}));
     let result = invoke(&*tool, &ctx).await.unwrap();
     assert_eq!(
         result,
@@ -320,7 +356,14 @@ async fn a_reader_stops_waiting_for_an_open_pipe_and_keeps_its_capture() {
 async fn invalid_utf8_is_replaced() {
     let dir = Temp::new();
     assert_eq!(
-        shell(&dir, "printf '\\377ok'").await,
+        shell(
+            &dir,
+            &native(
+                "printf '\\377ok'",
+                "[Console]::OpenStandardOutput().Write([byte[]](255,111,107),0,3)"
+            )
+        )
+        .await,
         "exit code: 0\nstdout:\n�ok"
     );
 }
@@ -344,7 +387,11 @@ fn a_utf8_character_can_cross_the_head_boundary_without_truncation() {
 async fn nul_bytes_make_the_stream_binary() {
     let dir = Temp::new();
     assert_eq!(
-        shell(&dir, "printf 'a\\000b'").await,
+        shell(
+            &dir,
+            &native("printf 'a\\000b'", "[Console]::Write(('a'+[char]0+'b'))")
+        )
+        .await,
         "exit code: 0\nstdout:\n[binary output, 3 bytes]"
     );
 }
@@ -353,7 +400,7 @@ async fn nul_bytes_make_the_stream_binary() {
 async fn the_configured_home_is_the_default_working_directory() {
     let dir = Temp::new();
     assert_eq!(
-        shell(&dir, "pwd -P").await,
+        shell(&dir, &native("pwd -P", "(Get-Location).Path")).await,
         format!("exit code: 0\nstdout:\n{}\n", dir.0.display())
     );
 }
@@ -364,7 +411,7 @@ async fn an_explicit_absolute_working_directory_is_used() {
     let cwd = dir.0.join("sub directory");
     fs::create_dir(&cwd).unwrap();
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
-    let ctx = context(json!({"command": "pwd -P", "cwd": cwd}));
+    let ctx = context(json!({"command": native("pwd -P","(Get-Location).Path"), "cwd": cwd}));
     assert_eq!(
         invoke(&*tool, &ctx).await.unwrap(),
         format!("exit code: 0\nstdout:\n{}\n", cwd.display())
@@ -409,13 +456,16 @@ async fn a_working_directory_must_exist_and_be_a_directory() {
 async fn stdin_is_empty() {
     let dir = Temp::new();
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
-    let ctx = context(json!({"command": "/bin/cat", "timeout_seconds": 1}));
+    let ctx = context(
+        json!({"command": native("/bin/cat","[Console]::Write([Console]::In.ReadToEnd())"), "timeout_seconds": 5}),
+    );
     assert_eq!(
         invoke(&*tool, &ctx).await.unwrap(),
         "exit code: 0\n(no output)"
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_shell_gets_only_the_configured_environment() {
     let dir = Temp::new();
@@ -510,8 +560,9 @@ fn deferred_shell(
 async fn deferred_shell_returns_pending_deduplicates_and_runs_the_snapshot_once() {
     let dir = Temp::new();
     let (tool, answer, received) = deferred_shell(&dir);
-    let mut ctx =
-        context(json!({"command":"printf snapshot >> marker", "cwd": dir.0, "timeout_seconds": 5}));
+    let mut ctx = context(
+        json!({"command":native("printf snapshot >> marker","[IO.File]::AppendAllText((Join-Path $PWD 'marker'),'snapshot')"), "cwd": dir.0, "timeout_seconds": 5}),
+    );
     let pending = time::timeout(Duration::from_secs(2), invoke(&*tool, &ctx))
         .await
         .unwrap()

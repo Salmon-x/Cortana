@@ -1,7 +1,10 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[path = "../tests/fixtures/installer.rs"]
+mod fixture;
 use std::{
     fs,
     future::Future,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
         Arc,
@@ -31,15 +34,13 @@ impl Fake {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
-        let command = dir.join("cli");
-        fs::write(&command, include_str!("../tests/fixtures/lark-cli.sh")).unwrap();
-        fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture::install(&dir);
         Self(dir)
     }
 
     fn config(&self) -> LarkConfig {
         LarkConfig {
-            command: self.0.join("cli"),
+            command: fixture::command(&self.0),
             data_dir: self.0.join("lark"),
             timezone_offset_secs: 8 * 3600,
             ..LarkConfig::default()
@@ -628,6 +629,7 @@ async fn archive_orders_minutes_and_late_messages_and_searches_fts_and_cjk() {
     );
     assert!(archive.list_pending(20).await.unwrap().is_empty());
     assert!(!archive.mark_done("om_latest", "second mark").await.unwrap());
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(fake.config().data_dir.join("archive.db"))
             .unwrap()
@@ -672,6 +674,7 @@ async fn downloads_resources_safely_and_only_reads_supported_lark_links() {
         );
         assert_eq!(result.path.extension().unwrap(), ext);
         assert_eq!(fs::read(&result.path).unwrap(), bytes);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&result.path).unwrap().permissions().mode() & 0o777,
             0o600

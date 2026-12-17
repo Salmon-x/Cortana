@@ -7,6 +7,7 @@ description = "Local shell commands with owner approval and process group cleanu
 readme = "README.md"
 
 [dependencies]
+cortana-platform.workspace = true
 async-trait.workspace = true
 cortana-core.workspace = true
 serde_json.workspace = true

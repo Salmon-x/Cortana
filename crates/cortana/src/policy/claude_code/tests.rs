@@ -4,21 +4,23 @@ use cortana_core::{
     RunContext, ToolCall, ToolResult,
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::{
     collections::VecDeque,
     fs,
-    os::unix::fs::symlink,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::Notify;
 
 use super::*;
+#[cfg(unix)]
+use crate::policy::{ApprovalMode, FilePattern};
 use crate::{
     app::INTERJECTION_FRAME,
     attachments,
     hub::MOVE_IGNORE_FRAME,
-    policy::{ApprovalMode, FilePattern},
     test_support::{Temp, local_policy},
 };
 
@@ -182,6 +184,7 @@ async fn creation(tape: &Tape, args: Value, id: u64, error: bool) {
 }
 
 impl Fixture {
+    #[cfg(unix)]
     fn open_sqlite_topic(&mut self) {
         let path = self.temp.0.join("transcripts.db");
         let store = cortana_store_sqlite::SqliteTapeStore::open(path).unwrap();
@@ -294,7 +297,14 @@ async fn same_topic_multi_turn_offline_read_outside_temporary_cwd() {
     assert_eq!(data["targets"][0]["outside_cwd"], true);
     assert_eq!(
         data["targets"][0]["path"],
-        json!(f.temp.0.join("platform-api/apps/models/models.py"))
+        json!(
+            f.temp
+                .0
+                .join("platform-api")
+                .join("apps")
+                .join("models")
+                .join("models.py")
+        )
     );
     assert_eq!(data["session_title"], "任务标题");
     assert_eq!(data["claude_prompt_excerpt"], "工作说明");
@@ -461,6 +471,7 @@ async fn stale_full_denial_is_discarded_and_progress_does_not_change_authority()
     assert_eq!(f.fast.payload(0)["active_denials"], json!([]));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn path_command_and_explicit_ask_rules_cannot_be_overridden() {
     let mut f = Fixture::new(false);
@@ -605,6 +616,7 @@ async fn ledger_has_per_tape_and_lru_bounds() {
     assert!(ledger.fallback("0", 3).is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stale_grant_cannot_follow_a_retargeted_symlink() {
     let path = "alias/transcripts.db";
@@ -910,7 +922,11 @@ async fn system_writes_plans_and_truncated_commands_use_the_full_reviewer() {
         bash("echo test > .github/workflows/test.yml"),
         edit("~/.zshrc"),
         edit(".git/hooks/pre-commit"),
-        edit("/etc/hosts"),
+        edit(if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts"
+        } else {
+            "/etc/hosts"
+        }),
         permission(
             "Write",
             json!({"file_path":workflow, "content":"y".repeat(15000)}),
@@ -1034,6 +1050,7 @@ async fn recurring_and_unlinked_tasks_and_long_topics_keep_verified_messages() {
     assert!(data.to_string().len() < 35000 && !data.to_string().contains("EXCLUDE"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn denials_follow_only_overlapping_paths_or_the_same_broad_capability() {
     let mut f = Fixture::new(false);
@@ -1194,7 +1211,12 @@ async fn actual_targets_survive_secret_redaction_and_manual_redlines() {
     f.review.push(DENY);
     assert!(matches!(f.screen(&request).await, ClaudeDecision::Deny(_)));
     let data = f.review.payload(0);
-    assert!(data["targets"].to_string().contains("src/upload.txt"));
+    assert!(
+        data["targets"]
+            .to_string()
+            .replace("\\\\", "/")
+            .contains("src/upload.txt")
+    );
     assert!(!data.to_string().contains("LEAK"));
     let entries = f.origin.entries().await.unwrap();
     let EntryKind::Event { data, .. } = &entries.last().unwrap().kind else {
@@ -1218,6 +1240,7 @@ async fn actual_targets_survive_secret_redaction_and_manual_redlines() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn symlink_aliases_and_hidden_working_directories_are_checked_before_review() {
     let mut f = Fixture::new(false);
@@ -1233,6 +1256,7 @@ async fn symlink_aliases_and_hidden_working_directories_are_checked_before_revie
     assert_eq!((f.fast.count(), f.review.count()), (0, 0));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn routine_read_rechecks_the_link_after_loading_the_tape() {
     let f = Fixture::new(false);
@@ -1291,6 +1315,7 @@ async fn bash_non_paths() {
     assert_eq!((f.fast.count(), f.review.count()), (3, 0));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn bash_dangling_links() {
     let mut f = Fixture::task().await;

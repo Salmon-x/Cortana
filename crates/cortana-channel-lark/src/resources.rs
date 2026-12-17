@@ -145,6 +145,9 @@ pub(crate) fn private_data_dir(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let dir = fs::DirBuilder::new();
+    #[cfg(unix)]
     let mut dir = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -193,6 +196,9 @@ impl DownloadDir {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             let path = root.join(&relative);
+            #[cfg(windows)]
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

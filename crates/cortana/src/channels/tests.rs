@@ -93,6 +93,7 @@ fn process_listing_recognizes_only_the_telegram_subcommand_and_skips_self() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn process_listing_skips_telegram_commands_that_use_another_config_file() {
     let temp = Temp::new();

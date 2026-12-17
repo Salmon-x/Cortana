@@ -100,6 +100,7 @@ async fn reads(harness: &Harness) -> Vec<Value> {
     events
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -204,8 +205,11 @@ fn binary_files_are_private() {
     assert_eq!(rest, "photo.png");
     assert_eq!(prefix.len(), 12);
     assert!(prefix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    #[cfg(unix)]
     assert_eq!(mode(&path), 0o600);
+    #[cfg(unix)]
     assert_eq!(mode(&root.join("notes")), 0o700);
+    #[cfg(unix)]
     assert_eq!(mode(&root), 0o700);
 
     // The same bytes land in the same file.

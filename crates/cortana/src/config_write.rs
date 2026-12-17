@@ -1,9 +1,8 @@
 use std::{
     fmt::{self, Write as _},
-    fs::{self, File, OpenOptions, Permissions},
+    fs::{self, File},
     io::{self, Write},
     ops::Range,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -515,11 +514,10 @@ fn revision(bytes: &[u8]) -> String {
 fn lock(path: &Path) -> Result<File, ChannelError> {
     let mut sidecar = path.as_os_str().to_owned();
     sidecar.push(".lock");
-    let file = OpenOptions::new()
+    let file = cortana_platform::private_options()
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
         .open(sidecar)
         .map_err(|_| ChannelError::io())?;
     file.lock().map_err(|_| ChannelError::io())?;
@@ -529,6 +527,7 @@ fn lock(path: &Path) -> Result<File, ChannelError> {
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let directory = path.parent().expect("canonical file has a parent");
+    #[cfg(unix)]
     let parent = File::open(directory)?;
     let (temp, mut file) = loop {
         let name = format!(
@@ -537,23 +536,19 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let temp = directory.join(name);
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temp)
-        {
+        match cortana_platform::create_private(&temp) {
             Ok(file) => break (temp, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     };
     let result = (|| {
-        file.set_permissions(Permissions::from_mode(0o600))?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)?;
-        parent.sync_all()
+        #[cfg(unix)]
+        parent.sync_all()?;
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);

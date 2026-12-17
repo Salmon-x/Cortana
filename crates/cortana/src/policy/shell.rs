@@ -1,11 +1,8 @@
-use std::{
-    ffi::CString,
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use cortana_files::resolve;
+#[cfg(unix)]
+use std::{ffi::CString, fs, os::unix::fs::PermissionsExt};
 
 use super::paths::{LocalPaths, PathClass, hidden_path, hides_command_text, lexical, same};
 
@@ -397,10 +394,11 @@ impl<'a> CommandLine<'a> {
         }
         let resolved = cwd.join(script).canonicalize().ok()?;
         let metadata = resolved.metadata().ok()?;
-        if hidden_path(&resolved)
-            || !metadata.is_file()
-            || (interpreter.is_none() && metadata.permissions().mode() & 0o111 == 0)
-        {
+        #[cfg(unix)]
+        let executable = metadata.permissions().mode() & 0o111 != 0;
+        #[cfg(windows)]
+        let executable = false;
+        if hidden_path(&resolved) || !metadata.is_file() || (interpreter.is_none() && !executable) {
             return None;
         }
         Some((interpreter, resolved))
@@ -958,6 +956,13 @@ pub(super) fn has_glob(word: &str) -> bool {
 }
 
 /// Expand ordinary globs within the supplied budget. The flag marks an incomplete scan.
+#[cfg(windows)]
+pub(super) fn glob_paths(_path: &Path, _budget: &mut usize) -> (Vec<PathBuf>, bool) {
+    // Windows wildcard expansion is shell-specific. Require confirmation.
+    (Vec::new(), true)
+}
+
+#[cfg(unix)]
 pub(super) fn glob_paths(path: &Path, budget: &mut usize) -> (Vec<PathBuf>, bool) {
     let mut paths = vec![PathBuf::new()];
     for part in path.components() {

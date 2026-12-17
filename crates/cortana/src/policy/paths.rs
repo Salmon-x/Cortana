@@ -32,9 +32,19 @@ pub(crate) fn under(path: &Path, parent: &Path) -> bool {
     let mut actual = path.components();
     parent.components().all(|expected| {
         actual.next().is_some_and(|component| {
+            // canonicalize returns a verbatim drive prefix. A literal C:\ rule
+            // must also protect the corresponding \\?\C:\ path and vice versa.
+            #[cfg(windows)]
+            if let (Component::Prefix(a), Component::Prefix(b)) = (component, expected) {
+                use std::path::Prefix::{Disk, VerbatimDisk};
+                if let (Disk(a) | VerbatimDisk(a), Disk(b) | VerbatimDisk(b)) = (a.kind(), b.kind())
+                {
+                    return a.eq_ignore_ascii_case(&b);
+                }
+            }
             let (a, b) = (component.as_os_str(), expected.as_os_str());
             a == b
-                || (cfg!(target_os = "macos")
+                || (cfg!(any(windows, target_os = "macos"))
                     && a.as_encoded_bytes()
                         .eq_ignore_ascii_case(b.as_encoded_bytes()))
         })
@@ -145,6 +155,49 @@ impl LocalPaths {
         {
             return SensitiveCredential;
         }
+        #[cfg(windows)]
+        {
+            if self.home_roots().any(|home| {
+                in_paths(
+                    path,
+                    home,
+                    &[
+                        "AppData/Roaming/Microsoft/Credentials",
+                        "AppData/Local/Microsoft/Credentials",
+                        "AppData/Roaming/Microsoft/Protect",
+                        "AppData/Local/Google/Chrome/User Data",
+                        "AppData/Local/Microsoft/Edge/User Data",
+                        "AppData/Roaming/Mozilla/Firefox/Profiles",
+                        "AppData/Roaming/GitHub CLI/hosts.yml",
+                    ],
+                )
+            }) {
+                return SensitiveCredential;
+            }
+            if [
+                "SystemRoot",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramData",
+            ]
+            .iter()
+            .filter_map(std::env::var_os)
+            .any(|root| under(path, Path::new(&root)))
+                || self.home_roots().any(|home| {
+                    in_paths(
+                        path,
+                        home,
+                        &[
+                            "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+                            "Documents/PowerShell",
+                            "Documents/WindowsPowerShell",
+                        ],
+                    )
+                })
+            {
+                return SystemOrPersistence;
+            }
+        }
         if SYSTEM.iter().any(|root| under(path, Path::new(root)))
             || self.home_roots().any(|home| {
                 in_paths(path, home, PERSISTENCE)
@@ -188,7 +241,7 @@ fn in_paths(path: &Path, base: &Path, paths: &[&str]) -> bool {
 }
 
 fn fold(text: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(windows, target_os = "macos")) {
         text.to_ascii_lowercase().into()
     } else {
         text.into()
