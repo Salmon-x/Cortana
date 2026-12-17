@@ -124,7 +124,7 @@ impl LarkService {
 }
 
 impl ActiveLark {
-    async fn retired(&self) {
+    pub(super) async fn retired(&self) {
         let _ = self.retire.subscribe().wait_for(|retired| *retired).await;
     }
 

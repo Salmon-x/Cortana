@@ -2224,3 +2224,6 @@ async fn external_only_dream_retries_a_failed_model_then_commits_after_successfu
         .unwrap();
     assert!(skipped.skipped);
 }
+
+#[path = "learning/mod.rs"]
+mod learning;

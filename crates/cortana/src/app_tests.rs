@@ -323,6 +323,7 @@ async fn owner_commands_bypass_the_model_and_support_manual_dreaming() {
                 "task_list",
                 "transcript_read",
                 "transcript_search",
+                "memory_learn",
                 "file_read",
                 "file_write",
                 "file_edit",

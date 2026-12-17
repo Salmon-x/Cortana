@@ -76,6 +76,9 @@ impl Hook for ToolPolicy {
             &self.guidance
         };
         request.system.push_str(guide);
+        if request.tools.iter().any(|tool| tool.name == "memory_learn") {
+            request.system.push_str("\n- Use memory_learn only when the owner explicitly asks you in the current message to learn or re-learn a topic or source (they do not need to say \"knowledge graph\"). Keep topic and focus faithful to the owner's request. Let memory_learn perform the discovery scan—do not pre-read or re-read those raw source files with file_read in the outer chat; after memory_learn commits, reply from its report (or view committed /memories/knowledge/ pages if needed). Never use memory_learn for ordinary Q&A, reading, or summarizing files.");
+        }
         if cortana_live::origin(run) == crate::desktop::DESKTOP_TAPE
             && request.tools.iter().any(|tool| tool.name == "mcp_call")
         {

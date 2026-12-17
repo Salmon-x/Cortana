@@ -161,7 +161,7 @@ fn owner_messages(entries: &[TapeEntry], task: bool) -> impl Iterator<Item = &st
 }
 
 /// Only source-verified owner text, retaining entry IDs for freshness checks.
-pub(super) fn owner_entries(
+pub(crate) fn owner_entries(
     entries: &[TapeEntry],
     task: bool,
 ) -> impl Iterator<Item = (&TapeEntry, &str)> {

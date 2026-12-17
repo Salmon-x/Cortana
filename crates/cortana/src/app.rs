@@ -32,6 +32,7 @@ use crate::{
     claude_prompts::Owners,
     hub::{ActiveConversationWork, Hub},
     lark::{LarkDreamSource, LarkService, LarkToolSource},
+    learn::LearnToolSource,
     loop_guard::LoopGuard,
     mcp_prompts::{clip, one_line},
     owner_scope::{OWNER_SPACE, OwnerScope, TapeTopic, TelegramPolicy},
@@ -47,6 +48,19 @@ use crate::{
 
 /// Run-state key storing the logical topic routing space (`"owner"` or an isolated channel).
 pub(super) const SPACE_STATE_KEY: &str = "cortana.space";
+
+/// Strip one optional Markdown fence around a model's JSON response.
+pub(super) fn unfence(text: &str) -> &str {
+    let text = text.trim();
+    if let Some((opening, rest)) = text.split_once('\n')
+        && matches!(opening.trim_end(), "```json" | "```")
+        && let Some((body, closing)) = rest.rsplit_once('\n')
+        && closing.trim_start() == "```"
+    {
+        return body.trim();
+    }
+    text
+}
 
 pub(super) fn run_space(run: &RunContext) -> &str {
     run.state
@@ -201,6 +215,10 @@ impl App {
             JudgeKind::OpenAi => judge.clone(),
             JudgeKind::TypeSafe => model.clone(),
         };
+        let learn_judge = match settings.judge_kind {
+            JudgeKind::OpenAi => title_model.clone(),
+            JudgeKind::TypeSafe => settings.compact_model.clone(),
+        };
         let mut topic_config = TopicsConfig::new(
             judge,
             settings.judge_kind,
@@ -257,6 +275,21 @@ impl App {
             .file_delivery
             .as_ref()
             .map(|(owners, _)| owners.clone());
+        builder = builder.tool_source(Arc::new(LearnToolSource {
+            model: model.clone(),
+            judge: learn_judge,
+            memory: memory.clone(),
+            store: store.clone(),
+            lark: lark.clone(),
+            files: settings
+                .file_delivery
+                .as_ref()
+                .map(|(_, policy)| policy.clone()),
+            owner_scope: owner_scope.clone(),
+            conversations: conversations.clone(),
+            clock: live.hook(),
+            consumed: Default::default(),
+        }));
         if let Some((owners, config)) = settings.file_delivery {
             builder = builder.tool_source(Arc::new(SendFile::new(
                 owners,

@@ -176,6 +176,7 @@ pub(crate) fn summarize_turn_tool(name: &str, args: &Value) -> Option<String> {
             None => path.to_owned(),
         }),
         "file_write" | "file_edit" | "send_file" => first(&["path"]),
+        "memory_learn" => first(&["topic"]),
         "memory" => {
             let command = text("command")?;
             Some(
@@ -1511,6 +1512,7 @@ mod tests {
             ),
             ("file_edit", json!({"path":"notes.md"}), Some("notes.md")),
             ("send_file", json!({"path":"notes.md"}), Some("notes.md")),
+            ("memory_learn", json!({"topic":"Atlas"}), Some("Atlas")),
             (
                 "memory",
                 json!({"command":"view", "path":"MEMORY.md"}),

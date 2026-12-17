@@ -1,9 +1,10 @@
 mod claude_code;
 mod config_diff;
 mod judge;
-mod owner_context;
+pub(crate) mod owner_context;
 mod paths;
 mod rules;
+mod secrets;
 pub(crate) mod shell;
 
 use std::path::Path;
@@ -20,6 +21,7 @@ pub(crate) use judge::{
 };
 pub(crate) use paths::{LocalPaths, hidden_path, hides_command_text, same, under};
 pub(crate) use rules::{FilePattern, FileRules, ShellRules};
+pub(crate) use secrets::{contains_secret, redact_secrets};
 
 use paths::PathClass;
 use shell::CommandLine;
@@ -86,6 +88,33 @@ pub(crate) struct LocalPolicy {
 }
 
 impl LocalPolicy {
+    /// Learning can only use preauthorized ordinary files, without prompting.
+    pub(crate) fn learn_read(&self, display: &Path, resolved: &Path) -> Result<(), &'static str> {
+        if !self.files_enabled {
+            return Err("files disabled");
+        }
+        if hidden_path(display)
+            || hidden_path(resolved)
+            || self.paths.classify(display, resolved) != PathClass::Normal
+        {
+            return Err("protected file or hidden characters");
+        }
+        if self
+            .file_rules
+            .ask
+            .iter()
+            .any(|r| r.asks(display, resolved))
+        {
+            return Err("files.ask requires approval");
+        }
+        if self.file_mode == ApprovalMode::Ask
+            && !self.file_rules.allow.iter().any(|r| r.allows(resolved))
+        {
+            return Err("not preauthorized");
+        }
+        Ok(())
+    }
+
     pub(crate) fn send_deferred(&self) -> bool {
         !self.files_enabled || self.file_mode == ApprovalMode::Auto
     }

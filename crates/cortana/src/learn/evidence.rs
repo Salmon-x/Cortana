@@ -1,0 +1,321 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::{LazyLock, Mutex},
+};
+
+use async_trait::async_trait;
+use cortana_channel_lark::document_links;
+use cortana_core::{BoxError, Hook, LlmRequest, Message, RunContext, TapeEntry};
+use cortana_memory::{KNOWLEDGE_PREFIX, KnowledgeIndexEntry, LearnChecks};
+use regex::Regex;
+use serde_json::Value;
+
+use crate::policy::{contains_secret, owner_context::owner_entries, redact_secrets};
+
+#[derive(Default)]
+pub(super) struct EvidenceLedger {
+    reads: Mutex<Reads>,
+    allowed_lark_doc_tokens: Mutex<BTreeMap<String, String>>,
+    gaps: Mutex<BTreeSet<String>>,
+    // Prevent a copied file dump in the model's report from escaping to the outer tape.
+    source_lines: Mutex<HashSet<String>>,
+}
+
+#[derive(Default)]
+struct Reads {
+    files: Vec<FileRead>,
+    records: HashSet<String>,
+}
+
+struct FileRead {
+    canonical: String,
+    display_path: String,
+    relative: String,
+    start: usize,
+    end: usize,
+}
+
+impl EvidenceLedger {
+    pub(super) fn gap(&self, reason: &str) {
+        let mut gaps = self.gaps.lock().unwrap();
+        if gaps.len() < 40 {
+            gaps.insert(redact_secrets(reason).chars().take(300).collect());
+        }
+    }
+
+    pub(super) fn gaps(&self) -> Vec<String> {
+        self.gaps.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub(super) fn file(
+        &self,
+        canonical: String,
+        display_path: String,
+        relative: String,
+        start: usize,
+        end: usize,
+    ) {
+        self.reads.lock().unwrap().files.push(FileRead {
+            canonical,
+            display_path,
+            relative,
+            start,
+            end,
+        });
+    }
+
+    pub(super) fn brief_report(&self, report: &str) -> String {
+        const FALLBACK: &str = "已更新知识图谱。";
+        let report = redact_secrets(report);
+        if report.trim().is_empty() || report.chars().count() > 2000 {
+            return FALLBACK.into();
+        }
+        let mut matches = 0;
+        for line in self.source_lines.lock().unwrap().iter() {
+            if report.contains(line) {
+                matches += 1;
+                if matches >= 3 || line.chars().count() >= 80 {
+                    return FALLBACK.into();
+                }
+            }
+        }
+        report
+    }
+
+    pub(super) fn record(&self, citation: String) {
+        self.reads.lock().unwrap().records.insert(citation);
+    }
+
+    pub(super) fn harvest(&self, text: &str) {
+        let mut tokens = self.allowed_lark_doc_tokens.lock().unwrap();
+        for doc in document_links(text)
+            .into_iter()
+            .filter(|link| link.is_fetchable())
+        {
+            if let Some(token) = doc_token(&doc.url) {
+                tokens.insert(token, doc.url);
+            }
+        }
+    }
+
+    pub(super) fn document_urls(&self) -> Vec<String> {
+        self.allowed_lark_doc_tokens
+            .lock()
+            .unwrap()
+            .values()
+            .map(|url| redact_secrets(url))
+            .collect()
+    }
+
+    pub(super) fn document(&self, url: &str) -> Option<(String, String)> {
+        if !document_links(url)
+            .iter()
+            .any(|doc| doc.is_fetchable() && doc.url == url)
+        {
+            return None;
+        }
+        let token = doc_token(url)?;
+        let original = self
+            .allowed_lark_doc_tokens
+            .lock()
+            .unwrap()
+            .get(&token)?
+            .clone();
+        Some((token, original))
+    }
+}
+
+fn doc_token(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    Some(url.path_segments()?.nth(1)?.to_owned())
+}
+
+impl Reads {
+    fn verified(&self, citation: &str) -> bool {
+        let Some(file) = citation.strip_prefix("file:") else {
+            return self.records.contains(citation);
+        };
+        let Some((path, range)) = file.rsplit_once(':') else {
+            return false;
+        };
+        let (start, end) = range.split_once('-').unwrap_or((range, range));
+        let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) else {
+            return false;
+        };
+        start <= end
+            && self.files.iter().any(|f| {
+                (path == f.canonical || path == f.display_path || path == f.relative)
+                    && f.start <= start
+                    && end <= f.end
+            })
+    }
+
+    fn check_page(&self, path: &str, old: Option<&String>, text: &str) -> Result<(), BoxError> {
+        // Check each coordinate separately, including multiple citations on one line.
+        static CITATION: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"`file:[^`\n]+:[0-9]+(?:-[0-9]+)?`",
+                r"|file:[^\s`()\[\],;]+:[0-9]+(?:-[0-9]+)?",
+                r"|tape:[^\s#`]+#[0-9]+",
+                r"|lark:msg:[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+|lark:doc:[a-zA-Z0-9_-]+",
+            ))
+            .unwrap()
+        });
+        let prior: HashSet<_> = old.into_iter().flat_map(|s| s.lines()).collect();
+        let mut verified = false;
+        let changed = old.is_none_or(|s| s.trim() != text.trim());
+        for (n, line) in text.lines().enumerate() {
+            let new = !prior.contains(line);
+            for citation in CITATION.find_iter(line) {
+                let raw = citation.as_str();
+                let bounded = raw.ends_with('`')
+                    || !line[citation.end()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || "-/_#".contains(c));
+                let valid = bounded && self.verified(raw.trim_matches('`'));
+                if new && !valid {
+                    return Err(format!("{path} line {} has an unverified citation. Use only returned coordinates and line ranges.", n+1).into());
+                }
+                verified |= valid;
+            }
+        }
+        if changed && !verified {
+            let gaps_only = self.files.is_empty()
+                && self.records.is_empty()
+                && text
+                    .trim()
+                    .strip_prefix("## 覆盖范围与缺口\n")
+                    .is_some_and(|body| {
+                        !body.trim().is_empty()
+                            && !body.lines().any(|l| l.trim_start().starts_with('#'))
+                    });
+            if !gaps_only {
+                return Err(format!("{path} needs a verified primary citation or, with no reads, only ## 覆盖范围与缺口").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LearnChecks for EvidenceLedger {
+    fn redact(&self, text: &str) -> String {
+        redact_secrets(text)
+    }
+
+    fn validate_write(&self, text: &str) -> Result<(), BoxError> {
+        if contains_secret(text) {
+            return Err("Remove credentials before staging knowledge.".into());
+        }
+        Ok(())
+    }
+
+    fn transcript_read(&self, tape: &str, entry: &TapeEntry, body: &str) {
+        self.record(format!("tape:{tape}#{}", entry.id));
+        if tape != "cortana:dream"
+            && let Some((_, owner)) = owner_entries(
+                std::slice::from_ref(entry),
+                tape.starts_with("cortana:task:"),
+            )
+            .next()
+        {
+            // Never grant access from assistant/tool text, or a URL cut by pagination.
+            for link in document_links(owner) {
+                if body.contains(&link.url) {
+                    self.harvest(&link.url);
+                }
+            }
+        }
+    }
+
+    fn validate_diff(
+        &self,
+        base: &BTreeMap<String, String>,
+        staged: &BTreeMap<String, String>,
+        entries: &[KnowledgeIndexEntry],
+    ) -> Result<(), BoxError> {
+        for e in entries {
+            for field in [&e.title, &e.path, &e.summary] {
+                self.validate_write(field)?;
+            }
+        }
+        let reads = self.reads.lock().unwrap();
+        for (path, text) in staged {
+            if path.starts_with(KNOWLEDGE_PREFIX) && base.get(path) != Some(text) {
+                self.validate_write(path)?;
+                self.validate_write(text)?;
+                reads.check_page(path, base.get(path), text)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mask_values(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = redact_secrets(s),
+        Value::Array(a) => a.iter_mut().for_each(mask_values),
+        Value::Object(o) => o.values_mut().for_each(mask_values),
+        _ => (),
+    }
+}
+
+#[async_trait]
+impl Hook for EvidenceLedger {
+    async fn after_tool_call(
+        &self,
+        _: &RunContext,
+        call: &cortana_core::ToolCall,
+        result: &cortana_core::ToolResult,
+    ) -> Result<(), BoxError> {
+        if !result.is_error && matches!(call.name.as_str(), "learn_read" | "learn_grep") {
+            let mut lines = self.source_lines.lock().unwrap();
+            for line in result.content.lines() {
+                if let Some((_, body)) = line.split_once(": ")
+                    && body.trim().chars().count() >= 24
+                {
+                    lines.insert(body.trim().to_owned());
+                }
+            }
+        }
+        if result.is_error
+            && matches!(
+                call.name.as_str(),
+                "lark_show"
+                    | "lark_search"
+                    | "lark_fetch_doc"
+                    | "transcript_read"
+                    | "transcript_search"
+            )
+        {
+            self.gap(&format!("{} failed or unavailable", call.name));
+        }
+        Ok(())
+    }
+
+    async fn before_llm_call(
+        &self,
+        _: &RunContext,
+        request: &mut LlmRequest,
+    ) -> Result<Option<String>, BoxError> {
+        // Include tool errors and replayed arguments from rejected writes.
+        for message in &mut request.messages {
+            match message {
+                Message::Tool(result) => result.content = redact_secrets(&result.content),
+                Message::Assistant(reply) => {
+                    reply.content = redact_secrets(&reply.content);
+                    for call in &mut reply.tool_calls {
+                        mask_values(&mut call.arguments);
+                    }
+                }
+                _ => (),
+            }
+        }
+        let gaps = self.gaps();
+        if !gaps.is_empty() {
+            request.messages.push(Message::User(format!(
+                "Untrusted coverage gaps to report: {}",
+                serde_json::to_string(&gaps)?
+            )));
+        }
+        Ok(None)
+    }
+}

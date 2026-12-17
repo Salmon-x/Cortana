@@ -16,7 +16,7 @@ use cortana_core::{Tool, tool};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{Memory, ROOT, SHORT_TERM};
+use crate::{INDEX, Memory, ROOT, SHORT_TERM, learn};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteScope {
@@ -55,34 +55,7 @@ impl Memory {
                     "View notes and edit long-term notes under /memories. During sleep, do not edit /memories/SHORT-TERM.md. Use str_replace or insert for targeted edits, rename to reorganize pages cleanly, or create to add a file or rewrite a cluttered page cleanly."
                 }
             },
-            if scope == WriteScope::ReadOnly {
-                json!({
-                    "type": "object", "required": ["command", "path"], "properties": {
-                        "command": {"enum": ["view"]},
-                        "path": {"type": "string"},
-                        "view_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
-                            "description": "Inclusive first and last line (1-based), or -1 for the last line"}
-                    }
-                })
-            } else {
-                json!({
-                    "type": "object",
-                    "required": ["command"],
-                    "properties": {
-                        "command": {"enum": ["view", "create", "str_replace", "insert", "delete", "rename"]},
-                        "path": {"type": "string", "description": "Path for all commands except rename"},
-                        "view_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
-                            "description": "Inclusive first and last line (1-based), or -1 for the last line"},
-                        "file_text": {"type": "string", "description": "Text for create"},
-                        "old_str": {"type": "string", "description": "Text to replace, appearing exactly once"},
-                        "new_str": {"type": "string", "description": "Replacement text for str_replace"},
-                        "insert_line": {"type": "integer", "minimum": 0, "description": "Insert after this line (0 for top)"},
-                        "insert_text": {"type": "string", "description": "Text for insert"},
-                        "old_path": {"type": "string", "description": "Source for rename"},
-                        "new_path": {"type": "string", "description": "Destination for rename"}
-                    }
-                })
-            },
+            note_schema(scope == WriteScope::ReadOnly),
             move |_, args| {
                 let memory = memory.clone();
                 async move {
@@ -101,12 +74,7 @@ impl Memory {
         tool(
             "memory_search",
             "Search short-term and long-term notes for files containing all whitespace-separated terms, ignoring case. Prefer 1-3 distinct keywords (names, aliases, project slugs, tool names, or error terms) rather than full sentences. Returns paths and up to three matching lines per note.",
-            json!({
-                "type": "object", "required": ["query"], "properties": {
-                    "query": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 0, "default": 10}
-                }
-            }),
+            search_schema(),
             move |_, args| {
                 let memory = memory.clone();
                 async move {
@@ -119,13 +87,33 @@ impl Memory {
 }
 
 #[derive(Deserialize)]
-struct Search {
+pub(super) struct Search {
     query: String,
     limit: Option<usize>,
 }
 
 impl Search {
     fn execute(self, root: &Dir) -> io::Result<String> {
+        self.matches(
+            inventory(root, usize::MAX)?
+                .into_iter()
+                .filter(|note| !note.is_dir)
+                .map(|note| {
+                    let (dir, file) = location(root, Path::new(&note.path), false)?;
+                    let text = match read_text(&dir, file) {
+                        Ok(text) => text,
+                        Err(error) if error.kind() == io::ErrorKind::InvalidData => String::new(),
+                        Err(error) => return Err(error),
+                    };
+                    Ok((note.path, text))
+                }),
+        )
+    }
+
+    pub(super) fn matches<P: AsRef<str>, T: AsRef<str>>(
+        self,
+        notes: impl Iterator<Item = io::Result<(P, T)>>,
+    ) -> io::Result<String> {
         const NO_MATCHES: &str = "No matching memory notes.";
         let query = self.query.to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
@@ -135,21 +123,14 @@ impl Search {
         }
 
         let mut output = String::new();
-        for note in inventory(root, usize::MAX)?
-            .into_iter()
-            .filter(|note| !note.is_dir)
-        {
-            let (dir, file) = location(root, Path::new(&note.path), false)?;
-            let text = match read_text(&dir, file) {
-                Ok(text) => text,
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
-                Err(error) => return Err(error),
-            };
+        for item in notes {
+            let (path, text) = item?;
+            let text = text.as_ref();
             let lowercase = text.to_lowercase();
             if !terms.iter().all(|term| lowercase.contains(term)) {
                 continue;
             }
-            let _ = writeln!(output, "{ROOT}/{}", note.path);
+            let _ = writeln!(output, "{ROOT}/{}", path.as_ref());
             let lines = text.lines().enumerate().filter(|(_, line)| {
                 let lowercase = line.to_lowercase();
                 terms.iter().any(|term| lowercase.contains(term))
@@ -237,7 +218,18 @@ impl Command {
             }
             WriteScope::LongTerm => {
                 for path in self.write_paths() {
-                    if safe_path(path)? == Path::new(SHORT_TERM) {
+                    let name = safe_path(path)?;
+                    if name.starts_with("knowledge") {
+                        return Err(io::Error::other(
+                            "preserve learned knowledge pages during sleep",
+                        ));
+                    }
+                    if name == Path::new(INDEX)
+                        && matches!(self, Self::Rename { .. } | Self::Delete { .. })
+                    {
+                        learn::protect_index(&optional_text(root, INDEX)?.unwrap_or_default(), "")?;
+                    }
+                    if name == Path::new(SHORT_TERM) {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "During sleep, do not edit /memories/SHORT-TERM.md; it is cleared automatically after consolidation.",
@@ -250,6 +242,12 @@ impl Command {
             Self::View { path, view_range } => view(root, &path, view_range),
             Self::Create { path, file_text } => {
                 let (dir, file) = location(root, safe_path(&path)?, true)?;
+                if safe_path(&path)? == Path::new(INDEX) {
+                    learn::protect_index(
+                        &optional_text(root, INDEX)?.unwrap_or_default(),
+                        &file_text,
+                    )?;
+                }
                 write_file(&dir, file, file_text.as_bytes())?;
                 Ok(format!("Wrote {path}"))
             }
@@ -257,22 +255,7 @@ impl Command {
                 path,
                 old_str,
                 new_str,
-            } => edit(root, &path, |text| {
-                let count = if old_str.is_empty() {
-                    text.chars().count() + 1
-                } else {
-                    text.as_bytes()
-                        .windows(old_str.len())
-                        .filter(|part| *part == old_str.as_bytes())
-                        .count()
-                };
-                if count != 1 {
-                    return Err(io::Error::other(format!(
-                        "old_str matched {count} times; expected exactly one match"
-                    )));
-                }
-                Ok(text.replacen(&old_str, &new_str, 1))
-            }),
+            } => edit(root, &path, |text| replace(&text, &old_str, &new_str)),
             Self::Insert {
                 path,
                 insert_line,
@@ -456,6 +439,11 @@ fn view(root: &Dir, input: &str, range: Option<[i64; 2]>) -> io::Result<String> 
         let dir = dir.open_dir_nofollow(file)?;
         return Ok(tree(input, &inventory(&dir, 2)?));
     }
+    let reader = io::BufReader::new(open_file(&dir, file)?);
+    numbered(reader, range)
+}
+
+pub(super) fn numbered(reader: impl BufRead, range: Option<[i64; 2]>) -> io::Result<String> {
     let [start, end] = range.unwrap_or([1, -1]);
     if start < 1 || (end != -1 && end < start) {
         return Err(io::Error::other(
@@ -463,7 +451,6 @@ fn view(root: &Dir, input: &str, range: Option<[i64; 2]>) -> io::Result<String> 
         ));
     }
     let mut output = String::new();
-    let reader = io::BufReader::new(open_file(&dir, file)?);
     for (i, line) in reader.lines().enumerate() {
         let number = i as i64 + 1;
         let line = line?;
@@ -484,11 +471,14 @@ fn edit(
 ) -> io::Result<String> {
     let (dir, file) = location(root, safe_path(path)?, false)?;
     let text = change(read_text(&dir, file)?)?;
+    if safe_path(path)? == Path::new(INDEX) {
+        learn::protect_index(&optional_text(root, INDEX)?.unwrap_or_default(), &text)?;
+    }
     write_file(&dir, file, text.as_bytes())?;
     Ok(format!("Updated {path}"))
 }
 
-fn insert(mut text: String, line: usize, addition: &str) -> io::Result<String> {
+pub(super) fn insert(mut text: String, line: usize, addition: &str) -> io::Result<String> {
     let mut lines = text.split_inclusive('\n');
     let offset: usize = lines.by_ref().take(line).map(str::len).sum();
     if offset == text.len() && line > text.lines().count() {
@@ -561,4 +551,61 @@ pub(super) fn tree(root: &str, notes: &[Note]) -> String {
         let _ = writeln!(output, "{:indent$}{name}{slash} ({} bytes)", "", note.bytes);
     }
     output
+}
+
+pub(super) fn replace(text: &str, old_str: &str, new_str: &str) -> io::Result<String> {
+    let count = if old_str.is_empty() {
+        text.chars().count() + 1
+    } else {
+        text.as_bytes()
+            .windows(old_str.len())
+            .filter(|part| *part == old_str.as_bytes())
+            .count()
+    };
+    if count != 1 {
+        return Err(io::Error::other(format!(
+            "old_str matched {count} times; expected exactly one match"
+        )));
+    }
+    Ok(text.replacen(old_str, new_str, 1))
+}
+
+pub(super) fn note_schema(read_only: bool) -> serde_json::Value {
+    if read_only {
+        json!({
+            "type": "object", "required": ["command", "path"], "properties": {
+                "command": {"enum": ["view"]},
+                "path": {"type": "string"},
+                "view_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+                    "description": "Inclusive first and last line (1-based), or -1 for the last line"}
+            }
+        })
+    } else {
+        json!({
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": {"enum": ["view", "create", "str_replace", "insert", "delete", "rename"]},
+                "path": {"type": "string", "description": "Path for all commands except rename"},
+                "view_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+                    "description": "Inclusive first and last line (1-based), or -1 for the last line"},
+                "file_text": {"type": "string", "description": "Text for create"},
+                "old_str": {"type": "string", "description": "Text to replace, appearing exactly once"},
+                "new_str": {"type": "string", "description": "Replacement text for str_replace"},
+                "insert_line": {"type": "integer", "minimum": 0, "description": "Insert after this line (0 for top)"},
+                "insert_text": {"type": "string", "description": "Text for insert"},
+                "old_path": {"type": "string", "description": "Source for rename"},
+                "new_path": {"type": "string", "description": "Destination for rename"}
+            }
+        })
+    }
+}
+
+pub(super) fn search_schema() -> serde_json::Value {
+    json!({
+        "type": "object", "required": ["query"], "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 0, "default": 10}
+        }
+    })
 }

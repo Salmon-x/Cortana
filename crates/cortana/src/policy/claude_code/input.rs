@@ -1,89 +1,23 @@
 //! Prepare model input without changing the arguments sent back to Claude Code.
-use std::sync::LazyLock;
-
 use cortana_claude_code::Permission;
-use regex::{Captures, Regex};
 use serde_json::{Value, json};
 
 use super::Category;
-use crate::policy::{judge::sanitize_review_reason, paths::invisible};
+use crate::policy::{
+    judge::sanitize_review_reason,
+    secrets::{MASK, sensitive},
+};
 
-const MASK: &str = "[REDACTED]";
 const PREVIEW: usize = 12 * 1024;
 
-fn sensitive(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "token"
-            | "api_key"
-            | "apikey"
-            | "key"
-            | "secret"
-            | "password"
-            | "passwd"
-            | "auth"
-            | "sig"
-            | "signature"
-            | "access_token"
-            | "refresh_token"
-            | "client_secret"
-            | "session"
-            | "cookie"
-            | "authorization"
-            | "x-api-key"
-    )
-}
-
-/// Redact before excerpting so that a cut cannot expose the tail of a secret.
-/// Keep the original spelling and order of ordinary query parameters.
+/// Redact before excerpting so a cut cannot expose the tail of a secret.
 pub(super) fn redact(text: &str) -> String {
-    static PEM: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)-----BEGIN[ \t]+(?:[a-z0-9-]+[ \t]+)*PRIVATE[ \t]+KEY-----.*?(?:-----END[ \t]+(?:[a-z0-9-]+[ \t]+)*PRIVATE[ \t]+KEY-----|\z)").unwrap()
-    });
-    static USER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"://[^\s/?#<>"']+@"#).unwrap());
-    static PARAM: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"([?&#])([^\s?&#=<>"']+)=([^\s&#<>"'，。；、）]*)"#).unwrap()
-    });
-    static CURL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?im)(\bcurl\b[^\n]*?[ \t](?:-[a-z]*u[ \t]*|--user(?:=|[ \t]+)))(?:"[^"\n]*"|'[^'\n]*'|[^\s，。；、）]+)"#,
-        ).unwrap()
-    });
-    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?imx)
-        (?-u:\b)(?:cookie["']?[\x20\t]*:|authorization["']?[\x20\t]*[:=][\x20\t]*digest\b)[^\n]*
-        | (?-u:\b)(?:sk-|ghp_|gho_|github_pat_|glpat-|xoxb-|xoxp-|AKIA|AIza)[a-z0-9_-]+
-        | (?P<name>
-            (?-u:\b)(?:[a-z0-9_]+_)?(?:api[_-]?key|x-api-key|token|secret|password|passwd|authorization|cookie)
-            ["']?[\x20\t]*[:=][\x20\t]*(?:(?:bearer|basic|token)[\x20\t]+)?
-            | (?-u:\b)bearer[\x20\t]+
-        ) (?:"[^"\n]*"|'[^'\n]*'|[^\s&\#,，。；、）]+)
-    "#).unwrap()
-    });
-    let text = PEM.replace_all(text, MASK);
-    let text = USER.replace_all(&text, "://[REDACTED]@");
-    let text = PARAM.replace_all(&text, |c: &Captures<'_>| {
-        let key = url::form_urlencoded::parse(c[2].as_bytes()).next();
-        if key.is_some_and(|(key, _)| sensitive(&key)) {
-            format!("{}{}={MASK}", &c[1], &c[2])
-        } else {
-            c[0].to_owned()
-        }
-    });
-    let text = CURL.replace_all(&text, "$1[REDACTED]");
-    CREDENTIAL
-        .replace_all(&text, "$name[REDACTED]")
-        .into_owned()
+    crate::policy::redact_secrets(text)
 }
 
 /// Join invisible splits in owner evidence before masking credentials.
 pub(super) fn owner_text(text: &str) -> String {
-    redact(
-        &text
-            .chars()
-            .filter(|&c| !invisible(c) || matches!(c, '\n' | '\t'))
-            .collect::<String>(),
-    )
+    redact(&crate::policy::secrets::visible(text))
 }
 
 /// Sanitize a single line before persisting it or returning it to the child.

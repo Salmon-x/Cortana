@@ -13,6 +13,7 @@ mod expand;
 mod file_prompts;
 mod hub;
 mod lark;
+mod learn;
 mod loop_guard;
 mod mcp_prompts;
 mod owner_scope;

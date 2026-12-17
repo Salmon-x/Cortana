@@ -4,7 +4,7 @@ use cortana_core::{BoxError, EntryKind, Message, TapeEntry, TapeStore, Tool, too
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{DREAM_TAPE, Memory, State, format_utc};
+use crate::{DREAM_TAPE, LearnChecks, Memory, State, format_utc};
 
 const MAX_CHAR_LIMIT: usize = 50_000;
 const MAX_TOTAL_READ_CHARS: usize = 50_000;
@@ -29,6 +29,24 @@ struct Read {
 impl Memory {
     /// Expose `transcript_search` and `transcript_read` for registered tapes and dreaming.
     pub fn transcript_tools(&self, store: Arc<dyn TapeStore>) -> Vec<Arc<dyn Tool>> {
+        self.lookup_tools(store, None)
+    }
+
+    /// Filter transcript text before clipping and observe only the entries actually returned.
+    pub fn learning_transcript_tools(
+        &self,
+        store: Arc<dyn TapeStore>,
+        checks: Arc<dyn LearnChecks>,
+    ) -> Vec<Arc<dyn Tool>> {
+        self.lookup_tools(store, Some(checks))
+    }
+
+    fn lookup_tools(
+        &self,
+        store: Arc<dyn TapeStore>,
+        checks: Option<Arc<dyn LearnChecks>>,
+    ) -> Vec<Arc<dyn Tool>> {
+        let search_checks = checks.clone();
         let search_memory = self.clone();
         let search_store = store.clone();
         let search = tool(
@@ -45,7 +63,12 @@ impl Memory {
             move |_, args| {
                 let memory = search_memory.clone();
                 let store = search_store.clone();
-                async move { memory.search(&*store, serde_json::from_value(args)?).await }
+                let checks = search_checks.clone();
+                async move {
+                    memory
+                        .search(&*store, serde_json::from_value(args)?, checks.as_deref())
+                        .await
+                }
             },
         );
         let read_memory = self.clone();
@@ -63,7 +86,12 @@ impl Memory {
             move |_, args| {
                 let memory = read_memory.clone();
                 let store = store.clone();
-                async move { memory.read(&*store, serde_json::from_value(args)?).await }
+                let checks = checks.clone();
+                async move {
+                    memory
+                        .read(&*store, serde_json::from_value(args)?, checks.as_deref())
+                        .await
+                }
             },
         );
         vec![search, read]
@@ -79,7 +107,12 @@ impl Memory {
         }
     }
 
-    async fn search(&self, store: &dyn TapeStore, search: Search) -> Result<String, BoxError> {
+    async fn search(
+        &self,
+        store: &dyn TapeStore,
+        search: Search,
+        checks: Option<&dyn LearnChecks>,
+    ) -> Result<String, BoxError> {
         let query = search.query.unwrap_or_default().to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
         let mut hits = Vec::new();
@@ -102,6 +135,11 @@ impl Memory {
                     continue;
                 }
                 let (role, text) = describe(&entry);
+                let text = if let Some(c) = checks {
+                    c.redact(&text)
+                } else {
+                    text
+                };
                 if let Some(snippet) = matching_snippet(&text, &terms) {
                     hits.push((
                         (entry.at, entry.id, tape.clone()),
@@ -123,7 +161,12 @@ impl Memory {
         })
     }
 
-    async fn read(&self, store: &dyn TapeStore, read: Read) -> Result<String, BoxError> {
+    async fn read(
+        &self,
+        store: &dyn TapeStore,
+        read: Read,
+        checks: Option<&dyn LearnChecks>,
+    ) -> Result<String, BoxError> {
         if read.char_limit == Some(0) {
             return Err("char_limit must be at least 1".into());
         }
@@ -157,6 +200,11 @@ impl Memory {
                 break;
             }
             let (role, text) = describe(&entry);
+            let text = if let Some(c) = checks {
+                c.redact(&text)
+            } else {
+                text
+            };
             let end = char_offset.saturating_add(per_entry_limit.min(remaining));
             let (body, total_chars) = char_slice(&text, char_offset, end);
             if char_offset > 0 && char_offset >= total_chars {
@@ -175,6 +223,11 @@ impl Memory {
             } else {
                 ""
             };
+            if let Some(checks) = checks
+                && !body.is_empty()
+            {
+                checks.transcript_read(&read.tape, &entry, body);
+            }
             let line = render(&read.tape, &entry, role, body);
             let _ = writeln!(output, "{line}{suffix}");
             if truncated && show_continuation {
