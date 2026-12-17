@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { backendCommand } from './system.js';
 import type { ConfigReply } from '../shared/desktop.js';
 
 /** The main process chooses the binary and path. Secrets travel on stdin only.
@@ -17,8 +18,9 @@ export function editConfiguration(
     return Promise.resolve(failed);
   }
   return new Promise((resolve) => {
-    const child = execFile(binary, ['--config', path, 'desktop-config'], {
-      cwd, env, timeout: 15_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8',
+    const command = backendCommand(binary, ['--config', path, 'desktop-config'], env);
+    const child = execFile(command.bin, command.args, {
+      cwd, env: command.env, windowsHide: true, timeout: 15_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8',
     }, (error, response) => {
       if (error) return resolve(failed);
       try {

@@ -26,7 +26,8 @@ const configOverride = process.env.CORTANA_CONFIG ? resolve(process.env.CORTANA_
 const dist = dirname(fileURLToPath(import.meta.url));
 const entry = join(dist, 'renderer/index.html');
 const entryUrl = pathToFileURL(entry).href;
-const hotkey = 'Control+Option+Space';
+const windows = process.platform === 'win32';
+const hotkey = windows ? 'Control+Alt+Space' : 'Control+Option+Space';
 const loginItemAvailable = app.isPackaged && process.platform === 'darwin';
 const updateId = process.env.CORTANA_DESKTOP_UPDATE;
 let rendererConnected = false;
@@ -55,6 +56,7 @@ protocol.registerSchemesAsPrivileged([{
   },
 }]);
 app.setName('Cortana');
+if (windows) app.setAppUserModelId('dev.abersheeran.cortana');
 if (testMode && (!userData || !configOverride || (!app.isPackaged && !binOverride))) {
   throw new Error('Electron E2E requires temporary userData and config paths. Unpackaged tests also require CORTANA_BIN.');
 }
@@ -150,11 +152,12 @@ function backendCwd() {
 }
 
 function backendBinary() {
+  const name = windows ? 'cortana.exe' : 'cortana';
   return binOverride
-    ? (binOverride.includes('/') ? resolve(binOverride) : binOverride)
+    ? (/[\\/]/.test(binOverride) ? resolve(binOverride) : binOverride)
     : app.isPackaged
-      ? join(process.resourcesPath, 'bin/cortana')
-      : resolve(dist, '../../target/desktop/release/cortana');
+      ? join(process.resourcesPath, 'bin', name)
+      : resolve(dist, '../../target/desktop/release', name);
 }
 
 async function startBackend() {
@@ -204,11 +207,12 @@ function createWindow() {
     show: false,
     paintWhenInitiallyHidden: true,
     focusable: !testMode,
-    titleBarStyle: 'hiddenInset',
+    titleBarStyle: windows ? 'default' : 'hiddenInset',
+    autoHideMenuBar: windows,
     // Chromium must create a translucent widget before AppKit installs the glass.
     // A clear background alone lets the previous frame bleed into transparent areas.
     transparent: process.platform === 'darwin',
-    backgroundColor: '#00000000',
+    backgroundColor: windows ? (nativeTheme.shouldUseDarkColors ? '#152021' : '#f7f8f6') : '#00000000',
     webPreferences: {
       preload: join(dist, 'preload.cjs'),
       contextIsolation: true,
@@ -220,6 +224,7 @@ function createWindow() {
       backgroundThrottling: !testMode,
     },
   });
+  if (windows) window.removeMenu();
   applyWindowMaterial(window);
   const content = window.webContents;
   content.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
@@ -241,7 +246,10 @@ function createWindow() {
     }
   });
   window.on('close', (event) => {
-    if (!quitting && !testMode && process.platform === 'darwin') {
+    if (!quitting && !testMode && windows) {
+      event.preventDefault();
+      app.quit();
+    } else if (!quitting && !testMode && process.platform === 'darwin') {
       event.preventDefault();
       rememberBounds();
       window?.hide();
@@ -520,7 +528,7 @@ function configureIpc() {
   handle('reveal-attachment', async (path: unknown) => {
     if (!isAttachmentPath(path) || !knownAttachmentPaths.has(path)
       || !await stat(path).then((info) => info.isFile(), () => false)) {
-      throw new Error('无法在访达中找到此附件。');
+      throw new Error(windows ? '无法在文件资源管理器中找到此附件。' : '无法在访达中找到此附件。');
     }
     if (!testMode) shell.showItemInFolder(path);
   });

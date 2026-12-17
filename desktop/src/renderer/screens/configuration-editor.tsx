@@ -1,3 +1,4 @@
+import { isWindows, localOffset, commandKey, shortcut } from '../platform';
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type RefObject,
 } from 'react';
@@ -77,7 +78,7 @@ function SettingsNav({ page, data, navigate, channels, modified }: {
     setQuery('');
     navigate(destination);
   };
-  const available = categories.filter(({ key }) => channels || key !== 'channels');
+  const available = categories.filter(({ key }) => (!isWindows || key !== 'permissions') && (channels || key !== 'channels'));
   return <nav className="config-nav" aria-label="设置分类">
     <div className="config-nav-tools">
       <label className="search-input"><Icon name="search" />
@@ -215,11 +216,15 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
     setDraft((old) => withField(old, path, value));
   };
 
+  const setupOffset = isWindows && snapshot?.revision === 'missing' && !draft.timezone ? localOffset() : null;
   const write = async () => {
     if (!snapshot || !dirty || saving || conflict) return;
     setSaving(true);
     try {
-      const result = await api.configuration({ action: 'save', revision: snapshot.revision, edits });
+      const result = await api.configuration({
+        action: 'save', revision: snapshot.revision,
+        edits: setupOffset ? [...edits, { path: ['timezone'], value: setupOffset }] : edits,
+      });
       if (result.ok) {
         reset(result.snapshot);
         saved();
@@ -254,7 +259,7 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
   };
   useEffect(() => {
     const shortcut = (e: KeyboardEvent) => {
-      if (e.metaKey && e.key.toLowerCase() === 's' && !e.isComposing && !e.repeat && !document.querySelector('dialog[open]')) {
+      if (commandKey(e) && e.key.toLowerCase() === 's' && !e.isComposing && !e.repeat && !document.querySelector('dialog[open]')) {
         e.preventDefault();
         if (dirty && !saving && !conflict) save();
       }
@@ -283,7 +288,7 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
         <button className="button quiet" disabled={saving} onClick={() => setConfirm({
           title: '放弃所有修改？', message: '将恢复到这次编辑前的设置。', action: '放弃修改', proceed: () => reset(snapshot!),
         })}>放弃修改</button>
-        <button className="button primary" disabled={saving || conflict} onClick={save} title="保存所有更改 · ⌘S">
+        <button className="button primary" disabled={saving || conflict} onClick={save} title={'保存所有更改 · ' + shortcut('S')}>
           <Icon name="check" />{saving ? '保存中…' : '保存更改'}
         </button>
       </> : <button className={'button' + (needsRestart ? ' primary' : '')} disabled={restarting || backend.phase === 'stopping'} onClick={restart}>
@@ -294,7 +299,7 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
     <div className="config-detail">
       {(issue || needsRestart && !dirty || snapshot?.issue || snapshot?.revision === 'missing') && <div className="config-notice" data-error={!!issue}>
         <span className="grow" role={issue ? 'alert' : 'status'}>{issue ||
-          (needsRestart ? '已保存，重启后端后生效。' : snapshot?.issue || '首次使用，填写主模型后即可创建配置。')}</span>
+          (needsRestart ? '已保存，重启后端后生效。' : snapshot?.issue || '首次使用，填写主模型后即可创建配置。' + (setupOffset ? '时区将使用本机当前偏移 ' + setupOffset + '。' : ''))}</span>
         {(conflict || !snapshot && issue) && <button className="button" onClick={() => dirty ? setConfirm({
           title: '重新载入设置？', message: '将读取外部修改并放弃当前草稿。', action: '重新载入', proceed: () => void load(),
         }) : void load()}>重新载入</button>}

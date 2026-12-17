@@ -48,6 +48,7 @@ describe('desktop formatting', () => {
   });
 
   it('safely quotes the copied Claude resume command parameters', () => {
-    expect(shellQuote("/tmp/owner's project")).toBe(String.raw`'/tmp/owner'\''s project'`);
+    expect(shellQuote("/tmp/owner's project")).toBe(process.platform === 'win32'
+      ? "'/tmp/owner''s project'" : String.raw`'/tmp/owner'\''s project'`);
   });
 });

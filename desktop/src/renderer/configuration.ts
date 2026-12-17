@@ -1,3 +1,4 @@
+import { isWindows } from './platform';
 import type { ConfigEdit, ConfigTable, ConfigValue } from '../shared/desktop.js';
 import type { Channels } from '../shared/protocol.js';
 import type { IconName } from './components';
@@ -85,7 +86,13 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
       list('allow', '允许的路径', '~/Documents/**'), list('ask', '总是询问的路径', '~/Documents/private.txt'),
     ] },
   ],
-  shell: [
+  shell: isWindows ? [
+    { title: 'Windows PowerShell 5.1', path: ['shell'], detail: '以你的 Windows 账户运行命令。默认逐条确认，规则只匹配完整命令。', fields: [
+      select('approval', '审批方式', [['', '默认（每次询问）'], ['ask', '每次询问'], ['allow', '直接允许']]),
+      list('allow', '允许的命令', 'git status'), list('ask', '总是询问的命令', 'git push'),
+    ] },
+    { title: '执行环境', path: ['shell'], fields: [env] },
+  ] : [
     { title: '命令审批', path: ['shell'], detail: 'Shell 可使用你的本机账户运行命令。规则支持完整命令或以空格和 * 结尾的前缀。', fields: [
       approval, list('allow', '允许的命令', 'cargo *'), list('ask', '总是询问的命令', 'git push *'),
     ] },
@@ -280,6 +287,7 @@ export function matchingSettings(query: string, data: ConfigTable, channels?: Ch
   }
   for (const item of categories) {
     const { key: page, title, keywords } = item;
+    if (isWindows && page === 'permissions') continue;
     if (page !== 'channels' || channels) {
       if (matches([page, title, keywords].join(' '))) hits.push({ page, title });
     }

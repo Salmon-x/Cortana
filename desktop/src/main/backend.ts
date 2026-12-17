@@ -1,3 +1,4 @@
+import { platform } from 'node:process';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { isActiveChannel, type BackendState, type DesktopUpdate } from '../shared/desktop.js';
 import {
@@ -5,7 +6,7 @@ import {
 } from '../shared/protocol.js';
 import { Lines, Rpc } from './ndjson.js';
 import { RestartBackoff } from './restart-backoff.js';
-import { redactDiagnostic, type DiagnosticLog } from './system.js';
+import { backendCommand, redactDiagnostic, type DiagnosticLog } from './system.js';
 
 interface Child {
   process: ChildProcessWithoutNullStreams;
@@ -58,7 +59,10 @@ export class Backend {
       if (this.state.phase !== 'stopping') this.#set({ phase: 'fatal', error: message });
     };
     try {
-      process = spawn(bin, args, { cwd, env, stdio: 'pipe', detached: true });
+      const command = backendCommand(bin, args, env);
+      process = spawn(command.bin, command.args, {
+        cwd, env: command.env, stdio: 'pipe', detached: platform !== 'win32', windowsHide: true,
+      });
     } catch (error) {
       startupFailed(error as NodeJS.ErrnoException);
       this.#finish(restart);
@@ -182,6 +186,7 @@ export class Backend {
   }
 
   #fatal(error: string) {
+    if (platform === 'win32' && error.includes('was not found. Create it')) this.#allowRetry = false;
     this.#set({ phase: 'fatal', error });
     if (this.#child) void this.#stopChild(this.#child);
   }
@@ -233,6 +238,10 @@ export class Backend {
 function signalGroup(child: Child, signal: NodeJS.Signals) {
   const pid = child.process.pid;
   if (!pid) return;
+  if (platform === 'win32') {
+    if (child.process.exitCode === null && child.process.signalCode === null) child.process.kill(signal);
+    return;
+  }
   try {
     // Only the process group created by start() belongs to this app.
     process.kill(-pid, signal);

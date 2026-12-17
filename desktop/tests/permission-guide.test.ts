@@ -28,7 +28,9 @@ it('offers the guide for a blocked reply, a mounted tool or an MCP denial, witho
   expect(api.macPermissions).not.toHaveBeenCalled();
   expect(api.permissionAction).not.toHaveBeenCalled();
   for (const query of ['peekaboo', '录屏', '设备控制', '辅助功能', '屏幕录制']) {
-    expect(matchingSettings(query, {})[0].page).toBe('permissions');
+    const pages = matchingSettings(query, {}).map((hit) => hit.page);
+    if (process.platform === 'win32') expect(pages).not.toContain('permissions');
+    else expect(pages[0]).toBe('permissions');
   }
 });
 

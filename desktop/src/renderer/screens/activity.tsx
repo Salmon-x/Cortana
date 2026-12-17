@@ -1,3 +1,4 @@
+import { shortcut, ariaShortcut } from '../platform';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import type { Answer } from '../../shared/protocol.js';
 import { Badge, duringComposition, ErrorLine, Icon, PromptHtml, useClock, useResource } from '../components';
@@ -46,8 +47,8 @@ export function StopRepliesButton({ stopping, onStop, compact = false }: {
   stopping: boolean; onStop: () => void; compact?: boolean;
 }) {
   return <button type="button" className="button stop-button" disabled={stopping} aria-label="停止"
-    aria-keyshortcuts="Meta+." title="停止回复 · ⌘." onClick={onStop}>
-    <Icon name="stop" />{stopping ? '正在停止…' : '停止'}{!compact && <kbd>⌘.</kbd>}
+    aria-keyshortcuts={ariaShortcut('.')} title={'停止回复 · ' + shortcut('.')} onClick={onStop}>
+    <Icon name="stop" />{stopping ? '正在停止…' : '停止'}{!compact && <kbd>{shortcut('.')}</kbd>}
   </button>;
 }
 

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "productName": "Cortana",
-  "description": "Cortana 的 macOS 桌面应用",
+  "description": "Cortana 的 Windows 和 macOS 桌面应用",
   "author": "Cortana contributors",
   "type": "module",
   "main": "dist/main.js",
@@ -17,6 +17,7 @@
     "e2e:package": "playwright test real-backend.spec.ts --grep @package",
     "start": "node scripts/launch.mjs",
     "setup-signing": "node scripts/setup-signing.mjs",
+    "package:win": "npm run build && node scripts/package-windows.mjs",
     "package": "node scripts/package.mjs"
   },
   "build": {
@@ -32,13 +33,24 @@
       "dist/**/*",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "${env.CORTANA_PACKAGE_BIN}",
-        "to": "bin/cortana"
-      }
-    ],
+    "win": {
+      "extraResources": [
+        {
+          "from": "${env.CORTANA_PACKAGE_BIN}",
+          "to": "bin/cortana.exe"
+        }
+      ],
+      "target": ["dir"],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": true
+    },
     "mac": {
+      "extraResources": [
+        {
+          "from": "${env.CORTANA_PACKAGE_BIN}",
+          "to": "bin/cortana"
+        }
+      ],
       "target": [
         "dir"
       ],

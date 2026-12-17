@@ -1,8 +1,31 @@
 # Cortana 桌面应用
 
-Cortana 的 macOS 桌面端。按 ⌘, 打开「设置」，可按中文名称或配置键查找和编辑设置。首次使用时，选择「编辑设置」并填写主模型，即可在应用内创建配置。
+Cortana 的 Windows 和 macOS 桌面端。按 Ctrl + ,（Mac 使用 ⌘,）打开「设置」，可按中文名称或配置键查找和编辑设置。
 
-## 开发与安装
+## Windows
+
+在 Windows x64 上运行 `release\win-unpacked\Cortana.exe`，保留整个目录。首次打开时填写「主模型名称」「接口地址」「API 密钥」，使用服务商提供的基础地址，例如 `https://api.openai.com/v1`。点击「保存更改」和「重启后端」，再按 Ctrl + 1 返回对话。首次保存默认采用本机当前 UTC 偏移，可在「对话与记忆」中更改。
+
+- 默认配置为 `%USERPROFILE%\.cortana\config.toml`。设置 HOME 后改用该主目录，CORTANA_CONFIG 可指定配置文件。密钥写入本机配置，应用读取设置时隐藏密钥。不要分享配置文件。
+- 在设置中启用 Shell 后使用 Windows PowerShell 5.1。默认每次询问，按完整命令匹配允许和询问规则。临时授权仅对同一话题、目录和完整命令生效。Ctrl + K 打开菜单，Ctrl + S 保存设置，Ctrl + Alt + 空格显示或隐藏窗口。
+- 从源码构建需要 Node.js 24、Rust 1.100+ MSVC、Visual Studio C++ 工具、Windows SDK 和 CMake。下面的命令从仓库根目录运行。已构建后端时可以将 CORTANA_BIN 指向该 exe。
+
+```powershell
+$env:AWS_LC_SYS_PREBUILT_NASM = '1'
+cargo test --release -p cortana --test windows
+Set-Location desktop
+npm ci
+npm run package:win
+$env:CORTANA_RELEASE_BIN = (Resolve-Path '..\target\desktop\release\cortana.exe').Path
+npm run test:real
+npm run e2e:package
+```
+
+## macOS
+
+首次使用时，选择「编辑设置」并填写主模型，即可在应用内创建配置。
+
+### 开发与安装
 
 从源码启动需要 macOS、Node.js 24 LTS 或更新版本，以及仓库要求的 Rust 工具链。在仓库根目录运行：
 

@@ -1,3 +1,4 @@
+import { shortcut, ariaShortcut, revealLabel } from '../platform';
 import {
   Fragment, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject,
@@ -273,7 +274,7 @@ function OwnerAttachment({ info }: { info: PublicAttachment }) {
   const face = <AttachmentFace info={info} thumbnail={preview?.path === path ? preview?.url : undefined} />;
   return <li className="owner-attachment">
     {path ? <button className="attachment-card" type="button" title={info.name}
-      aria-label={`在访达中显示 ${info.name}`}
+      aria-label={`${revealLabel} ${info.name}`}
       onClick={() => void api.revealAttachment(path).then(() => setError('')).catch((error) => setError(errorText(error)))}>
       {face}
     </button> : <span className="attachment-card" title={info.name}>{face}</span>}
@@ -718,8 +719,8 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
       </div>
       <div className="chat-tools">
         {onSearch && <button className="button quiet icon-button" type="button" aria-label="搜索记录"
-          title="搜索记录 · ⌘F" aria-keyshortcuts="Meta+F" onClick={onSearch}><Icon name="search" /></button>}
-        {menuButton && <button className="button quiet tasks-shortcut" type="button" title="任务 · ⌘2"
+          title={'搜索记录 · ' + shortcut('F')} aria-keyshortcuts={ariaShortcut('F')} onClick={onSearch}><Icon name="search" /></button>}
+        {menuButton && <button className="button quiet tasks-shortcut" type="button" title={'任务 · ' + shortcut('2')}
           aria-label="查看任务列表" onClick={() => onTasks()}><Icon name="tasks" /><span>任务</span></button>}
       </div>
       {hasActivity && !railOpen && <div className="chat-topbar-activity">

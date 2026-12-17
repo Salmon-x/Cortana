@@ -7,9 +7,19 @@ import type { LogTail } from '../shared/desktop.js';
 
 const exec = promisify(execFile);
 
+/** Windows cannot execute the isolated test backend's Node shebang directly. */
+export function backendCommand(bin: string, args: string[], env: NodeJS.ProcessEnv) {
+  if (process.platform === 'win32' && env.CORTANA_FAKE_DATA && bin.endsWith('.mjs')) {
+    return { bin: process.execPath, args: [bin, ...args],
+      env: { SystemRoot: process.env.SystemRoot, ...env, ELECTRON_RUN_AS_NODE: '1' } };
+  }
+  return { bin, args, env };
+}
+
 export async function backendEnvironment(readLoginShell: boolean): Promise<NodeJS.ProcessEnv> {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  if (readLoginShell) {
+  if (process.platform === 'win32' && !env.HOME) env.HOME = env.USERPROFILE;
+  if (readLoginShell && process.platform !== 'win32') {
     const marker = `cortana-${randomBytes(16).toString('hex')}`;
     const command = `/usr/bin/printf '\\000%s\\000' '${marker}'; /usr/bin/env -0; /usr/bin/printf '\\000%s\\000' '${marker}'`;
     try {

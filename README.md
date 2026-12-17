@@ -17,6 +17,11 @@ Cortana is a personal agent for one owner. Talk to it from a terminal, through T
 | [cortana-skills](crates/cortana-skills/README.md) | Owner-installed Agent Skills with review and digest-verified file reads |
 | [cortana](crates/cortana/README.md) | Terminal, Telegram, and desktop backend |
 
+## Windows desktop
+
+Build the Windows x64 desktop app with the [Windows instructions](desktop/README.md#windows).
+The first launch opens model settings. Windows Rust tests that use shell fixtures require Git for Windows. The packaged app includes the Rust backend and requires no separate Node.js or Rust installation at runtime.
+
 ## Quick start
 
 Use Rust 1.100 or newer. Create `~/.cortana/config.toml` with a model supported by your endpoint and its bearer key if required.
