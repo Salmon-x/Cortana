@@ -1,0 +1,62 @@
+name: Recheck native desktop integration on macOS 26
+on:
+  push:
+    branches:
+      - verify/macos-*
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d76f97a0c3cf3350dbd1ad6a11f1a1cbd589a335
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check platform and tested commit
+        run: |
+          sw_vers
+          test "$(git rev-parse HEAD)" = "d76f97a0c3cf3350dbd1ad6a11f1a1cbd589a335"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          rustup override set 1.100.1
+          rustc --version
+          node --version
+      - name: Build native backend
+        if: always()
+        run: cargo build --locked -p cortana
+      - name: Build Electron desktop
+        if: always()
+        working-directory: desktop
+        run: |
+          npm ci --no-fund --no-audit
+          npm run typecheck
+          npm run build
+      - name: Verify native desktop protocol
+        if: always()
+        working-directory: desktop
+        run: |
+          test -x ../target/debug/cortana
+          CORTANA_RELEASE_BIN="$PWD/../target/debug/cortana" npm run test:real
+      - name: Run hidden Electron tests
+        if: always()
+        working-directory: desktop
+        run: |
+          test -x ../target/debug/cortana
+          CORTANA_RELEASE_BIN="$PWD/../target/debug/cortana" npm run e2e:real
+      - name: Verify macOS package and launch
+        if: always()
+        working-directory: desktop
+        run: |
+          CORTANA_BIN="$PWD/../target/debug/cortana" CORTANA_SIGN_IDENTITY=- CORTANA_PACKAGE_OUT="$RUNNER_TEMP/package" npm run package
+          app="$(find "$RUNNER_TEMP/package" -type d -name 'Cortana.app' | head -1)"
+          test -x "$app/Contents/Resources/bin/cortana"
+          CORTANA_PACKAGE_APP="$app" npm run e2e:package
+
