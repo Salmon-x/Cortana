@@ -666,7 +666,7 @@ impl CheckedFile {
 
     fn read(self, caption: Option<String>) -> Result<OutboundMedia, BoxError> {
         let changed = || "The file changed before delivery. Request it again.";
-        self.check_path(false).map_err(|_| changed())?;
+        self.check_path().map_err(|_| changed())?;
         let file = open_regular(&self.path.resolved)?;
         let matches = || -> std::io::Result<bool> {
             #[cfg(unix)]
@@ -681,7 +681,7 @@ impl CheckedFile {
         }
         let mut bytes = Vec::with_capacity(self.size() as usize);
         (&file).take(MAX_SEND_BYTES + 1).read_to_end(&mut bytes)?;
-        self.check_path(true).map_err(|_| changed())?;
+        self.check_path().map_err(|_| changed())?;
         if bytes.len() as u64 != self.size() || !matches()? {
             return Err(changed().into());
         }
@@ -695,24 +695,17 @@ impl CheckedFile {
         })
     }
 
-    fn check_path(&self, after_read: bool) -> Result<(), BoxError> {
-        if self.path.display.canonicalize()? != self.path.resolved {
+    fn check_path(&self) -> Result<(), BoxError> {
+        if cortana_files::resolve(&self.path.display)? != self.path.resolved {
             return Err("File path changed".into());
         }
         #[cfg(windows)]
         let unchanged = {
             let current = cortana_platform::inspect_regular(&self.path.resolved)?;
-            if after_read {
-                self.metadata.matches_after_read(current)
-            } else {
-                self.metadata == current
-            }
+            self.metadata.matches_after_read(current)
         };
         #[cfg(unix)]
-        let unchanged = {
-            let _ = after_read;
-            self.matches_metadata(&fs::symlink_metadata(&self.path.resolved)?)
-        };
+        let unchanged = self.matches_metadata(&fs::symlink_metadata(&self.path.resolved)?);
         if !unchanged {
             return Err("File metadata changed".into());
         }

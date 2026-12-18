@@ -13,6 +13,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "../../cortana-platform/tests/fixtures/junction.rs"]
+mod fixture;
+use fixture::junction;
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new(name: &str) -> Self {
@@ -429,4 +433,158 @@ async fn jobs_release_leader_and_worker_handles_on_kill_drop_and_timeout() {
         .await
         .unwrap();
     }
+}
+
+#[test]
+fn subst_parent_stays_at_the_substituted_root() {
+    struct Subst(String);
+    impl Drop for Subst {
+        fn drop(&mut self) {
+            let output = Command::new("subst.exe")
+                .args([&self.0, "/D"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+    let dir = Fixture::new("subst");
+    let target = dir.0.join(".ssh");
+    fs::create_dir(&target).unwrap();
+    // SAFETY: this reads the assigned-letter mask without opening any drives.
+    let assigned = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    assert_ne!(assigned, 0, "{}", io::Error::last_os_error());
+    let drive = (b'D'..=b'Z')
+        .rev()
+        .filter(|&letter| assigned & (1 << (letter - b'A')) == 0)
+        .find_map(|letter| {
+            let device = format!("{}:", char::from(letter));
+            Command::new("subst.exe")
+                .arg(&device)
+                .arg(&target)
+                .output()
+                .unwrap()
+                .status
+                .success()
+                .then(|| Subst(device))
+        })
+        .expect("no available SUBST drive");
+    let parent = PathBuf::from(format!(r"{}\..", drive.0));
+    let expected = target.canonicalize().unwrap();
+    assert_eq!(
+        cortana_platform::resolve_local_dir_no_network(&parent).unwrap(),
+        expected
+    );
+    assert_eq!(
+        files::resolve(&parent.join("new")).unwrap(),
+        expected.join("new")
+    );
+    fs::remove_dir(&target).unwrap();
+    assert_eq!(
+        files::resolve(&parent.join("new")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn local_resolution_folds_before_junctions_and_requires_complete_link_targets() {
+    let dir = Fixture::new("resolution");
+    let target = dir.0.join(r"nested\target");
+    fs::create_dir_all(&target).unwrap();
+    let sibling = dir.0.join("sibling");
+    fs::create_dir(&sibling).unwrap();
+    let link = junction(&dir.0, "link", &format!(r"\??\{}", target.display()));
+    let folded = link.join(r"..\sibling");
+    assert_eq!(
+        files::resolve(&folded).unwrap(),
+        sibling.canonicalize().unwrap()
+    );
+    assert_eq!(
+        files::resolve(&link.join(r"missing\file")).unwrap(),
+        target.canonicalize().unwrap().join(r"missing\file")
+    );
+    let file = target.join("file");
+    fs::write(&file, "fixture").unwrap();
+    assert_eq!(
+        files::resolve(&link.join("file")).unwrap(),
+        file.canonicalize().unwrap()
+    );
+    assert_eq!(
+        files::resolve(&file.join("child")).unwrap_err().kind(),
+        io::ErrorKind::NotADirectory
+    );
+    let dangling = junction(
+        &dir.0,
+        "dangling",
+        &format!(r"\??\{}\missing", link.display()),
+    );
+    for path in [dangling.clone(), dangling.join("child")] {
+        assert_eq!(
+            files::resolve(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+    let remote = junction(&dir.0, "remote", r"\??\UNC\127.0.0.1\offline");
+    for path in [
+        remote.clone(),
+        remote.join("child"),
+        dir.0.join(r"missing\D:\Windows"),
+    ] {
+        assert_eq!(
+            files::resolve(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn dangling_symlinks_are_not_missing_write_targets() {
+    let dir = Fixture::new("dangling-symlink");
+    let link = dir.0.join("link");
+    match std::os::windows::fs::symlink_dir(dir.0.join("missing"), &link) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            eprintln!("Creating symlinks requires Developer Mode or SeCreateSymbolicLinkPrivilege");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    }
+    for path in [link.clone(), link.join("child")] {
+        assert_eq!(
+            files::resolve(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+}
+
+#[tokio::test]
+async fn leader_exit_does_not_wait_for_a_worker_or_leak_its_lock() {
+    use tokio::time::{sleep, timeout};
+    let dir = Fixture::new("leader-exit");
+    let mut command = tokio::process::Command::new(
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
+    command.current_dir(&dir.0).args(["-NoProfile", "-NonInteractive", "-Command", r#"
+        $child = "`$f = [IO.File]::Open('worker', 'Create', 'ReadWrite', 'None'); [IO.File]::WriteAllText('ready', 'ready'); Start-Sleep -Seconds 30"
+        Start-Process "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-Command',$child
+        while (!(Test-Path ready)) { Start-Sleep -Milliseconds 25 }
+        exit 7
+    "#]);
+    let mut job = cortana_platform::job(command).spawn().unwrap();
+    let status = timeout(Duration::from_secs(10), job.inner_mut().wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(7));
+    let held = dir.0.join("worker");
+    assert!(held.exists() && fs::File::open(&held).is_err());
+    job.start_kill().unwrap();
+    drop(job);
+    timeout(Duration::from_secs(5), async {
+        while fs::File::open(&held).is_err() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

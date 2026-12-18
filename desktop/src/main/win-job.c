@@ -66,11 +66,17 @@ static void *assignPid(void *env, void *info) {
     Job *job = arguments(env, info, &pid);
     if (!job) return NULL;
     if (!job->handle) return fail(env, "Windows job already closed");
-    HANDLE child = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid);
+    HANDLE child = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
     if (!child) return fail(env, "Cannot open the backend process");
-    BOOL assigned = AssignProcessToJobObject(job->handle, child);
+    if (!AssignProcessToJobObject(job->handle, child)) {
+        // libuv still holds the process handle during synchronous assignment.
+        // Preserve fatal startup output if the backend already exited.
+        BOOL exited = WaitForSingleObject(child, 0) == WAIT_OBJECT_0;
+        CloseHandle(child);
+        if (exited) return NULL;
+        return fail(env, "Cannot assign the backend to its Windows job");
+    }
     CloseHandle(child);
-    if (!assigned) return fail(env, "Cannot assign the backend to its Windows job");
     return NULL;
 }
 

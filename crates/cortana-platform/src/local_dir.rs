@@ -1,4 +1,4 @@
-//! Resolve a PowerShell working directory before the owner has approved any I/O.
+//! Resolve local disk paths without following network redirects.
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
@@ -38,20 +38,102 @@ use super::{file_info, is_transparent_reparse_tag, reparse_tag, wide_path};
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "expected a local disk directory",
-    )
+    io::Error::new(io::ErrorKind::InvalidInput, "expected a local disk path")
 }
 
-/// Resolve an existing local drive directory without following a network mapping
-/// or asking the filesystem to traverse a link, including links inside SUBST.
-pub fn resolve_local_dir_no_network(path: &Path) -> io::Result<PathBuf> {
-    let mut path = path.to_owned();
-    'restart: for hop in 0..=32 {
-        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err(invalid());
+/// Remove a verbatim drive prefix only when the result fits in MAX_PATH.
+pub fn strip_verbatim_disk(path: &Path) -> PathBuf {
+    let name = path.as_os_str();
+    if let Some([letter, b':', b'\\', ..]) = name.as_encoded_bytes().strip_prefix(br"\\?\")
+        && letter.is_ascii_alphabetic()
+    {
+        let stripped: Vec<_> = name.encode_wide().skip(4).take(260).collect();
+        if stripped.len() < 260 {
+            return OsString::from_wide(&stripped).into();
         }
+    }
+    path.to_owned()
+}
+
+/// Whether a single Windows name is free of separators, streams and DOS devices.
+pub fn is_local_path_component(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && !name.contains([':', '/', '\\', '\0'])
+        && !name.ends_with([' ', '.'])
+        && !matches!(
+            base.as_str(),
+            "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
+        )
+        && !(base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && base.as_bytes()[3].is_ascii_digit())
+}
+
+// Win32 folds ordinary drive paths before resolving even the drive itself.
+// Validate discarded names too. Verbatim paths do not support dot traversal.
+fn normalize(path: &Path) -> io::Result<PathBuf> {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(invalid());
+    };
+    let verbatim = match prefix.kind() {
+        Prefix::Disk(_) => false,
+        Prefix::VerbatimDisk(_) => true,
+        _ => return Err(invalid()),
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err(invalid());
+    }
+    let mut result = PathBuf::from(format!(r"{}\", prefix.as_os_str().display()));
+    for component in parts {
+        match component {
+            Component::CurDir if !verbatim => {}
+            Component::ParentDir if !verbatim => {
+                result.pop();
+            }
+            Component::Normal(name) if is_local_path_component(name) => result.push(name),
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(result)
+}
+
+// Never reparse a suffix as a standalone path: a drive prefix could replace the base.
+fn append_components<'a>(
+    base: &mut PathBuf,
+    parts: impl Iterator<Item = Component<'a>>,
+) -> io::Result<()> {
+    for part in parts {
+        match part {
+            Component::Normal(name) if is_local_path_component(name) => base.push(name),
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(())
+}
+
+/// Resolve an existing local directory without following a network mapping.
+pub fn resolve_local_dir_no_network(path: &Path) -> io::Result<PathBuf> {
+    resolve(path, true)
+}
+
+/// Resolve a local file or directory, allowing a missing suffix below an existing
+/// directory. Link and SUBST targets themselves must exist on a local disk.
+pub fn resolve_local_path_no_network(path: &Path) -> io::Result<PathBuf> {
+    resolve(path, false)
+}
+
+fn resolve(path: &Path, directory: bool) -> io::Result<PathBuf> {
+    let mut path = normalize(path)?;
+    let mut must_exist: usize = 0;
+    'restart: for hop in 0..=32 {
         let mut parts = path.components();
         let Some(Component::Prefix(prefix)) = parts.next() else {
             return Err(invalid());
@@ -72,7 +154,10 @@ pub fn resolve_local_dir_no_network(path: &Path) -> io::Result<PathBuf> {
         if target.starts_with(r"\??\") {
             // A SUBST target can itself contain a junction. Do not open the
             // substituted root or call GetDriveType on it before expanding it.
-            path = substitute(&target)?.join(parts.as_path());
+            let mut expanded = substitute(&target)?;
+            must_exist += expanded.components().skip(2).count();
+            append_components(&mut expanded, parts)?;
+            path = expanded;
             continue;
         }
         if !local_device(&target) {
@@ -109,62 +194,85 @@ pub fn resolve_local_dir_no_network(path: &Path) -> io::Result<PathBuf> {
             }
             File::from_raw_handle(handle)
         };
-        let mut stack = Vec::new();
+        let mut visited = 0;
         while let Some(part) = parts.next() {
-            let name = match part {
-                Component::CurDir => continue,
-                Component::ParentDir => {
-                    if let Some(parent) = stack.pop() {
-                        dir = parent;
-                        current.pop();
-                    }
-                    continue;
-                }
-                Component::Normal(name)
-                    if !name.to_string_lossy().contains([':', '/', '\\'])
-                        && !name.to_string_lossy().ends_with([' ', '.']) =>
-                {
-                    name
-                }
-                _ => return Err(invalid()),
+            let Component::Normal(name) = part else {
+                return Err(invalid());
             };
-            let child = open_child(&dir, name)?;
+            let child = match open_child(&dir, name) {
+                Ok(child) => child,
+                Err(error)
+                    if !directory
+                        && visited >= must_exist
+                        && error.kind() == io::ErrorKind::NotFound =>
+                {
+                    let mut result = final_path(&dir)?;
+                    append_components(&mut result, std::iter::once(part).chain(parts))?;
+                    return Ok(result);
+                }
+                Err(error) => return Err(error),
+            };
+            visited += 1;
             let attrs = file_info(&child)?.dwFileAttributes;
             if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 let tag = reparse_tag(&child)?;
                 if !is_transparent_reparse_tag(tag) {
-                    path = link_target(&child, tag, &current)?.join(parts.as_path());
+                    let mut expanded = link_target(&child, tag, &current)?;
+                    // A link inside a required target must not make the rest optional.
+                    must_exist =
+                        expanded.components().skip(2).count() + must_exist.saturating_sub(visited);
+                    append_components(&mut expanded, parts)?;
+                    path = expanded;
                     continue 'restart;
                 }
             }
-            if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            if attrs & FILE_ATTRIBUTE_DIRECTORY == 0
+                && (directory || parts.clone().next().is_some())
+            {
                 return Err(io::ErrorKind::NotADirectory.into());
             }
             current.push(name);
-            stack.push(dir);
             dir = child;
         }
-        if file_info(&dir)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        // Use the final handle for long-name expansion and case normalization.
-        let mut buf = vec![0; 32768];
-        // Local mount points can refer to volumes with no drive letter.
-        for format in [VOLUME_NAME_DOS, VOLUME_NAME_GUID] {
-            // SAFETY: the output buffer holds the indicated number of UTF-16 units.
-            let len = unsafe {
-                GetFinalPathNameByHandleW(
-                    dir.as_raw_handle(),
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    format,
-                )
-            } as usize;
-            if len > 0 && len < buf.len() {
-                return Ok(OsString::from_wide(&buf[..len]).into());
+        return final_path(&dir);
+    }
+    Err(invalid())
+}
+
+fn final_path(file: &File) -> io::Result<PathBuf> {
+    let mut buf = vec![0; 32768];
+    // Local mount points can refer to volumes with no drive letter.
+    for format in [VOLUME_NAME_DOS, VOLUME_NAME_GUID] {
+        // SAFETY: the output buffer holds the indicated number of UTF-16 units.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                format,
+            )
+        } as usize;
+        if len > 0 && len < buf.len() {
+            let path = PathBuf::from(OsString::from_wide(&buf[..len]));
+            // In particular, never return a verbatim UNC path.
+            let mut parts = path.components();
+            let Some(Component::Prefix(prefix)) = parts.next() else {
+                return Err(invalid());
+            };
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) => {}
+                Prefix::Verbatim(name) if volume_name(name) => {}
+                _ => return Err(invalid()),
             }
+            if parts.next() != Some(Component::RootDir)
+                || !parts.all(
+                    |part| matches!(part, Component::Normal(name) if is_local_path_component(name)),
+                )
+            {
+                return Err(invalid());
+            }
+            return Ok(path);
         }
-        return Err(invalid());
     }
     Err(invalid())
 }
@@ -208,16 +316,19 @@ fn local_device(target: &str) -> bool {
 
 fn substitute(target: &str) -> io::Result<PathBuf> {
     let name = target.strip_prefix(r"\??\").ok_or_else(invalid)?;
-    let path = Path::new(name);
-    if path.is_absolute()
-        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    // Inspect raw names before Path::components can hide an interior '.'.
+    let (device, suffix) = name.split_once('\\').ok_or_else(invalid)?;
+    if !suffix
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .all(|part| is_local_path_component(OsStr::new(part)))
     {
-        return Ok(path.into());
+        return Err(invalid());
     }
-    if name
-        .split_once('\\')
-        .is_some_and(|(volume, _)| volume_name(OsStr::new(volume)))
-    {
+    if device.len() == 2 && device.as_bytes()[0].is_ascii_alphabetic() && device.ends_with(':') {
+        return Ok(name.into());
+    }
+    if volume_name(OsStr::new(device)) {
         return Ok(format!(r"\\?\{name}").into());
     }
     Err(invalid())
@@ -325,7 +436,7 @@ fn relative_target(parent: &Path, name: &str) -> io::Result<PathBuf> {
                     resolved.pop();
                 }
             }
-            Component::Normal(part) => resolved.push(part),
+            Component::Normal(part) if is_local_path_component(part) => resolved.push(part),
             _ => return Err(invalid()),
         }
     }
@@ -359,4 +470,100 @@ fn only_local_device_mappings_and_substitutions_are_accepted() {
         .unwrap(),
         Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a\target")
     );
+}
+
+#[test]
+fn win32_folds_before_traversal_but_verbatim_paths_reject_dots() {
+    for (input, expected) in [
+        (r"X:\..\..", r"X:\"),
+        (r"C:\a\link\..\b", r"C:\a\b"),
+        (r"C:/a/./b/../c", r"C:\a\c"),
+        (r"\\?\C:\ok", r"\\?\C:\ok"),
+    ] {
+        assert_eq!(normalize(Path::new(input)).unwrap(), Path::new(expected));
+    }
+    for input in [
+        r"\\?\C:\.\file",
+        r"\\?\C:\a\..\b",
+        r"\\?\C:\a/b",
+        r"C:relative",
+        r"\\.\C:\a",
+        r"\\server\share",
+        r"\\?\UNC\server\share",
+        "C:\\bad\0name",
+        r"C:\a:D\..\ok",
+        r"C:\bad.\..\ok",
+        r"C:\bad \..\ok",
+    ] {
+        assert_eq!(
+            normalize(Path::new(input)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn suffixes_and_substitutions_cannot_redirect_or_name_devices() {
+    for name in [
+        r"D:\Windows",
+        r"\Windows",
+        ".",
+        "..",
+        "con",
+        "nuL .txt",
+        "AUX",
+        "PRN",
+        "CONIN$",
+        "conout$.txt",
+        "com0",
+        "COM9.txt",
+        "LPT0",
+        "lpt9",
+        "a:b",
+        "name.",
+        "name ",
+    ] {
+        let mut base = PathBuf::from(r"C:\base");
+        assert!(
+            append_components(&mut base, Path::new(name).components()).is_err(),
+            "{name}"
+        );
+        assert_eq!(base, Path::new(r"C:\base"));
+        if !matches!(name, "." | ".." | r"\Windows") {
+            assert!(
+                normalize(Path::new(&format!(r"C:\base\{name}\..\file"))).is_err(),
+                "{name}"
+            );
+        }
+    }
+    for target in [
+        r"\??\C:\a\.\b",
+        r"\??\C:\..\b",
+        r"\??\C:\dir\D:\file",
+        r"\??\C:\NUL",
+        r"\??\C:\a/b",
+    ] {
+        assert!(substitute(target).is_err(), "{target}");
+    }
+    assert!(is_local_path_component(OsStr::new("com10.txt")));
+}
+
+#[test]
+fn strips_only_short_verbatim_drive_paths() {
+    let short = format!(r"c:\{}", "🦀".repeat(128));
+    let long = format!(r"\\?\{short}x");
+    assert_eq!(
+        strip_verbatim_disk(Path::new(&format!(r"\\?\{short}"))),
+        Path::new(&short)
+    );
+    for path in [
+        long.as_str(),
+        r"\\?\UNC\server\share",
+        r"\\?\C:relative",
+        r"\\?\1:\file",
+        r"C:\file",
+    ] {
+        assert_eq!(strip_verbatim_disk(Path::new(path)), Path::new(path));
+    }
 }

@@ -1,10 +1,12 @@
 use std::{
     borrow::Cow,
-    fs, io,
+    io,
     path::{Component, Path, PathBuf},
 };
 
 use cortana_core::ToolError;
+#[cfg(unix)]
+use std::fs;
 
 /// Expand the owner’s home shorthand and validate the resulting absolute path.
 pub fn expand(path: &str, home: Option<&Path>) -> Result<PathBuf, ToolError> {
@@ -40,18 +42,14 @@ pub fn expand(path: &str, home: Option<&Path>) -> Result<PathBuf, ToolError> {
         use std::path::Prefix;
         // Never open device names, network shares or alternate data streams as ordinary files.
         if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-            || path.components().any(|part| matches!(part, Component::Normal(name) if {
-                let name = name.to_string_lossy();
-                let base = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-                name.contains(':') || name.ends_with([' ', '.']) || matches!(base.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
-                    || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit())
-            })) {
+            || path.components().any(|part| matches!(part, Component::Normal(name) if !cortana_platform::is_local_path_component(name))) {
             return Err("Expected a local drive path to an ordinary Windows file.".into());
         }
     }
     Ok(path)
 }
 
+#[cfg(unix)]
 fn push_component(path: &mut PathBuf, component: Component<'_>) {
     match component {
         Component::ParentDir => {
@@ -62,18 +60,20 @@ fn push_component(path: &mut PathBuf, component: Component<'_>) {
     }
 }
 
+/// Resolve local files and missing descendants without following network mappings.
+#[cfg(windows)]
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    cortana_platform::resolve_local_path_no_network(path)
+}
+
 /// Resolve symbolic links, including those in ancestors of a missing target.
+#[cfg(unix)]
 pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     let mut base = path;
     let mut missing = Vec::new();
     loop {
         match base.canonicalize() {
             Ok(mut resolved) => {
-                // Windows can report PathNotFound for a child of a regular file.
-                #[cfg(windows)]
-                if !missing.is_empty() && !resolved.is_dir() {
-                    return Err(io::ErrorKind::NotADirectory.into());
-                }
                 for &component in missing.iter().rev() {
                     push_component(&mut resolved, component);
                 }

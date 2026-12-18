@@ -29,6 +29,10 @@ impl Temp {
         fs::create_dir(&path).unwrap();
         #[cfg(unix)]
         let path = path.canonicalize().unwrap();
+        #[cfg(windows)]
+        let path = cortana_platform::strip_verbatim_disk(
+            &cortana_platform::resolve_local_dir_no_network(&path).unwrap(),
+        );
         Self(path)
     }
 
@@ -699,58 +703,21 @@ async fn a_start_failure_records_its_error_without_the_command() {
 }
 
 #[cfg(windows)]
+#[path = "../../cortana-platform/tests/fixtures/junction.rs"]
+mod fixture;
+#[cfg(windows)]
+use fixture::junction;
+
+#[cfg(windows)]
 #[tokio::test]
 async fn only_verified_local_directories_reach_the_approver() {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::{
-        Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
-        System::{
-            IO::DeviceIoControl, Ioctl::FSCTL_SET_REPARSE_POINT,
-            SystemServices::IO_REPARSE_TAG_MOUNT_POINT,
-        },
-    };
     let dir = Temp::new();
     let owner = Arc::new(Owner {
         denial: Some("fixture".into()),
         ..Default::default()
     });
     let tool = Shell::new(dir.config(), owner.clone()).tool();
-    // Construct the reparse buffer ourselves. No command or API ever opens the target.
-    let junction = |name: &str, target: &str| {
-        let path = dir.0.join(name);
-        fs::create_dir(&path).unwrap();
-        let file = fs::File::options()
-            .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-            .unwrap();
-        let mut buf = IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes().to_vec();
-        let len = (target.encode_utf16().count() * 2) as u16;
-        for word in [len + 12, 0, 0, len, len + 2, 0]
-            .into_iter()
-            .chain(target.encode_utf16())
-            .chain([0, 0])
-        {
-            buf.extend_from_slice(&word.to_le_bytes());
-        }
-        let mut returned = 0;
-        // SAFETY: the directory and complete input buffer live to synchronous completion.
-        let ok = unsafe {
-            DeviceIoControl(
-                file.as_raw_handle(),
-                FSCTL_SET_REPARSE_POINT,
-                buf.as_ptr().cast(),
-                buf.len() as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
-        path
-    };
-    let remote = junction("remote", r"\??\UNC\127.0.0.1\nonexistent");
+    let remote = junction(&dir.0, "remote", r"\??\UNC\127.0.0.1\nonexistent");
     for cwd in [
         PathBuf::from(r"\\invalid.invalid\share"),
         r"\\?\UNC\invalid.invalid\share".into(),
@@ -766,7 +733,7 @@ async fn only_verified_local_directories_reach_the_approver() {
     }
     let target = dir.0.join("target");
     fs::create_dir(&target).unwrap();
-    let local = junction("local", &format!(r"\??\{}", target.display()));
+    let local = junction(&dir.0, "local", &format!(r"\??\{}", target.display()));
     for cwd in [target.clone(), local] {
         assert_eq!(
             cortana_platform::resolve_local_dir_no_network(&cwd).unwrap(),
@@ -776,4 +743,54 @@ async fn only_verified_local_directories_reach_the_approver() {
         assert!(invoke(&*tool, &ctx).await.is_err());
     }
     assert_eq!(owner.seen.lock().unwrap().len(), 2);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn approval_and_powershell_use_the_same_resolved_directory() {
+    let dir = Temp::new();
+    let target = dir.0.join(r"nested\target");
+    let sibling = dir.0.join("sibling");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    let link = junction(&dir.0, "link", &format!(r"\??\{}", target.display()));
+    let owner = Arc::new(Owner::default());
+    let tool = Shell::new(dir.config(), owner.clone()).tool();
+    for (cwd, expected) in [(link.clone(), target), (link.join(r"..\sibling"), sibling)] {
+        let ctx = context(json!({"command":"(Get-Location).Path","cwd":cwd}));
+        let result = invoke(&*tool, &ctx).await.unwrap();
+        assert_eq!(owner.seen.lock().unwrap().pop().unwrap().1, expected);
+        assert_eq!(
+            result,
+            format!("exit code: 0\nstdout:\n{}\n", expected.display())
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn deferred_shell_rejects_a_replaced_directory() {
+    let dir = Temp::new();
+    let cwd = dir.0.join("cwd");
+    let other = dir.0.join("other");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(&other).unwrap();
+    let (tool, answer, received) = deferred_shell(&dir);
+    let ctx = context(json!({"command":"Set-Content marker ran", "cwd":cwd}));
+    assert!(
+        invoke(&*tool, &ctx)
+            .await
+            .unwrap()
+            .contains("Approval pending")
+    );
+    fs::remove_dir(&cwd).unwrap();
+    junction(&dir.0, "cwd", &format!(r"\??\{}", other.display()));
+    answer.send(Decision::Allow).unwrap();
+    let result = received.await.unwrap();
+    assert!(result.approved && result.is_error);
+    assert_eq!(
+        result.output,
+        "The working directory changed before execution. Request it again."
+    );
+    assert!(!other.join("marker").exists());
 }

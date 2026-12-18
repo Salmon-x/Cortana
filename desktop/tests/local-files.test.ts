@@ -98,6 +98,14 @@ it('renders complete Windows tokens and grants just the visible file', async () 
       ['[cfg](C:\\.cortana\\config.toml)', 'C:\\.cortana\\config.toml', 'cfg'],
       ['C:\\a\\(file)\\[docs]\\x.txt', 'C:\\a\\(file)\\[docs]\\x.txt'],
       ['[cfg][Settings]\n\n[settings]: ' + cfg + '\n\n[unused]: C:\\other\\a.md', cfg, 'cfg'],
+      ['C:\\Users\\alice\\pkg\\__init__.py', 'C:\\Users\\alice\\pkg\\__init__.py'],
+      ['- C:\\repo\\src\\__tests__\\app.test.ts', 'C:\\repo\\src\\__tests__\\app.test.ts'],
+      ['| Path |\n| --- |\n| C:\\repo\\__pycache__\\mod.pyc |', 'C:\\repo\\__pycache__\\mod.pyc'],
+      ['C:\\a\\__init__.py and _italic_', 'C:\\a\\__init__.py'],
+      ['C:\\docs\\C#\\README.md', 'C:\\docs\\C#\\README.md'],
+      ['[doc](C:\\docs\\C#\\README.md)', 'C:\\docs\\C#\\README.md', 'doc'],
+      ['E:\\docs\\project.v1版\\README', 'E:\\docs\\project.v1版\\README'],
+      ['C:\\a\\!important.txt', 'C:\\a\\!important.txt'],
       ['- ' + cfg, cfg], ['**' + bold + '**', bold], ['| Path |\n| --- |\n| ' + cell + ' |', cell],
       ['| ' + cell + ' |\n| --- |\n| name |', cell], ['[cfg](' + cfg + ')', cfg, 'cfg'],
       ['> *' + chained + '*', chained], ['~~' + chained + '~~', chained], ['## ' + chained, chained],
@@ -112,6 +120,26 @@ it('renders complete Windows tokens and grants just the visible file', async () 
       const links = [...node.querySelectorAll<HTMLElement>('[data-local-file]')];
       expect(links.map((link) => [link.textContent, link.dataset.localFile]), source).toEqual([[label ?? path, target]]);
     }
+    const prose = 'C:\\a\\__init__.py and D:\\b\\__tests__\\app.ts and _italic_';
+    expect(files.extractLocalFilePaths(prose)).toEqual(['C:/a/__init__.py', 'D:/b/__tests__/app.ts']);
+    expect(renderMarkdown(prose, false, '', { localFiles: true })).toContain('<em>italic</em>');
+    const cjkProse = '报告见C:\\Users\\alice\\report.md，**请查收**（_草稿_）和C:\\a\\file.txt**重点**';
+    expect(files.extractLocalFilePaths(cjkProse)).toEqual(['C:/Users/alice/report.md', 'C:/a/file.txt']);
+    const cjkHtml = renderMarkdown(cjkProse, false, '', { localFiles: true });
+    expect(cjkHtml).toContain('<strong>请查收</strong>');
+    expect(cjkHtml).toContain('<em>草稿</em>');
+    expect(cjkHtml).toContain('<strong>重点</strong>');
+    for (const source of ['"C:\\Users\\alice\\docs\\"', '(see C:\\Users\\alice\\docs\\)', 'C:\\Users\\alice\\docs\\!']) {
+      expect(files.plainLocalFiles(source), source).toEqual([]);
+      expect(files.extractLocalFilePaths(source), source).toEqual([]);
+    }
+    for (const path of ['C:\\Users\\alice\\docs\\', 'C:\\docs\\C#\\README.md']) {
+      const file = { path: path.replaceAll('\\', '/') };
+      expect(files.toolFiles({ name: 'file_read', summary: path, arguments: { path } }))
+        .toEqual({ summary: file, argument: file });
+    }
+    expect(files.localFileLink('C:\\docs\\C#\\README.md')).toEqual({ path: 'C:/docs/C#/README.md' });
+    expect(files.localFileLink('C:\\docs\\README.md#section')).toEqual({ path: 'C:/docs/README.md', fragment: 'section' });
     for (const path of ['note.md:stream', 'note.md%3Astream', 'a/CON.txt', 'conin$.png', 'conout$', 'com0', 'lpt9.md',
       'aux .jpg', 'PRN.txt', 'nul.foo', 'dir/NUL ./file']) {
       expect(files.relativeFileLink(path), path).toBeNull();

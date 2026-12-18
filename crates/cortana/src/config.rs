@@ -838,6 +838,16 @@ struct ShellSettings {
     api_key: Option<String>,
 }
 
+/// Look up a shell variable using the child platform's key comparison.
+pub(super) fn shell_env<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a String> {
+    #[cfg(windows)]
+    return env
+        .iter()
+        .find_map(|(name, value)| name.eq_ignore_ascii_case(key).then_some(value));
+    #[cfg(unix)]
+    return env.get(key);
+}
+
 impl ShellSettings {
     fn resolve(
         self,
@@ -901,15 +911,26 @@ impl ShellSettings {
                 }
             }
         }
-        let mut env: BTreeMap<_, _> = PASSTHROUGH
-            .iter()
-            .filter_map(|&key| lookup(key).map(|value| (key.to_owned(), value)))
-            .collect();
-        env.insert("TERM".into(), "dumb".into());
+        let mut env = BTreeMap::<String, String>::new();
+        for &key in PASSTHROUGH {
+            #[cfg(windows)]
+            if shell_env(&env, key).is_some() {
+                continue;
+            }
+            if let Some(value) = lookup(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        let mut set = |key: String, value| {
+            #[cfg(windows)]
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
+            env.insert(key, value);
+        };
+        set("TERM".into(), "dumb".into());
         for (key, value) in self.env {
             let value = crate::expand::expand(&value, lookup)
                 .map_err(|error| format!("shell.env.{key}: {error}"))?;
-            env.insert(key, value);
+            set(key, value);
         }
         let judge = resolve_judge(
             "shell",

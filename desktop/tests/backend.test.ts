@@ -59,7 +59,7 @@ it('runs a long request alongside other requests and stops the owned process gro
     if (worker && present(worker)) {
       try { process.kill(worker, 'SIGKILL'); } catch { /* already exiting */ }
     }
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
   }
 });
 
@@ -109,7 +109,7 @@ it('forwards v4 turn IDs, merged history, stop requests and record cursors', asy
     await expect(backend.request('stop')).resolves.toEqual({ stopped: [] });
   } finally {
     await backend.stop();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
   }
 });
 
@@ -129,7 +129,7 @@ it('retains the startup diagnostic after the process exits', async () => {
     expect(log.tail().lines).toContain('配置文件无法解析：测试配置无效。');
   } finally {
     await backend.stop();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
   }
 });
 
@@ -157,7 +157,7 @@ it('filters rejected token echoes before they can enter diagnostics', async () =
     expect(JSON.stringify(backend.state)).not.toContain('fixture-proxy.invalid');
   } finally {
     await backend.stop();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
   }
 });
 
@@ -189,7 +189,7 @@ it('reads the NUL-delimited login environment and ignores startup banners', asyn
   } finally {
     if (previous === undefined) delete process.env.SHELL;
     else process.env.SHELL = previous;
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
   }
 });
 
@@ -206,7 +206,7 @@ it('rejects a v3 backend before accepting any conversation frames', async () => 
     expect(backend.state.error).toContain('需要版本 4');
   } finally {
     await backend.stop();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
   }
 });
 
@@ -245,6 +245,6 @@ it('cleans up workers after a real crash, restart and shutdown', async () => {
     await expect.poll(() => present(second)).toBe(false);
   } finally {
     await backend.stop();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
   }
 }, 20_000);

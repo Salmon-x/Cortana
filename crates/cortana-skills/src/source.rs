@@ -278,7 +278,11 @@ async fn run_git(
     #[cfg(unix)]
     let stderr = child.stderr.take().expect("piped stderr");
     let (status, stdout, stderr) = time::timeout_at(deadline, async {
-        tokio::try_join!(child.wait(), drain(stdout), drain(stderr))
+        #[cfg(unix)]
+        let wait = child.wait();
+        #[cfg(windows)]
+        let wait = cortana_platform::wait_job_leader(child);
+        tokio::try_join!(wait, drain(stdout), drain(stderr))
     })
     .await
     .map_err(|_| format!("git {operation} 超过安装的 300 秒时限"))?

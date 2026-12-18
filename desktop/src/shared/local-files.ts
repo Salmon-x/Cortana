@@ -48,12 +48,17 @@ function decodeTarget(value: string): LocalFile | null {
   }
 }
 
+// A hash before another separator belongs to the path, as does a segment's leading hash.
+function windowsAddress(value: string) {
+  return value.replace(/#(?=.*\\)/g, '%23').replaceAll('\\#', '/%23').replaceAll('\\', '/');
+}
+
 /** Accept local drive paths, local file URLs and absolute POSIX paths only. */
 export function localFileLink(value: string): LocalFile | null {
   const local = value.replace(fileUrl, '');
   const address = windowsPaths ? local.replace(/^\/(?=[a-zA-Z]:\/)/, '') : local;
   if (windowsPaths && drive.test(address)) {
-    const file = decodeTarget(address.replaceAll('\\#', '/%23').replaceAll('\\', '/'));
+    const file = decodeTarget(windowsAddress(address));
     if (!file || !drive.test(file.path) || unsafeWindowsPath(file.path.slice(2))) return null;
     return file;
   }
@@ -100,7 +105,7 @@ export function plainLocalFiles(text: string) {
         if (char === '[') brackets++;
         if (char === ']' && brackets > 0) { brackets--; continue; }
         if (char === '\\' || char === '[') continue;
-        if (text[end - 1] === '\\' && /[!-~]/.test(char) && char !== '(' && (char !== ')' || !depth)) continue;
+        if (char === '!' && text[end - 1] === '\\' && end + 1 < text.length && !stop.test(text[end + 1])) continue;
       }
       if (stop.test(char) || (char === ':' && !/\d/.test(text[end + 1]) &&
           (!windowsDrive || end + 1 >= text.length || stop.test(text[end + 1])))) break;
@@ -111,7 +116,7 @@ export function plainLocalFiles(text: string) {
     prefix.lastIndex = end;
     if (match[0] === '//') continue;
     const raw = text.slice(start, end).replace(/\.+$/, '')
-      .replace(/(\.[a-zA-Z][a-zA-Z0-9]{0,15}(?::\d+){0,2})\p{Script=Han}[^/.]*$/u, '$1');
+      .replace(/(\.[a-zA-Z][a-zA-Z0-9]{0,15}(?::\d+){0,2})\p{Script=Han}[^/\\.]*$/u, '$1');
     const target = inlineLocalFile(raw);
     if (target) matches.push({ ...target, start, end: start + raw.length });
   }
@@ -125,9 +130,11 @@ export function toolFiles(tool: { name: string; summary?: string; arguments?: un
     if (typeof value !== 'string' || !value || value.endsWith('…')) return null;
     const local = inlineLocalFile(value);
     if (local || !isFileTool || command.test(value)) return local;
+    const absolute = localFileLink(value);
+    if (absolute) return command.test(absolute.path) ? null : absolute;
     // A tool can explicitly name a dotfile or a cwd-relative path outside the current directory.
     const normalized = windowsPaths ? value.replaceAll('\\', '/') : value;
-    const file = localFileLink(normalized) ?? decodeTarget(normalized);
+    const file = decodeTarget(normalized);
     if (!file?.path || unsafeWindowsPath(file.path) || /^(?:[\w+.-]+:|\/\/)/.test(file.path) || command.test(file.path)) return null;
     return file;
   }
@@ -138,23 +145,23 @@ export function toolFiles(tool: { name: string; summary?: string; arguments?: un
   return { summary: target(tool.summary), argument: isFileTool ? target((args as { path?: unknown })?.path) : null };
 }
 
-// Marked emits a separate escape token for a separator before punctuation.
-// Merge before walkTokens visits the children so no partial path gets a grant.
+// Marked splits separators before punctuation and can parse part of a filename
+// as emphasis. Reassemble only while the preceding text ends in a drive path.
 function joinWindowsPaths(row: Token[]) {
+  const driveEnd = /[a-z]:[\\/](?:\\!|[^\s,;!?'"<>`|，。；：！？、（）【】《》「」『』“”‘’])*$/i;
   for (let i = 1; i < row.length; i++) {
     const previous = row[i - 1];
-    const escape = row[i];
-    if (previous.type !== 'text' || previous.tokens || escape.type !== 'escape' ||
-        !/^\\[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]$/.test(escape.raw) ||
-        !/[a-z]:[\\/]\S*$/i.test(previous.text + escape.raw)) continue;
-    previous.text += escape.raw;
-    previous.raw += escape.raw;
-    const next = row[i + 1];
-    if (next?.type === 'text' && !next.tokens) {
-      previous.text += next.text;
-      previous.raw += next.raw;
-      row.splice(i--, 2);
-    } else row.splice(i--, 1);
+    const next = row[i];
+    if (previous.type !== 'text' || previous.tokens) continue;
+    const escape = next.type === 'escape' && /^\\[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]$/.test(next.raw);
+    if (!driveEnd.test(previous.text) && !(escape && driveEnd.test(previous.text + next.raw))) continue;
+    const text = next.type === 'text' && !next.tokens;
+    const emphasis = (next.type === 'em' || next.type === 'strong' || next.type === 'del')
+      && /^[_~]/.test(next.raw) && !/[\s<>]/.test(next.raw);
+    if (!escape && !text && !emphasis) continue;
+    previous.text += text ? next.text : next.raw;
+    previous.raw += next.raw;
+    row.splice(i--, 1);
   }
 }
 
@@ -201,7 +208,7 @@ export function fileMarkdown(text: string) {
         const raw = ref ? definitions.get((ref[1] || token.text).replace(/\s+/g, ' ').toLowerCase())
           : /\]\(\s*<?([a-z]:[\\/].*?)>?(?:\s+["'].*["'])?\s*\)$/i.exec(token.raw)?.[1];
         if (raw && raw.replace(/\\([\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])/g, '$1') === token.href) token.href = raw;
-        token.href = token.href.replaceAll('\\#', '/%23').replaceAll('\\', '/');
+        token.href = windowsAddress(token.href);
       }
       link(token.href, token.type === 'image');
     }

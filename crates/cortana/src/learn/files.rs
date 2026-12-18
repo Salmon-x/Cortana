@@ -15,18 +15,42 @@ use std::os::unix::fs::MetadataExt;
 use super::evidence::EvidenceLedger;
 use crate::policy::{LocalPolicy, hidden_path, redact_secrets, same, under};
 
+#[cfg(windows)]
+use crate::policy::strip_root;
+
+#[cfg(unix)]
+fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    path.strip_prefix(root).ok()
+}
+
+// Keep Unix learning roots and the suffix below each root case-sensitive.
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    return same(a, b);
+    #[cfg(unix)]
+    return a == b;
+}
+
+fn resolve_local(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let resolved = cortana_platform::resolve_local_path_no_network(path)?;
+        fs::symlink_metadata(&resolved)?;
+        Ok(resolved)
+    }
+    #[cfg(unix)]
+    {
+        path.canonicalize()
+    }
+}
+
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 const MAX_OUTPUT: usize = 32_000;
 
 fn broad(path: &Path, policy: &LocalPolicy) -> bool {
     #[cfg(windows)]
-    if path.parent().is_none()
-        || policy
-            .paths
-            .home_roots()
-            .any(|home| home.parent().is_some_and(|parent| same(parent, path)))
-    {
+    if path.parent().is_none() || policy.paths.windows_grant_root(path) {
         return true;
     }
     [
@@ -51,13 +75,23 @@ fn broad(path: &Path, policy: &LocalPolicy) -> bool {
 }
 
 pub(super) fn workspace(policy: &LocalPolicy) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
-    (cwd.is_dir() && !hidden_path(&cwd) && !broad(&cwd, policy)).then_some(cwd)
+    let cwd = std::env::current_dir().ok()?;
+    #[cfg(unix)]
+    let cwd = cwd.canonicalize().ok().filter(|p| p.is_dir())?;
+    #[cfg(windows)]
+    let cwd = cortana_platform::strip_verbatim_disk(
+        &cortana_platform::resolve_local_dir_no_network(&cwd).ok()?,
+    );
+    (!hidden_path(&cwd) && !broad(&cwd, policy)).then_some(cwd)
 }
 
 fn mentioned(messages: &[String], raw: &str) -> bool {
     #[cfg(windows)]
-    let normalized = raw.replace('\\', "/");
+    let normalized = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw)
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     #[cfg(windows)]
     let raw = normalized.as_str();
     let raw = raw.trim_end_matches('/');
@@ -68,10 +102,17 @@ fn mentioned(messages: &[String], raw: &str) -> bool {
         |c: char| !c.is_ascii() || c.is_whitespace() || "'\"\x60<>()[]{},;:!?".contains(c);
     messages.iter().any(|text| {
         #[cfg(windows)]
-        let text = text.replace('\\', "/");
+        let text = text.replace('\\', "/").to_ascii_lowercase();
         text.match_indices(raw).any(|(pos, _)| {
             let suffix = text[pos + raw.len()..].trim_start_matches('/');
-            text[..pos].chars().next_back().is_none_or(boundary)
+            let before = &text[..pos];
+            #[cfg(windows)]
+            let before = if raw.get(1..3) == Some(":/") {
+                before.strip_suffix("//?/").unwrap_or(before)
+            } else {
+                before
+            };
+            before.chars().next_back().is_none_or(boundary)
                 && (suffix.chars().next().is_none_or(boundary) || suffix == ".")
         })
     })
@@ -99,7 +140,16 @@ fn bind(
     cwd: Option<&Path>,
     use_cwd: bool,
 ) -> Result<Root, &'static str> {
-    let raw = raw.trim_end_matches('/');
+    let raw = raw.trim_end_matches(std::path::is_separator);
+    #[cfg(windows)]
+    if !Path::new(raw).is_absolute()
+        && matches!(
+            Path::new(raw).components().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        )
+    {
+        return Err("invalid or broad root");
+    }
     if raw.is_empty()
         || raw == "~"
         || raw == "$HOME"
@@ -131,19 +181,17 @@ fn bind(
             .paths
             .home
             .as_deref()
-            .and_then(|p| display.strip_prefix(p).ok())
+            .and_then(|p| strip_root(&display, p))
             .is_some_and(|p| mentioned(messages, &format!("~/{}", p.display())))
-        || cwd
-            .and_then(|p| display.strip_prefix(p).ok())
-            .is_some_and(|p| {
-                !p.as_os_str().is_empty()
-                    && (mentioned(messages, &p.to_string_lossy())
-                        || mentioned(messages, &format!("./{}", p.display())))
-            });
+        || cwd.and_then(|p| strip_root(&display, p)).is_some_and(|p| {
+            !p.as_os_str().is_empty()
+                && (mentioned(messages, &p.to_string_lossy())
+                    || mentioned(messages, &format!("./{}", p.display())))
+        });
     if !grounded && !(use_cwd && cwd.is_some_and(|p| under(&display, p))) {
         return Err("not requested in this turn");
     }
-    let path = display.canonicalize().map_err(|_| "path unavailable")?;
+    let path = resolve_local(&display).map_err(|_| "path unavailable")?;
     if broad(&path, policy)
         || cwd.is_some_and(|p| under(&display, p) && !under(&path, p))
         || !fs::symlink_metadata(&display).is_ok_and(|m| m.is_file() || m.is_dir())
@@ -193,7 +241,11 @@ impl Files {
             .chain(default.then_some("."))
         {
             match bind(path, messages, &policy, cwd, use_cwd) {
-                Ok(root) if !roots.iter().any(|r| r.canonical == root.canonical) => {
+                Ok(root)
+                    if !roots
+                        .iter()
+                        .any(|r| same_file_path(&r.canonical, &root.canonical)) =>
+                {
                     roots.push(root)
                 }
                 Ok(_) => (),
@@ -243,10 +295,8 @@ impl Files {
         self.roots
             .iter()
             .find_map(|root| {
-                let relative = input
-                    .strip_prefix(&root.display)
-                    .or_else(|_| input.strip_prefix(&root.canonical))
-                    .ok()?;
+                let relative = strip_root(input, &root.display)
+                    .or_else(|| strip_root(input, &root.canonical))?;
                 (!excluded(relative)).then_some((root, relative))
             })
             .ok_or_else(|| "excluded path or outside allowed roots".into())
@@ -257,9 +307,11 @@ impl Files {
             return Err("hidden characters in path".into());
         }
         let (root, relative) = self.root_for(input)?;
-        let path = input.canonicalize()?;
+        let path = resolve_local(input)?;
         // Permit aliases of the approved root, never redirects below it.
-        if path.strip_prefix(&root.canonical).ok() != Some(relative) {
+        if !strip_root(&path, &root.canonical)
+            .is_some_and(|suffix| same_file_path(suffix, relative))
+        {
             return Err("symlink or path outside allowed roots".into());
         }
         self.policy.learn_read(input, &path)?;
@@ -461,4 +513,75 @@ impl Files {
         }
         Ok(result)
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_aliases_share_a_learning_root_but_redirects_below_it_are_blocked() {
+    use crate::test_support::{Temp, local_policy};
+    let temp = Temp::new();
+    let home = cortana_platform::strip_verbatim_disk(&temp.0.canonicalize().unwrap());
+    let repo = home.join("Repo");
+    let src = repo.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let file = src.join("main.rs");
+    fs::write(&file, "fn main() {}").unwrap();
+    let canonical = repo.canonicalize().unwrap();
+    let alias = repo.display().to_string().to_ascii_uppercase();
+    let policy = local_policy(&home);
+    assert!(bind(r"C:\", &[], &policy, Some(&repo), true).is_err());
+    assert!(broad(&home.join("Documents"), &policy));
+    let roots = [format!(r"{alias}\"), canonical.display().to_string()];
+    for (raw, message) in [
+        (&roots[0], canonical.display().to_string()),
+        (&roots[1], repo.display().to_string()),
+        (&roots[1], r"~\REPO".to_owned()),
+        (&roots[1], "repo".to_owned()),
+    ] {
+        assert!(
+            bind(
+                raw,
+                &[format!("learn {message}")],
+                &policy,
+                Some(&home),
+                false
+            )
+            .is_ok(),
+            "{raw} from {message}"
+        );
+    }
+    let files = Files::new(
+        policy,
+        &roots,
+        &[format!("learn {}", repo.display())],
+        Some(&home),
+        false,
+        Arc::default(),
+    );
+    assert_eq!(files.roots.len(), 1);
+    for path in [
+        file.clone(),
+        Path::new(&alias).join(r"SRC\MAIN.RS"),
+        file.canonicalize().unwrap(),
+    ] {
+        assert!(same(&files.checked(&path).unwrap(), &file));
+        let result = files
+            .execute(
+                "learn_read",
+                Query {
+                    path: Some(path.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(result.contains("fn main()"));
+    }
+    let output = std::process::Command::new("cmd.exe")
+        .current_dir(&repo)
+        .args(["/d", "/c", "mklink", "/J", "alias", "src"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(files.checked(&repo.join(r"alias\main.rs")).is_err());
+    assert!(files.checked(&repo.join("missing.rs")).is_err());
 }

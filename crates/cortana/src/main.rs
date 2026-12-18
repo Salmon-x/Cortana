@@ -240,7 +240,7 @@ async fn run_command(
         if let Some(home) = config
             .shell
             .as_ref()
-            .and_then(|shell| shell.env.get("HOME"))
+            .and_then(|shell| config::shell_env(&shell.env, "HOME"))
         {
             local.paths.set_shell_home(std::path::Path::new(home));
         }
@@ -502,7 +502,7 @@ fn build_shell_config(
             Some(judge)
         }
     };
-    if let Some(home) = settings.env.get("HOME") {
+    if let Some(home) = config::shell_env(&settings.env, "HOME") {
         local.paths.set_shell_home(std::path::Path::new(home));
     }
     let policy = ShellPolicy {
@@ -510,7 +510,7 @@ fn build_shell_config(
         mode,
         judge,
         rules: settings.rules,
-        rg_configured: settings.env.contains_key("RIPGREP_CONFIG_PATH"),
+        rg_configured: config::shell_env(&settings.env, "RIPGREP_CONFIG_PATH").is_some(),
     };
     let execution = ShellConfig {
         env: settings.env,

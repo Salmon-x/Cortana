@@ -474,8 +474,21 @@ impl LarkCli {
         #[cfg(windows)]
         let output = async move {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let child = cortana_platform::job(command).spawn()?;
-            std::pin::Pin::from(child.wait_with_output()).await
+            use tokio::io::AsyncReadExt;
+            let mut child = cortana_platform::job(command).spawn()?;
+            let mut out = child.stdout().take().expect("piped stdout");
+            let mut err = child.stderr().take().expect("piped stderr");
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let (status, _, _) = tokio::try_join!(
+                cortana_platform::wait_job_leader(child),
+                out.read_to_end(&mut stdout),
+                err.read_to_end(&mut stderr),
+            )?;
+            Ok::<_, io::Error>(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
         };
         let output = time::timeout(Duration::from_secs(self.config.cli_timeout_secs), output)
             .await

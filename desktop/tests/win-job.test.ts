@@ -38,3 +38,55 @@ it.runIf(process.platform === 'win32')('kills a detached orphan only when its Wi
     if (parent.exitCode === null && parent.signalCode === null) parent.kill();
   }
 }, 15_000);
+
+it.runIf(process.platform === 'win32')('keeps fatal output from a backend that exits before assignment', async () => {
+  const native = createRequire(import.meta.url)('../dist/main/win-job.node');
+  const job = native.createJob();
+  const fatal = JSON.stringify({ type: 'fatal', message: 'Missing config' });
+  const child = spawn(process.execPath, ['-e', 'console.log(process.argv[1]); process.exitCode = 1;', fatal],
+    { windowsHide: true });
+  try {
+    const closed = once(child, 'close');
+    let output = '';
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    // Do not yield to libuv until after assignment. It must still own the PID.
+    const deadline = Date.now() + 5000;
+    const sleep = new Int32Array(new SharedArrayBuffer(4));
+    while (Date.now() < deadline) {
+      try { process.kill(child.pid!, 0); } catch { break; }
+      Atomics.wait(sleep, 0, 0, 10);
+    }
+    expect(() => process.kill(child.pid!, 0)).toThrow();
+    expect(() => native.assignPid(job, child.pid)).not.toThrow();
+    expect((await closed)[0]).toBe(1);
+    expect(output.trim()).toBe(fatal);
+  } finally {
+    native.closeJob(job);
+    if (child.exitCode === null) child.kill();
+  }
+}, 10_000);
+
+it.runIf(process.platform === 'win32')('fails closed for invalid handles and failed live assignments', async () => {
+  const native = createRequire(import.meta.url)('../dist/main/win-job.node');
+  const job = native.createJob();
+  const sibling = native.createJob();
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true });
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true });
+  const closed = Promise.all([once(child, 'close'), once(other, 'close')]);
+  try {
+    expect(() => native.assignPid(job, 0)).toThrow('Invalid Windows job arguments');
+    expect(() => native.assignPid(job, 0xffffffff)).toThrow('Cannot open the backend process');
+    native.assignPid(job, child.pid);
+    native.assignPid(sibling, other.pid);
+    // Two live sibling jobs share the same parent, so child cannot be nested into sibling.
+    expect(() => native.assignPid(sibling, child.pid)).toThrow('Cannot assign the backend to its Windows job');
+    native.closeJob(job);
+    expect(() => native.assignPid(job, child.pid)).toThrow('Windows job already closed');
+  } finally {
+    native.closeJob(job);
+    native.closeJob(sibling);
+    if (child.exitCode === null) child.kill();
+    if (other.exitCode === null) other.kill();
+    await closed;
+  }
+});

@@ -1329,3 +1329,45 @@ fn windows_subtree_patterns_keep_the_drive_root() {
         assert!(pattern.asks(Path::new(hit), Path::new(hit)));
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_system_and_documents_grants_do_not_cover_sibling_files() {
+    let dir = Temp::new();
+    let paths = LocalPaths::new(
+        Some(r"C:\Users\u".into()),
+        &dir.0.join("cfg"),
+        &dir.0,
+        &|key| {
+            Some(
+                match key {
+                    "SystemRoot" => r"C:\Windows",
+                    "ProgramData" => r"C:\ProgramData",
+                    "ProgramFiles" => r"C:\Program Files",
+                    _ => return None,
+                }
+                .into(),
+            )
+        },
+    )
+    .unwrap();
+    for path in [
+        r"C:\Windows\a.ini",
+        r"C:\ProgramData\a.ini",
+        r"C:\Program Files\a.ini",
+        r"C:\Users\u\Documents\note.txt",
+        r"\\?\c:\users\U\documents\a.md",
+    ] {
+        assert!(
+            matches!(
+                FileTopicScope::for_path(&paths, Path::new(path)),
+                Some(FileTopicScope::File(_))
+            ),
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        FileTopicScope::for_path(&paths, Path::new(r"C:\Users\u\Documents\project\note.txt")),
+        Some(FileTopicScope::Subtree(_))
+    ));
+}

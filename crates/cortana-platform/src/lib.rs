@@ -4,7 +4,10 @@
 #[cfg(windows)]
 mod local_dir;
 #[cfg(windows)]
-pub use local_dir::resolve_local_dir_no_network;
+pub use local_dir::{
+    is_local_path_component, resolve_local_dir_no_network, resolve_local_path_no_network,
+    strip_verbatim_disk,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -504,8 +507,9 @@ pub fn inspect_regular(path: &Path) -> io::Result<RegularFileInfo> {
 #[cfg(windows)]
 pub fn regular_file_info(file: &File) -> io::Result<RegularFileInfo> {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_BASIC_INFO,
-        FILE_TYPE_DISK, FileBasicInfo, GetFileInformationByHandleEx, GetFileType,
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_BASIC_INFO, FILE_TYPE_DISK, FileBasicInfo,
+        GetFileInformationByHandleEx, GetFileType,
     };
     let info = file_info(file)?;
     let attrs = info.dwFileAttributes;
@@ -515,14 +519,16 @@ pub fn regular_file_info(file: &File) -> io::Result<RegularFileInfo> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut cloud_placeholder =
-        attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0;
+    let cloud_placeholder = attrs
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN)
+        != 0;
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         let tag = reparse_tag(file)?;
         if !is_transparent_reparse_tag(tag) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        cloud_placeholder |= tag & !0x0000_F000 == 0x9000_001A;
     }
     let mut basic = FILE_BASIC_INFO::default();
     // SAFETY: the buffer and size correspond to FileBasicInfo.
@@ -710,6 +716,16 @@ pub fn directory_lock_file_readonly(path: &Path) -> io::Result<Option<File>> {
 /// A process tree owned by a Windows job.
 #[cfg(windows)]
 pub type JobChild = Box<dyn process_wrap::tokio::ChildWrapper>;
+
+/// Wait for the job leader and terminate descendants before they can hold
+/// inherited pipes open. Drain the pipes concurrently with this future.
+#[cfg(windows)]
+pub async fn wait_job_leader(mut child: JobChild) -> io::Result<std::process::ExitStatus> {
+    let status = child.inner_mut().wait().await;
+    let _ = child.start_kill();
+    drop(child);
+    status
+}
 
 /// Assign the child before it runs, suppress console windows, and terminate
 /// remaining descendants when the job is dropped, even on cancellation.

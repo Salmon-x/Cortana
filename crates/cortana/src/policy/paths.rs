@@ -29,26 +29,34 @@ pub(crate) fn hidden_path(path: &Path) -> bool {
 }
 
 pub(crate) fn under(path: &Path, parent: &Path) -> bool {
+    strip_root(path, parent).is_some()
+}
+
+/// Strip a policy root using the same component comparison as containment checks.
+pub(crate) fn strip_root<'a>(path: &'a Path, parent: &Path) -> Option<&'a Path> {
     let mut actual = path.components();
-    parent.components().all(|expected| {
-        actual.next().is_some_and(|component| {
-            // canonicalize returns a verbatim drive prefix. A literal C:\ rule
-            // must also protect the corresponding \\?\C:\ path and vice versa.
-            #[cfg(windows)]
-            if let (Component::Prefix(a), Component::Prefix(b)) = (component, expected) {
-                use std::path::Prefix::{Disk, VerbatimDisk};
-                if let (Disk(a) | VerbatimDisk(a), Disk(b) | VerbatimDisk(b)) = (a.kind(), b.kind())
-                {
-                    return a.eq_ignore_ascii_case(&b);
-                }
+    for expected in parent.components() {
+        let component = actual.next()?;
+        // A drive rule also protects the corresponding verbatim canonical path.
+        #[cfg(windows)]
+        if let (Component::Prefix(a), Component::Prefix(b)) = (component, expected) {
+            use std::path::Prefix::{Disk, VerbatimDisk};
+            if let (Disk(a) | VerbatimDisk(a), Disk(b) | VerbatimDisk(b)) = (a.kind(), b.kind())
+                && a.eq_ignore_ascii_case(&b)
+            {
+                continue;
             }
-            let (a, b) = (component.as_os_str(), expected.as_os_str());
-            a == b
-                || (cfg!(any(windows, target_os = "macos"))
-                    && a.as_encoded_bytes()
-                        .eq_ignore_ascii_case(b.as_encoded_bytes()))
-        })
-    })
+        }
+        let (a, b) = (component.as_os_str(), expected.as_os_str());
+        if a != b
+            && !(cfg!(any(windows, target_os = "macos"))
+                && a.as_encoded_bytes()
+                    .eq_ignore_ascii_case(b.as_encoded_bytes()))
+        {
+            return None;
+        }
+    }
+    Some(actual.as_path())
 }
 
 pub(crate) fn same(path: &Path, other: &Path) -> bool {
@@ -164,7 +172,9 @@ impl LocalPaths {
         self.home_roots().any(|home| {
             home.parent().is_some_and(|users| same(parent, users))
                 || same(parent, &home.join("AppData"))
+                || same(parent, &home.join("Documents"))
         }) || self.app_data_roots().any(|root| same(parent, &root))
+            || self.windows.system.iter().any(|root| same(parent, root))
     }
 
     pub(crate) fn new(

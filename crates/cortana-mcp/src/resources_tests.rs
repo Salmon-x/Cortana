@@ -189,6 +189,8 @@ fn file_names_keep_safe_characters_of_the_last_segment() {
     assert_eq!(file_name("notes://files/photo.png"), "photo.png");
     assert_eq!(file_name("notes://files/my photo?.png"), "my_photo_.png");
     assert_eq!(file_name("notes://files/"), "resource");
+    assert_eq!(file_name("notes://files/note..."), "note");
+    assert_eq!(file_name("notes://files/..."), "resource");
     assert_eq!(file_name("urn:x:y"), "urn_x_y");
     assert_eq!(file_name(&format!("x://{}", "a".repeat(300))).len(), 100);
 }

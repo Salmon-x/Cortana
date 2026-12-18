@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use crate::{
-    ApprovalRequest, ShellConfig,
+    ShellConfig, Validated,
     capture::{PIPE_OPEN, Reader},
 };
 
@@ -61,7 +61,7 @@ fn powershell_executes_exactly_the_trimmed_approval() {
 }
 
 impl Running {
-    pub(crate) fn start(config: &ShellConfig, request: &ApprovalRequest<'_>) -> io::Result<Self> {
+    pub(crate) fn start(config: &ShellConfig, request: &Validated<'_>) -> io::Result<Self> {
         let started = Instant::now();
         #[cfg(unix)]
         let mut command = {
@@ -94,7 +94,7 @@ impl Running {
         }
         command
             .envs(&config.env)
-            .current_dir(request.cwd)
+            .current_dir(&request.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

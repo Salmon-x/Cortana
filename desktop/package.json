@@ -13,7 +13,7 @@
     "test": "vitest run",
     "build": "tsc -p tsconfig.main.json && node scripts/build-glass.mjs && vite build",
     "e2e": "npm run build && playwright test desktop.spec.ts",
-    "test:real": "tsc -p tsconfig.main.json && node --test e2e/real-backend.node.mjs",
+    "test:real": "node scripts/build-win-job.mjs && tsc -p tsconfig.main.json && node --test e2e/real-backend.node.mjs",
     "e2e:real": "npm run build && playwright test real-backend.spec.ts --grep-invert @package",
     "e2e:package": "playwright test real-backend.spec.ts --grep @package",
     "start": "node scripts/launch.mjs",

@@ -186,7 +186,7 @@ pub(crate) fn write_binary(
 /// `resource` when empty.
 pub(crate) fn file_name(uri: &str) -> String {
     let last = uri.rsplit('/').next().unwrap_or_default();
-    let name = last
+    let mut name = last
         .chars()
         .take(NAME_CHARS)
         .map(|c| {
@@ -197,6 +197,7 @@ pub(crate) fn file_name(uri: &str) -> String {
             }
         })
         .collect::<String>();
+    name.truncate(name.trim_end_matches('.').len());
     if name.is_empty() {
         "resource".to_owned()
     } else {

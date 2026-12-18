@@ -19,6 +19,8 @@ pub(crate) use claude_code::{
 pub(crate) use judge::{
     AutoJudge, BROWSER_REVIEW_FAILED, JUDGE_CHOICES, decide_browser as review_browser_action,
 };
+#[cfg(windows)]
+pub(crate) use paths::strip_root;
 pub(crate) use paths::{LocalPaths, hidden_path, hides_command_text, same, under};
 pub(crate) use rules::{FilePattern, FileRules, ShellRules};
 pub(crate) use secrets::{contains_secret, redact_secrets};

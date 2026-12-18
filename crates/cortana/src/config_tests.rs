@@ -897,9 +897,13 @@ fn shell_defaults_to_zsh_auto_approval_and_the_environment_allow_list() {
         "HTTP_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
+        #[cfg(unix)]
         "https_proxy",
+        #[cfg(unix)]
         "http_proxy",
+        #[cfg(unix)]
         "all_proxy",
+        #[cfg(unix)]
         "no_proxy",
     ]
     .into_iter()
@@ -926,6 +930,43 @@ fn shell_defaults_to_zsh_auto_approval_and_the_environment_allow_list() {
     for key in ["OPENROUTER_APIKEY", "EDGE_EXTENSION_TOKEN", "EXAMPLE_TOKEN"] {
         assert!(lookup(key).is_some());
         assert!(!shell.env.contains_key(key));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_env_overrides_replace_case_variants_and_policy_sees_them() {
+    let lookup = |key: &str| match key {
+        "HOME" => Some(HOME.to_owned()),
+        "HTTP_PROXY" | "http_proxy" | "ComSpec" => Some(key.to_owned()),
+        _ => None,
+    };
+    let shell = parse_shell("[shell]", &lookup).unwrap().shell.unwrap();
+    assert_eq!(shell.env["HTTP_PROXY"], "HTTP_PROXY");
+    assert!(!shell.env.contains_key("http_proxy"));
+    let shell = parse_shell(
+        r#"
+[shell.env]
+http_proxy = "override"
+COMSPEC = "custom"
+home = 'C:\owner'
+term = "test"
+ripgrep_config_path = "config"
+"#,
+        &lookup,
+    )
+    .unwrap()
+    .shell
+    .unwrap();
+    assert_eq!(shell.env.len(), 5);
+    for (key, value) in [
+        ("HTTP_PROXY", "override"),
+        ("ComSpec", "custom"),
+        ("HOME", r"C:\owner"),
+        ("TERM", "test"),
+        ("RIPGREP_CONFIG_PATH", "config"),
+    ] {
+        assert_eq!(shell_env(&shell.env, key).unwrap(), value);
     }
 }
 

@@ -18,7 +18,7 @@ if (process.platform === 'win32') {
       '/link', '/OUT:' + out, '/IMPLIB:win-job.lib', '/MACHINE:' + process.arch];
     const opts = { cwd, windowsHide: true, stdio: 'inherit' };
     let build = spawnSync('cl.exe', flags, opts);
-    if (build.error?.code === 'ENOENT') {
+    if (build.error?.code === 'ENOENT' || build.status !== 0) {
       const vswhere = join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
         'Microsoft Visual Studio/Installer/vswhere.exe');
       if (!existsSync(vswhere)) throw new Error('win-job.node needs cl.exe or Visual Studio C++ Build Tools with vswhere.exe');
@@ -29,7 +29,7 @@ if (process.platform === 'win32') {
       if (!install || !existsSync(setup)) throw new Error('win-job.node requires MSVC C++ tools for ' + arch);
       const command = 'call "' + setup + '" ' + arch + ' && cl.exe ' + flags.map((f) => '"' + f + '"').join(' ');
       build = spawnSync(join(process.env.SystemRoot || 'C:\\Windows', 'System32/cmd.exe'), ['/d', '/s', '/c', '"' + command + '"'],
-        { ...opts, windowsVerbatimArguments: true });
+        { ...opts, windowsVerbatimArguments: true, env: { ...process.env, VSCMD_START_DIR: cwd } });
     }
     if (build.error || build.status !== 0 || !existsSync(out)) {
       throw new Error('Cannot compile win-job.node with MSVC', { cause: build.error });

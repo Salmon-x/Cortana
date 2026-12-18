@@ -252,8 +252,11 @@ impl Prepared {
                 if !path.is_absolute() {
                     return Err("附件路径必须是绝对路径。".into());
                 }
-                let file = path
-                    .canonicalize()
+                #[cfg(windows)]
+                let resolved = cortana_platform::resolve_local_path_no_network(&path);
+                #[cfg(unix)]
+                let resolved = path.canonicalize();
+                let file = resolved
                     .and_then(|resolved| open_regular(&resolved))
                     .map_err(|error| format!("无法读取附件 {}（{error}）。", shown_path(&path)))?;
                 Self::Local { path, file }
@@ -622,11 +625,12 @@ fn safe_name(raw: &str) -> String {
         if name.len() + ch.len_utf8() > 160 {
             break;
         }
-        name.push(ch);
+        name.push(match ch {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            _ => ch,
+        });
     }
-    if matches!(name.as_str(), "." | "..") {
-        name.clear();
-    }
+    name.truncate(name.trim_end_matches([' ', '.']).len());
     name
 }
 
@@ -741,6 +745,14 @@ mod tests {
 
     use super::*;
     use crate::test_support::Temp;
+
+    #[test]
+    fn attachment_names_are_portable() {
+        assert_eq!(safe_name("meeting 10:30.pdf"), "meeting 10_30.pdf");
+        assert_eq!(safe_name("report?.txt"), "report_.txt");
+        assert_eq!(safe_name("trailing. "), "trailing");
+        assert_eq!(safe_name("..."), "");
+    }
 
     fn png(marker: u8) -> Vec<u8> {
         [b"\x89PNG\r\n\x1a\n".as_slice(), &[marker]].concat()

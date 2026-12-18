@@ -32,6 +32,14 @@ use crate::{
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_TAIL: usize = 4096;
 
+// JobObject::wait also waits for descendants, which can outlive the protocol.
+async fn wait_leader(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    return child.inner_mut().wait().await;
+    #[cfg(unix)]
+    return child.wait().await;
+}
+
 struct Turn {
     flight: Option<Arc<Flight>>,
     session: Session,
@@ -196,16 +204,21 @@ impl ClaudeCode {
         stderr.spawn(stderr_tail(pipe.expect("piped stderr")));
         // Exchanging messages owns stdin. Returning closes it before waiting for exit.
         let exchange = self.exchange(ctx, &mut turn, &prompt, &mut child).await;
-        let exit = match time::timeout(EXIT_GRACE, child.wait()).await {
+        let exit = match time::timeout(EXIT_GRACE, wait_leader(&mut child)).await {
             Ok(exit) => exit?,
             Err(_) => {
                 #[cfg(unix)]
                 child.kill().await?;
                 #[cfg(windows)]
-                std::pin::Pin::from(child.kill()).await?;
-                child.wait().await?
+                child.start_kill()?;
+                wait_leader(&mut child).await?
             }
         };
+        #[cfg(windows)]
+        {
+            let _ = child.start_kill();
+            drop(child);
+        }
         let result = match exchange {
             Ok(Some(result)) => result,
             other => {
@@ -337,7 +350,7 @@ impl ClaudeCode {
                             let (mut guard, mut wait) =
                                 OwnerWaitGuard::pair(self, ctx, tool_id, tool, summary);
                             let response = tokio::select! {
-                                _ = child.wait() => return Ok(None),
+                                _ = wait_leader(child) => return Ok(None),
                                 response = self.permission(ctx, &turn.session.info, request, &mut wait) => response,
                             };
                             let outcome = if response["behavior"] == "allow" {
