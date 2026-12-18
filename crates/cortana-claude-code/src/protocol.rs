@@ -13,10 +13,15 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, Command},
+    process::{ChildStdin, Command},
     task::JoinSet,
     time,
 };
+
+#[cfg(windows)]
+use cortana_platform::JobChild as Child;
+#[cfg(unix)]
+use tokio::process::Child;
 
 use crate::{
     Activity, Approval, ClaudeCode, Permission, Question, Request, SessionInfo, WaitOutcome,
@@ -147,8 +152,6 @@ impl ClaudeCode {
         let mut turn = Turn::prepare(registry, session, cwd, title, &prompt).await?;
         let info = &turn.session.info;
         let mut command = Command::new(&self.0.command);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         command.args([
             "-p",
             "--input-format",
@@ -170,28 +173,36 @@ impl ClaudeCode {
         } else {
             command.arg("--name").arg(&info.title);
         }
-        let mut child = command
+        command
             .args(&self.0.args)
             .current_dir(&info.cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                format!(
-                    "Could not start Claude Code ({}): {error}",
-                    self.0.command.display()
-                )
-            })?;
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        let mut command = cortana_platform::job(command);
+        let mut child = command.spawn().map_err(|error| {
+            format!(
+                "Could not start Claude Code ({}): {error}",
+                self.0.command.display()
+            )
+        })?;
         let mut stderr = JoinSet::new();
-        stderr.spawn(stderr_tail(child.stderr.take().expect("piped stderr")));
+        #[cfg(unix)]
+        let pipe = child.stderr.take();
+        #[cfg(windows)]
+        let pipe = child.stderr().take();
+        stderr.spawn(stderr_tail(pipe.expect("piped stderr")));
         // Exchanging messages owns stdin. Returning closes it before waiting for exit.
         let exchange = self.exchange(ctx, &mut turn, &prompt, &mut child).await;
         let exit = match time::timeout(EXIT_GRACE, child.wait()).await {
             Ok(exit) => exit?,
             Err(_) => {
+                #[cfg(unix)]
                 child.kill().await?;
+                #[cfg(windows)]
+                std::pin::Pin::from(child.kill()).await?;
                 child.wait().await?
             }
         };
@@ -245,8 +256,12 @@ impl ClaudeCode {
         prompt: &str,
         child: &mut Child,
     ) -> Result<Option<ResultMessage>, BoxError> {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+        #[cfg(unix)]
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        #[cfg(windows)]
+        let (stdin, stdout) = (child.stdin().take(), child.stdout().take());
+        let mut stdin = stdin.expect("piped stdin");
+        let stdout = stdout.expect("piped stdout");
         let uuid = message_uuid();
         write_line(
             &mut stdin,

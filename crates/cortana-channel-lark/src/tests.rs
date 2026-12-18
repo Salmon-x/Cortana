@@ -1911,3 +1911,73 @@ async fn clients_sharing_an_archive_serialize_competing_owner_and_automatic_repl
         action.reply_text.as_deref()
     );
 }
+
+#[test]
+fn downloaded_hard_links_are_never_published() {
+    let fake = Fake::new();
+    let root = fake.0.join("attachments");
+    let download = resources::DownloadDir::new(&root).unwrap();
+    let other = fake.0.join("other.txt");
+    fs::write(&other, b"private").unwrap();
+    fs::hard_link(&other, root.join(download.output())).unwrap();
+    let resource = resources::Resource {
+        key: "test",
+        kind: "file",
+        name: "a.txt",
+    };
+    let error = download.save("id", &resource, 1024).unwrap_err();
+    assert!(error.to_string().contains("hard link"), "{error}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn archive_and_attachments_exclude_inherited_public_access() {
+    let fake = Fake::new();
+    let dir = fake.0.join("lark");
+    let _archive = LarkArchive::open(&dir).await.unwrap();
+    let root = dir.join("attachments");
+    let download = resources::DownloadDir::new(&root).unwrap();
+    let path = root.join(download.output());
+    fs::write(&path, b"fixture").unwrap();
+    let resource = resources::Resource {
+        key: "test",
+        kind: "file",
+        name: "a.txt",
+    };
+    let (file, _) = download.save("id", &resource, 1024).unwrap();
+    for item in [
+        &dir,
+        &dir.join("archive.db"),
+        &root,
+        path.parent().unwrap(),
+        &file,
+        &dir.join("archive.db-wal"),
+        &dir.join("archive.db-shm"),
+    ] {
+        let output = std::process::Command::new(
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        )
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-Acl -LiteralPath $env:ITEM).Sddl",
+        ])
+        .env_remove("PSModulePath")
+        .env("ITEM", item)
+        .output()
+        .unwrap();
+        let acl = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success() && acl.contains(";;;SY)") && acl.contains(";;;BA)"),
+            "{item:?} {acl}"
+        );
+        assert!(
+            !["WD", "AU", "BU"]
+                .iter()
+                .any(|who| acl.contains(&format!(";;;{who})"))),
+            "{acl}"
+        );
+    }
+}

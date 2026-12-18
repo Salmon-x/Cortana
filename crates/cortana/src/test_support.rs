@@ -244,8 +244,14 @@ impl Drop for BotApi {
 pub(crate) fn local_policy(home: &std::path::Path) -> crate::policy::LocalPolicy {
     let data = home.join(".cortana");
     crate::policy::LocalPolicy {
-        paths: crate::policy::LocalPaths::new(Some(home.into()), &data.join("config.toml"), &data)
-            .unwrap(),
+        paths: crate::policy::LocalPaths::new(
+            Some(home.into()),
+            &data.join("config.toml"),
+            &data,
+            #[cfg(windows)]
+            &|key| std::env::var(key).ok(),
+        )
+        .unwrap(),
         file_mode: crate::policy::ApprovalMode::Auto,
         file_rules: Default::default(),
         files_enabled: true,

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   extractLocalFilePaths, extractMarkdownRelativeLinks, inlineLocalFile, localFileLink, plainLocalFiles, toolFiles,
 } from '../src/shared/local-files';
@@ -82,4 +82,63 @@ describe('local file recognition', () => {
     expect(toolFiles({ name: 'shell', summary: 'cat notes.md', arguments: '{"path":"notes.md"}' }))
       .toEqual({ summary: null, argument: null });
   });
+});
+
+it('renders complete Windows tokens and grants just the visible file', async () => {
+  vi.resetModules();
+  vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } }));
+  try {
+    const files = await import('../src/shared/local-files');
+    const { renderMarkdown } = await import('../src/renderer/sanitize');
+    const cfg = 'C:\\Users\\alice\\.cortana\\config.toml';
+    const bold = 'C:\\a\\_b\\c.txt';
+    const cell = 'C:\\a\\.b\\-c.md';
+    const chained = 'C:\\Users\\alice\\.cortana\\_drafts\\-notes.md';
+    for (const [source, path, label] of [
+      ['[cfg](C:\\.cortana\\config.toml)', 'C:\\.cortana\\config.toml', 'cfg'],
+      ['C:\\a\\(file)\\[docs]\\x.txt', 'C:\\a\\(file)\\[docs]\\x.txt'],
+      ['[cfg][Settings]\n\n[settings]: ' + cfg + '\n\n[unused]: C:\\other\\a.md', cfg, 'cfg'],
+      ['- ' + cfg, cfg], ['**' + bold + '**', bold], ['| Path |\n| --- |\n| ' + cell + ' |', cell],
+      ['| ' + cell + ' |\n| --- |\n| name |', cell], ['[cfg](' + cfg + ')', cfg, 'cfg'],
+      ['> *' + chained + '*', chained], ['~~' + chained + '~~', chained], ['## ' + chained, chained],
+      ['C:\\a\\#test\\~a\\-b.md', 'C:\\a\\#test\\~a\\-b.md'],
+      ['C:\\a\\[b\\]\\(c\\)\\_d.txt', 'C:\\a\\[b\\]\\(c\\)\\_d.txt'],
+    ]) {
+      const target = path.replaceAll('\\', '/');
+      expect(files.extractLocalFilePaths(source), source).toEqual([target]);
+      expect(files.plainLocalFiles(path).map((file) => file.path)).toEqual([target]);
+      const node = document.createElement('div');
+      node.innerHTML = renderMarkdown(source, false, '', { localFiles: true });
+      const links = [...node.querySelectorAll<HTMLElement>('[data-local-file]')];
+      expect(links.map((link) => [link.textContent, link.dataset.localFile]), source).toEqual([[label ?? path, target]]);
+    }
+    for (const path of ['note.md:stream', 'note.md%3Astream', 'a/CON.txt', 'conin$.png', 'conout$', 'com0', 'lpt9.md',
+      'aux .jpg', 'PRN.txt', 'nul.foo', 'dir/NUL ./file']) {
+      expect(files.relativeFileLink(path), path).toBeNull();
+      expect(files.localFileLink('C:/' + path), path).toBeNull();
+      expect(files.toolFiles({ name: 'file_read', summary: path, arguments: { path: path.replaceAll('/', '\\') } }))
+        .toEqual({ summary: null, argument: null });
+    }
+    expect(files.toolFiles({ name: 'file_edit', summary: 'sub\\report.md', arguments: { path: '..\\out.txt' } }))
+      .toEqual({ summary: { path: 'sub/report.md' }, argument: { path: '../out.txt' } });
+    expect(files.extractLocalFilePaths('C:\\a\\notes.md:stream')).toEqual([]);
+    expect(files.extractLocalFilePaths('See C:\\a\\notes.md: ready')).toEqual(['C:/a/notes.md']);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
+});
+
+it('shows the Windows file name while the preview is loading', async () => {
+  const { FileViewer } = await import('../src/renderer/file-viewer');
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const viewer: Parameters<typeof FileViewer>[0]['viewer'] = {
+    wide: true, open: vi.fn(), close: vi.fn(), refresh: () => undefined, back: vi.fn(),
+    follow: vi.fn(), toggleExpanded: vi.fn(), setMode: vi.fn(),
+    state: { location: { target: 'C:\\docs\\report.txt' }, backStack: [], mode: 'preview', expanded: false },
+  };
+  const node = document.createElement('div');
+  node.innerHTML = renderToStaticMarkup(createElement(FileViewer, { viewer, canDock: true, notify: () => {} }));
+  expect(node.querySelector('.file-heading h2')?.textContent).toBe('report.txt');
 });

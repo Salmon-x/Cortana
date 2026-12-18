@@ -18,7 +18,17 @@ export function backendCommand(bin: string, args: string[], env: NodeJS.ProcessE
 
 export async function backendEnvironment(readLoginShell: boolean): Promise<NodeJS.ProcessEnv> {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  if (process.platform === 'win32' && !env.HOME) env.HOME = env.USERPROFILE;
+  const windows = process.platform === 'win32';
+  if (windows) {
+    for (const key of Object.keys(env)) {
+      const name = key.toUpperCase();
+      if (key !== name && ['HOME', 'USERPROFILE', 'PATH'].includes(name)) {
+        if (!env[name]) env[name] = env[key];
+        delete env[key];
+      }
+    }
+    if (!env.HOME && env.USERPROFILE) env.HOME = env.USERPROFILE;
+  }
   if (readLoginShell && process.platform !== 'win32') {
     const marker = `cortana-${randomBytes(16).toString('hex')}`;
     const command = `/usr/bin/printf '\\000%s\\000' '${marker}'; /usr/bin/env -0; /usr/bin/printf '\\000%s\\000' '${marker}'`;
@@ -39,7 +49,8 @@ export async function backendEnvironment(readLoginShell: boolean): Promise<NodeJ
     }
   }
   for (const key of Object.keys(env)) {
-    if (/^(?:ELECTRON_|CHROME_|CORTANA_DESKTOP_)/.test(key) || key === 'NODE_OPTIONS') delete env[key];
+    const name = windows ? key.toUpperCase() : key;
+    if (/^(?:ELECTRON_|CHROME_|CORTANA_DESKTOP_)/.test(name) || name === 'NODE_OPTIONS') delete env[key];
   }
   return env;
 }

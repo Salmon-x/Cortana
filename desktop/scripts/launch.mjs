@@ -18,7 +18,8 @@ run('cargo', ['build', '--release', '-p', 'cortana'], {
   cwd: repo, env: { ...process.env, CARGO_TARGET_DIR: join(repo, 'target/desktop') },
 });
 if (process.platform === 'win32') {
-  run(process.execPath, [process.env.npm_execpath, 'run', 'build'], { cwd: desktop });
+  if (process.env.npm_execpath) run(process.execPath, [process.env.npm_execpath, 'run', 'build'], { cwd: desktop });
+  else run('npm.cmd', ['run', 'build'], { cwd: desktop, shell: true });
 } else {
   run('npm', ['run', 'build'], { cwd: desktop });
 }

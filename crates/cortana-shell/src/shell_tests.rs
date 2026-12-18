@@ -697,3 +697,83 @@ async fn a_start_failure_records_its_error_without_the_command() {
         json!({"call_id": "test-call", "basis": "owner", "error": error})
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn only_verified_local_directories_reach_the_approver() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
+        System::{
+            IO::DeviceIoControl, Ioctl::FSCTL_SET_REPARSE_POINT,
+            SystemServices::IO_REPARSE_TAG_MOUNT_POINT,
+        },
+    };
+    let dir = Temp::new();
+    let owner = Arc::new(Owner {
+        denial: Some("fixture".into()),
+        ..Default::default()
+    });
+    let tool = Shell::new(dir.config(), owner.clone()).tool();
+    // Construct the reparse buffer ourselves. No command or API ever opens the target.
+    let junction = |name: &str, target: &str| {
+        let path = dir.0.join(name);
+        fs::create_dir(&path).unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .unwrap();
+        let mut buf = IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes().to_vec();
+        let len = (target.encode_utf16().count() * 2) as u16;
+        for word in [len + 12, 0, 0, len, len + 2, 0]
+            .into_iter()
+            .chain(target.encode_utf16())
+            .chain([0, 0])
+        {
+            buf.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut returned = 0;
+        // SAFETY: the directory and complete input buffer live to synchronous completion.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                buf.as_ptr().cast(),
+                buf.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        path
+    };
+    let remote = junction("remote", r"\??\UNC\127.0.0.1\nonexistent");
+    for cwd in [
+        PathBuf::from(r"\\invalid.invalid\share"),
+        r"\\?\UNC\invalid.invalid\share".into(),
+        r"\\.\C:\Windows".into(),
+        "C:\\nul\0path".into(),
+        "C:relative".into(),
+        remote.clone(),
+        remote.join("nested"),
+    ] {
+        let ctx = context(json!({"command":"Get-Date","cwd":cwd}));
+        assert!(invoke(&*tool, &ctx).await.is_err());
+        assert!(owner.seen.lock().unwrap().is_empty(), "{cwd:?}");
+    }
+    let target = dir.0.join("target");
+    fs::create_dir(&target).unwrap();
+    let local = junction("local", &format!(r"\??\{}", target.display()));
+    for cwd in [target.clone(), local] {
+        assert_eq!(
+            cortana_platform::resolve_local_dir_no_network(&cwd).unwrap(),
+            target.canonicalize().unwrap()
+        );
+        let ctx = context(json!({"command":"Get-Date","cwd":cwd}));
+        assert!(invoke(&*tool, &ctx).await.is_err());
+    }
+    assert_eq!(owner.seen.lock().unwrap().len(), 2);
+}

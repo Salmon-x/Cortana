@@ -59,9 +59,13 @@ const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: b
       await use(async ({ packaged = false, telegram = false, firstUse = false } = {}) => {
         fixture = await createRealFixture({ telegram });
         if (firstUse) await rename(fixture.config, fixture.config + '.unused');
+        const windowsFlags = process.platform === 'win32'
+          ? ['--force-device-scale-factor=1', '--disable-backgrounding-occluded-windows',
+              '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion']
+          : [];
         app = await _electron.launch({
           executablePath: packaged ? join(bundle, process.platform === 'win32' ? 'Cortana.exe' : 'Contents/MacOS/Cortana') : undefined,
-          args: packaged ? [] : [resolve(desktop)],
+          args: packaged ? windowsFlags : [...windowsFlags, resolve(desktop)],
           cwd: desktop,
           chromiumSandbox: true,
           timeout: 15_000,
@@ -79,6 +83,10 @@ const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: b
           const window = BrowserWindow.getAllWindows()[0];
           return { visible: window.isVisible(), focused: window.isFocused() };
         })).toEqual({ visible: false, focused: false });
+        if (process.platform === 'win32') {
+          await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1120, 760));
+          await expect.poll(() => page!.evaluate(() => [innerWidth, innerHeight])).toEqual([1120, 760]);
+        }
         if (!firstUse) {
           await expect(composer(page)).toBeEnabled();
           // Exercise a full renderer startup with the listeners already installed.

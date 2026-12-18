@@ -224,7 +224,10 @@ function createWindow() {
       backgroundThrottling: !testMode,
     },
   });
-  if (windows) window.removeMenu();
+  if (windows) {
+    window.removeMenu();
+    window.on('session-end', quitWithoutConfirmation);
+  }
   applyWindowMaterial(window);
   const content = window.webContents;
   content.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));

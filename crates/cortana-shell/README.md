@@ -6,4 +6,6 @@ On macOS, the tool runs `/bin/zsh -f -c` with empty stdin in an existing absolut
 
 Each invocation has its own process group. Background processes in that group are cleaned up on exit, timeout or cancellation. The app defaults to 60 seconds and calls can request 1–600 seconds. Results include the exit code or signal, bounded stdout and stderr, and placeholders for binary streams. The `shell` audit event records the authorization basis, any automatic outcome and execution metadata. Command text stays out of the audit event.
 
+On Windows the app also passes through `SystemRoot`, `WINDIR`, `PATHEXT`, `ComSpec`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `ProgramFiles`, `ProgramData`, `TEMP`, `TMP` when present. The runner preserves `SystemRoot` and `PSModuleAnalysisCachePath` before applying the supplied environment.
+
 The Cortana app supplies the environment allowlist and `[shell.env]` overlay. It also supplies the policy, including exact and single-command prefix matches in `[shell].allow`, per-segment matching in `[shell].ask` and automatic risk review. See [Shell commands](../cortana/README.md#shell-commands).

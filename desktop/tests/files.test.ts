@@ -207,6 +207,12 @@ describe('cortana-preview protocol', () => {
     expect(service.canNavigate(entry.previewUrl)).toBe(true);
     expect(service.canNavigate(base + 'next.htm', entry.previewUrl)).toBe(true);
     expect(service.canNavigate(base + 'style.css')).toBe(false);
+    if (process.platform === 'win32') {
+      for (const bad of ['a%3Astream.htm', 'conout$.htm', 'com0.htm', 'foo/NUL.html', 'aux%20.html', 'D:/page.html']) {
+        expect(service.canNavigate(base + bad)).toBe(false);
+        expect((await request(base + bad)).status).toBe(404);
+      }
+    }
     expect(service.canNavigate('https://invalid')).toBe(false);
     const response = await request(entry.previewUrl);
     expect(response.status).toBe(200);

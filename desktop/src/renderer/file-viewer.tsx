@@ -131,7 +131,7 @@ export function FileViewer({ viewer, canDock, notify }: {
   const copy = () => void run(api.copy(path).then(() => notify('已复制文件路径')));
   const external = () => void run(api.openLocalFile(path));
   const reveal = () => void run(api.revealLocalFile(path));
-  const name = preview?.name || path.split('/').at(-1) || path;
+  const name = preview?.name || path.split(/[\\/]/).at(-1) || path;
 
   const content = () => {
     if (error) return <div className="file-status" role="alert"><h2>无法打开文件</h2>

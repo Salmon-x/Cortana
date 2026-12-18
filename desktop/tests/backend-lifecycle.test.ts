@@ -8,6 +8,8 @@ import { Backend } from '../src/main/backend';
 import { DiagnosticLog } from '../src/main/system';
 
 const { spawn } = vi.hoisted(() => ({ spawn: vi.fn() }));
+// Synthetic PIDs must never be assigned to real kernel jobs.
+vi.mock('../src/main/win-job.js', () => ({ createWindowsJob: () => undefined }));
 vi.mock('node:child_process', async (importOriginal) => ({
   ...await importOriginal<typeof import('node:child_process')>(), spawn,
 }));

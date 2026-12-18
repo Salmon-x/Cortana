@@ -459,20 +459,7 @@ impl LarkCli {
     }
 
     async fn run(&self, args: &[impl AsRef<OsStr>], cwd: Option<&Path>) -> Result<Value, CliError> {
-        let path = &self.config.command;
-        // Command resolution for a path containing separators is relative to the host,
-        // independently of the resource download directory.
-        let program = if cwd.is_some()
-            && path.is_relative()
-            && path.as_os_str().as_encoded_bytes().contains(&b'/')
-        {
-            std::env::current_dir().map_err(local)?.join(path)
-        } else {
-            PathBuf::from(path)
-        };
-        let mut command = Command::new(program);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut command = Command::new(cli_program(&self.config.command, cwd)?);
         command
             .args(args)
             .kill_on_drop(true)
@@ -482,19 +469,24 @@ impl LarkCli {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        let output = time::timeout(
-            Duration::from_secs(self.config.cli_timeout_secs),
-            command.output(),
-        )
-        .await
-        .map_err(|_| CliError::transient("lark-cli 调用超时。"))?
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                CliError::CliMissing
-            } else {
-                local(error)
-            }
-        })?;
+        #[cfg(unix)]
+        let output = command.output();
+        #[cfg(windows)]
+        let output = async move {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let child = cortana_platform::job(command).spawn()?;
+            std::pin::Pin::from(child.wait_with_output()).await
+        };
+        let output = time::timeout(Duration::from_secs(self.config.cli_timeout_secs), output)
+            .await
+            .map_err(|_| CliError::transient("lark-cli 调用超时。"))?
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    CliError::CliMissing
+                } else {
+                    local(error)
+                }
+            })?;
         let body = serde_json::from_slice::<Value>(&output.stdout);
         if !output.status.success() || body.as_ref().is_ok_and(failed) {
             let envelope = json_from_diagnostic(&output.stderr)
@@ -509,6 +501,38 @@ impl LarkCli {
             return Err(CliError::transient("lark-cli 返回了无效 JSON 信封。"));
         }
         Ok(body)
+    }
+}
+
+fn cli_program(path: &Path, cwd: Option<&Path>) -> Result<PathBuf, CliError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if cwd.is_some()
+        && path.is_relative()
+        && (bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\')))
+    {
+        return Ok(std::env::current_dir().map_err(local)?.join(path));
+    }
+    Ok(path.to_owned())
+}
+
+#[test]
+fn resolve_cli_relative_to_host_before_changing_download_directory() {
+    let cwd = Some(Path::new(".download-test"));
+    assert_eq!(
+        cli_program(Path::new("lark-cli"), cwd).unwrap(),
+        Path::new("lark-cli")
+    );
+    for name in [
+        "bin/lark-cli",
+        "./lark-cli",
+        #[cfg(windows)]
+        r"bin\lark-cli.exe",
+    ] {
+        let path = Path::new(name);
+        assert_eq!(
+            cli_program(path, cwd).unwrap(),
+            std::env::current_dir().unwrap().join(path)
+        );
     }
 }
 

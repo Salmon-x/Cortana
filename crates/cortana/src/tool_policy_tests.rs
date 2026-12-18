@@ -208,7 +208,17 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
             state: Arc::default(),
             step: 1,
         };
-        #[cfg(unix)]
+        #[cfg(windows)]
+        {
+            let mut request = call(
+                "file_read",
+                file_arguments("file_read", json!(r"C:\memories\note.txt")),
+            );
+            assert!(matches!(
+                policy.before_tool_call(&run, &mut request).await.unwrap(),
+                ToolDecision::Proceed
+            ));
+        }
         for path in ["/memories", "/memories/SHORT-TERM.md"] {
             for name in FILE_TOOLS {
                 let mut call = call(name, file_arguments(name, json!(path)));

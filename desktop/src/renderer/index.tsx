@@ -26,6 +26,7 @@ import './screens/permissions.css';
 
 const root = document.getElementById('root')!;
 root.className = 'app-shell';
+document.documentElement.classList.toggle('windows', isWindows);
 
 function App() {
   const desktop = useDesktop();

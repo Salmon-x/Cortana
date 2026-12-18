@@ -9,7 +9,7 @@ use std::fs;
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
-    fs::{File, OpenOptions, TryLockError},
+    fs::{File, TryLockError},
     num::NonZeroU64,
     path::Path,
     pin::pin,
@@ -169,7 +169,7 @@ pub(super) fn lock(data_dir: &Path) -> Result<File, BoxError> {
     let path = dir.join("desktop.lock");
     let file = (|| {
         cortana_platform::private_dir(dir)?;
-        OpenOptions::new()
+        cortana_platform::private_options()
             .write(true)
             .create(true)
             .truncate(false)

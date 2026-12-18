@@ -7,7 +7,6 @@ use std::{
 
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 use super::{ApprovalOptions, State};
@@ -82,26 +81,26 @@ pub(crate) enum ShellTopicScope {
 
 impl ShellTopicScope {
     pub(crate) fn for_command(cwd: &Path, line: &CommandLine<'_>) -> Option<Self> {
-        if cfg!(windows) {
-            return Some(Self::ExactCommand {
-                cwd: cwd.canonicalize().ok()?,
-                command: line.original.trim().to_owned(),
-            });
+        if !cfg!(windows) {
+            if let Some((interpreter, resolved)) = line.local_script(cwd)
+                && let Ok(Some(sha256)) = script_digest(&resolved, interpreter.is_none())
+            {
+                return Some(Self::Script {
+                    interpreter,
+                    resolved,
+                    sha256,
+                });
+            }
+            if let Some(prefix) = line.command_prefix() {
+                return Some(Self::CommandPrefix { prefix });
+            }
         }
-        if let Some((interpreter, resolved)) = line.local_script(cwd)
-            && let Ok(Some(sha256)) = script_digest(&resolved, interpreter.is_none())
-        {
-            return Some(Self::Script {
-                interpreter,
-                resolved,
-                sha256,
-            });
-        }
-        if let Some(prefix) = line.command_prefix() {
-            return Some(Self::CommandPrefix { prefix });
-        }
+        #[cfg(unix)]
+        let cwd = cwd.canonicalize().ok()?;
+        #[cfg(windows)]
+        let cwd = cortana_platform::resolve_local_dir_no_network(cwd).ok()?;
         Some(Self::ExactCommand {
-            cwd: cwd.canonicalize().ok()?,
+            cwd,
             command: line.original.trim().to_owned(),
         })
     }
@@ -217,10 +216,12 @@ pub(crate) enum FileTopicScope {
 impl FileTopicScope {
     pub(crate) fn for_path(paths: &LocalPaths, path: &Path) -> Option<Self> {
         let parent = path.parent()?;
-        let root = same(parent, Path::new("/"))
+        let root = parent.parent().is_none()
             || paths
                 .home_roots()
                 .any(|home| same(parent, home) || same(parent, &home.join("Library")));
+        #[cfg(windows)]
+        let root = root || paths.windows_grant_root(parent);
         Some(if root {
             Self::File(path.to_owned())
         } else {

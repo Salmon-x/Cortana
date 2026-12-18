@@ -9,6 +9,7 @@
   "main": "dist/main.js",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.main.json --noEmit",
+    "pretest": "node scripts/build-win-job.mjs",
     "test": "vitest run",
     "build": "tsc -p tsconfig.main.json && node scripts/build-glass.mjs && vite build",
     "e2e": "npm run build && playwright test desktop.spec.ts",
@@ -24,7 +25,7 @@
     "appId": "dev.abersheeran.cortana",
     "productName": "Cortana",
     "electronDist": "node_modules/electron/dist",
-    "asarUnpack": ["dist/main/glass.node"],
+    "asarUnpack": ["dist/main/glass.node", "dist/main/win-job.node"],
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -34,12 +35,6 @@
       "package.json"
     ],
     "win": {
-      "extraResources": [
-        {
-          "from": "${env.CORTANA_PACKAGE_BIN}",
-          "to": "bin/cortana.exe"
-        }
-      ],
       "target": ["dir"],
       "icon": "build/icon.ico",
       "signAndEditExecutable": true

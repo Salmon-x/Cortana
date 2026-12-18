@@ -43,8 +43,14 @@ pub(super) fn replace(
         if temp == path {
             continue;
         }
-        let opened = if mode.is_some() || private {
+        let opened = if private {
             cortana_platform::create_private(&temp)
+        } else if mode.is_some() {
+            #[cfg(windows)]
+            let result = cortana_platform::create_document_temp(&temp);
+            #[cfg(unix)]
+            let result = cortana_platform::create_private(&temp);
+            result
         } else {
             File::options().write(true).create_new(true).open(&temp)
         };
@@ -67,7 +73,7 @@ pub(super) fn replace(
         file.sync_all()?;
         drop(file);
         #[cfg(windows)]
-        if mode.is_some() {
+        if mode.is_some() && !private {
             return cortana_platform::replace_document(&temp, path);
         }
         fs::rename(&temp, path)

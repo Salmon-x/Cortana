@@ -212,6 +212,7 @@ impl FileToolGuard {
     fn new(settings: &AppSettings) -> io::Result<Self> {
         let data = &settings.data_dir;
         let mut paths = vec![
+            #[cfg(unix)]
             GuardedPath::new("/memories", true, ManagedBy::Memory)?,
             GuardedPath::new(data.join("memory"), true, ManagedBy::Memory)?,
             GuardedPath::new(settings.skills.dir(), true, ManagedBy::Skills)?,
@@ -280,6 +281,11 @@ impl FileToolGuard {
     }
 
     fn check(&self, path: &str, read: bool) -> ToolDecision {
+        #[cfg(windows)]
+        if path == "/memories" || path.starts_with("/memories/") || path.starts_with("/memories\\")
+        {
+            return ToolDecision::Deny(ManagedBy::Memory.redirect(read).into());
+        }
         let Ok(checked) = check_read_path(&self.config, path) else {
             // The file tool owns path validation and its error messages.
             return ToolDecision::Proceed;

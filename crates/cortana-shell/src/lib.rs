@@ -22,7 +22,10 @@ const MAX_TIMEOUT: u64 = 600;
 
 /// Settings for executing local commands.
 pub struct ShellConfig {
-    /// Complete environment passed to the shell at startup.
+    /// Environment passed at startup. On Windows the host app also supplies
+    /// SystemRoot, WINDIR, PATHEXT, ComSpec, USERPROFILE, APPDATA, LOCALAPPDATA,
+    /// ProgramFiles, ProgramData, TEMP and TMP when present. The runner preserves
+    /// SystemRoot and PSModuleAnalysisCachePath before applying this map.
     pub env: BTreeMap<String, String>,
     /// Default working directory, an absolute path to the owner's home directory.
     pub home: PathBuf,
@@ -314,6 +317,10 @@ fn validate<'a>(
     if !cwd.is_absolute() {
         return Err("cwd must be an absolute directory path".into());
     }
+    #[cfg(windows)]
+    cortana_platform::resolve_local_dir_no_network(cwd)
+        .map_err(|_| "cwd must be an existing directory on a local drive")?;
+    #[cfg(unix)]
     if !cwd.is_dir() {
         return Err("cwd must be an existing directory".into());
     }

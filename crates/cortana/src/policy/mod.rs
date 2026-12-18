@@ -257,6 +257,14 @@ impl ShellPolicy {
         if hidden_path(cwd) || hides_command_text(command) {
             return Verdict::ask("命令或目录包含无法原样显示的字符", true);
         }
+        #[cfg(windows)]
+        let resolved_cwd = match cortana_platform::resolve_local_dir_no_network(cwd) {
+            Ok(path) => path,
+            #[cfg(test)]
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => paths::lexical(cwd),
+            Err(_) => return Verdict::ask("工作目录必须是本机目录", true),
+        };
+        #[cfg(unix)]
         let resolved_cwd = cortana_files::resolve(cwd).unwrap_or_else(|_| paths::lexical(cwd));
         if hidden_path(&resolved_cwd) {
             return Verdict::ask("命令或目录包含无法原样显示的字符", true);

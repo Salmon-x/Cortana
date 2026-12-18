@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const output = resolve(desktop, 'dist/main/glass.node');
 rmSync(output, { force: true });
+if (process.platform === 'win32') await import('./build-win-job.mjs');
 if (process.platform === 'darwin') {
   // Electron can return a generic document icon for .app and cannot decode
   // every ICNS representation. Prepare a Retina drag image from the app icon.

@@ -371,7 +371,7 @@ async function run() {
     event('turn_started', { turn: turn.id });
     announce();
     if (turn.text === '模拟连接中断') {
-      later(() => process.exit(9), 100);
+      later(() => process.exit(1), 100);
       return;
     }
     if (turn.text === '模拟回复失败') {
@@ -606,10 +606,6 @@ async function run() {
     // Deliberately leaves a worker in the backend's process group for the shutdown test.
     const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
     if (worker.pid) writeFileSync(join(data, 'fake-worker.pid'), String(worker.pid));
-    if (process.platform === 'win32') {
-      process.stdin.once('end', () => worker.kill());
-      process.once('exit', () => worker.kill());
-    }
     worker.unref();
   }
   process.stderr.write('Fake Cortana backend ready.\n');

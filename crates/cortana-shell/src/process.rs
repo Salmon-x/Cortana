@@ -44,6 +44,22 @@ pub(crate) struct Running {
     timed_out: bool,
 }
 
+#[cfg(windows)]
+fn powershell_command(command: &str) -> String {
+    format!(
+        "[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{}",
+        command.trim()
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_executes_exactly_the_trimmed_approval() {
+    let raw = "\r\n\t Get-Date\nWrite-Output '  '  \n";
+    let script = powershell_command(raw);
+    assert_eq!(script.split_once('\n').unwrap().1, raw.trim());
+}
+
 impl Running {
     pub(crate) fn start(config: &ShellConfig, request: &ApprovalRequest<'_>) -> io::Result<Self> {
         let started = Instant::now();
@@ -57,13 +73,14 @@ impl Running {
         let mut command = {
             // Use the system executable, not an executable found in the working directory.
             let shell = std::env::var_os("SystemRoot")
+                .filter(|root| !root.is_empty() && std::path::Path::new(root).is_absolute())
                 .ok_or_else(|| io::Error::other("missing SystemRoot"))?;
             let mut cmd = Command::new(
                 std::path::Path::new(&shell)
                     .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
             );
             cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
-                .arg(format!("[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{}", request.command));
+                .arg(powershell_command(request.command));
             cmd
         };
         command.env_clear();

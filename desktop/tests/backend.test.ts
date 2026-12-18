@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { Backend } from '../src/main/backend';
 import { backendEnvironment, DiagnosticLog } from '../src/main/system';
 import type { DesktopUpdate } from '../src/shared/desktop';
@@ -209,3 +209,42 @@ it('rejects a v3 backend before accepting any conversation frames', async () => 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('folds Windows home keys once and removes mixed-case host-only variables', async () => {
+  const env = { Home: 'C:\\custom', UserProfile: 'C:\\Users\\owner', node_options: '-r test',
+    electron_run_as_node: '1', EleCtron_Debug: '1', Path: 'C:\\bin' };
+  vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' }, env: { value: env } }));
+  try {
+    expect(await backendEnvironment(false)).toEqual({ HOME: env.Home, USERPROFILE: env.UserProfile, PATH: env.Path });
+    env.Home = '';
+    expect((await backendEnvironment(true)).HOME).toBe(env.UserProfile);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('cleans up workers after a real crash, restart and shutdown', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cortana-backend-crash-'));
+  const config = join(root, 'config.toml');
+  const backend = new Backend(config, new DiagnosticLog(join(root, 'backend.log')), () => {}, 150);
+  const worker = async () => Number(await readFile(join(root, 'fake-worker.pid'), 'utf8'));
+  try {
+    await writeFile(config, '# test\n');
+    backend.start(fake, config, root, {
+      PATH: dirname(process.execPath) + ':/usr/bin:/bin', CORTANA_FAKE_DATA: root, CORTANA_FAKE_WORKER: '1',
+    });
+    await expect.poll(() => backend.state.phase).toBe('ready');
+    const first = await worker();
+    expect(present(first)).toBe(true);
+    await backend.request('send', { message_id: 'crash', text: '模拟连接中断' });
+    await expect.poll(() => backend.state).toMatchObject({ generation: 2, phase: 'ready' });
+    await expect.poll(() => present(first)).toBe(false);
+    const second = await worker();
+    expect(present(second)).toBe(true);
+    await backend.stop();
+    await expect.poll(() => present(second)).toBe(false);
+  } finally {
+    await backend.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);

@@ -72,6 +72,7 @@ const test = base.extend<{ launch: Launch }>({
         app.context().on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
         app.context().on('weberror', (error) => errors.push(error.error().message));
         const page = await app.firstWindow();
+        if (process.platform === 'win32') await resize(app, page, 1120, 760);
         return { app, page, data, config, close };
       });
       expect(errors).toEqual([]);
@@ -85,6 +86,8 @@ const test = base.extend<{ launch: Launch }>({
   },
 });
 
+const windowInset = process.platform === 'win32' ? 12 : 80;
+const headerInset = process.platform === 'win32' ? 12 : 76;
 const menuTrigger = (page: Page) => page.getByRole('button', { name: '功能菜单', exact: true });
 const featureNav = (page: Page) => page.getByRole('navigation', { name: '功能导航' });
 const nav = (page: Page, name: string) => featureNav(page).getByRole('button', { name, exact: true });
@@ -657,7 +660,7 @@ test('fits all eight views with wide navigation and compact chat in both themes'
         const geometry = await workspaceGeometry(page);
         expect(geometry.header.height).toBe(48);
         expect(geometry.header.border).toBe(id === 'chat' ? '0px' : '1px');
-        expect(geometry.header.firstButtonLeft).toBeGreaterThanOrEqual(76);
+        expect(geometry.header.firstButtonLeft).toBeGreaterThanOrEqual(headerInset);
         expect(geometry.header.centerOffset).toBeLessThanOrEqual(0.5);
         expect(geometry.frame).toEqual({ left: 0, width, bottom: height });
         expect(geometry.overflow, JSON.stringify(geometry.overflowing)).toBeLessThanOrEqual(1);
@@ -680,7 +683,7 @@ test('fits all eight views with wide navigation and compact chat in both themes'
           await expect(featureNav(page).getByRole('button')).toHaveCount(8);
           const menu = await menuBounds(page);
           const settings = await nav(page, '设置').boundingBox();
-          expect(menu?.x).toBe(80);
+          expect(menu?.x).toBe(windowInset);
           expect(menu?.y).toBe(50);
           expect(settings!.y + settings!.height).toBeLessThanOrEqual(height);
           await screenshot('feature-menu');
@@ -753,7 +756,7 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   await expectAttachmentDrop(page, 'overlay');
   const overlay = await workspaceGeometry(page);
   expect(overlay.overflow).toBeLessThanOrEqual(1);
-  expect(overlay.header.firstButtonLeft).toBeGreaterThanOrEqual(76);
+  expect(overlay.header.firstButtonLeft).toBeGreaterThanOrEqual(headerInset);
   await expect(approvals(page).getByRole('textbox', { name: '文字答复' })).toBeVisible();
   await page.screenshot({ path: info.outputPath('activity-approval-dark-760x540.png'), animations: 'disabled', scale: 'css' });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
@@ -905,7 +908,7 @@ test('opens the feature menu with click or Command+K and navigates with focus, s
 
   await openMenu(page);
   await expect(nav(page, '任务')).toBeFocused();
-  expect(await menuBounds(page)).toMatchObject({ x: 80, y: 50 });
+  expect(await menuBounds(page)).toMatchObject({ x: windowInset, y: 50 });
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();
   await expect(back).toBeVisible();
@@ -1030,6 +1033,13 @@ test('shows an automatic retry, recovers from backend exit and supports immediat
   await expect(composer(page)).toBeEnabled();
   const readPid = async (kind: string) => Number(await readFile(join(data, `fake-${kind}.pid`), 'utf8'));
   const first = [await readPid('backend'), await readPid('worker')];
+  expect(first.every(running)).toBe(true);
+  if (process.platform === 'win32') {
+    await expect(page.locator('.chat-topbar')).not.toHaveCSS('padding-left', '80px');
+    expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--window-inset').trim())).toBe('12px');
+    expect(await app.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()[0].listenerCount('session-end'))).toBeGreaterThan(0);
+  }
   const phases = await page.evaluateHandle(() => {
     const phases: string[] = [];
     const unsubscribe = window.cortana.subscribe((message) => {
@@ -1287,7 +1297,7 @@ test('previews local Markdown and isolated interactive HTML without granting unr
     expect(metrics.overflow).toBeLessThanOrEqual(1);
     expect(Math.abs(metrics.left - (docked ? metrics.chatEdge : 0))).toBeLessThanOrEqual(0.5);
     expect(Math.max(Math.abs(metrics.rightGap), Math.abs(metrics.top), Math.abs(metrics.bottomGap))).toBeLessThanOrEqual(0.5);
-    if (!docked) expect(metrics.start).toBeGreaterThanOrEqual(80);
+    if (!docked) expect(metrics.start).toBeGreaterThanOrEqual(windowInset);
   };
   await expect(message.locator('.local-file-link')).toHaveText([note, '打开交互页面', html]);
   await message.locator('.local-file-chip').click();

@@ -40,11 +40,24 @@ impl Source {
         if source.contains('\0') {
             return Err("来源不能包含 NUL 字符".into());
         }
-        let local = if let Some(relative) = source.strip_prefix("~/") {
+        let local = if let Some(suffix) = source.strip_prefix('~') {
+            let relative = suffix
+                .strip_prefix(std::path::is_separator)
+                .or_else(|| suffix.is_empty().then_some(""))
+                .ok_or("Expected ~ or a path below ~/")?;
+            if relative.starts_with(['/', '\\'])
+                || Path::new(relative).is_absolute()
+                || matches!(
+                    Path::new(relative).components().next(),
+                    Some(std::path::Component::Prefix(_))
+                )
+            {
+                return Err("Expected a relative path after ~/".into());
+            }
             let home = home
                 .filter(|path| path.is_absolute())
                 .ok_or("找不到主目录，无法展开 ~/")?;
-            Some(home.join(relative.trim_start_matches('/')))
+            Some(home.join(relative))
         } else {
             let path = Path::new(source);
             path.is_absolute().then(|| path.to_path_buf())
@@ -307,4 +320,30 @@ async fn drain(mut pipe: impl AsyncRead + Unpin) -> io::Result<String> {
         text.push('…');
     }
     Ok(text)
+}
+
+#[test]
+fn home_expansion_never_replaces_the_base() {
+    let home = std::env::temp_dir();
+    let parse = |raw: &str| match Source::parse(raw, None, Some(&home)) {
+        Ok(Source::Local(path)) => Some(path),
+        _ => None,
+    };
+    assert_eq!(parse("~"), Some(home.clone()));
+    assert_eq!(parse("~/notes"), Some(home.join("notes")));
+    for bad in ["~//etc/passwd", r"~/\Windows"] {
+        assert!(parse(bad).is_none(), "{bad}");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(parse(r"~\notes"), Some(home.join("notes")));
+        for bad in [
+            r"~\\Windows\System32",
+            r"~\D:\secret.txt",
+            r"~/D:\secret.txt",
+            r"~\C:foo",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+    }
 }

@@ -11,18 +11,24 @@ pub fn expand(path: &str, home: Option<&Path>) -> Result<PathBuf, ToolError> {
     if path.is_empty() || path.contains('\0') {
         return Err("path must be nonempty and cannot contain NUL bytes.".into());
     }
-    #[cfg(windows)]
-    let expanded = path.strip_prefix(r"~\").map(|part| format!("~/{part}"));
-    #[cfg(windows)]
-    let path = expanded.as_deref().unwrap_or(path);
     let path = if let Some(suffix) = path.strip_prefix('~') {
-        if !suffix.is_empty() && !suffix.starts_with('/') {
-            return Err("Only ~ and ~/ can be expanded in a file path.".into());
+        let relative = suffix
+            .strip_prefix(std::path::is_separator)
+            .or_else(|| suffix.is_empty().then_some(""))
+            .ok_or("Expected ~ or a path below ~/")?;
+        if relative.starts_with(['/', '\\'])
+            || Path::new(relative).is_absolute()
+            || matches!(
+                Path::new(relative).components().next(),
+                Some(std::path::Component::Prefix(_))
+            )
+        {
+            return Err("Expected a relative path after ~/".into());
         }
         let home = home
             .filter(|home| home.is_absolute())
             .ok_or("Cannot expand ~ because HOME is unavailable.")?;
-        home.join(suffix.trim_start_matches('/'))
+        home.join(relative)
     } else {
         PathBuf::from(path)
     };
@@ -104,5 +110,28 @@ pub(super) fn shown(path: &Path) -> Cow<'_, str> {
         format!("{path:?}").into()
     } else {
         Cow::Borrowed(text)
+    }
+}
+
+#[test]
+fn home_expansion_never_replaces_the_base() {
+    let home = std::env::temp_dir();
+    let parse = |raw: &str| expand(raw, Some(&home)).ok();
+    assert_eq!(parse("~"), Some(home.clone()));
+    assert_eq!(parse("~/notes"), Some(home.join("notes")));
+    for bad in ["~//etc/passwd", r"~/\Windows"] {
+        assert!(parse(bad).is_none(), "{bad}");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(parse(r"~\notes"), Some(home.join("notes")));
+        for bad in [
+            r"~\\Windows\System32",
+            r"~\D:\secret.txt",
+            r"~/D:\secret.txt",
+            r"~\C:foo",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
     }
 }

@@ -1,6 +1,11 @@
 //! OS primitives shared by the host and local extensions.
 #![warn(missing_docs)]
 
+#[cfg(windows)]
+mod local_dir;
+#[cfg(windows)]
+pub use local_dir::resolve_local_dir_no_network;
+
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
@@ -38,20 +43,18 @@ pub fn private_options() -> OpenOptions {
 
 /// Open a fresh file for private content. Restrict its ACL before writing any bytes.
 pub fn create_private(path: &Path) -> io::Result<File> {
-    let mut opts = private_options();
-    opts.create_new(true).write(true);
     #[cfg(windows)]
-    opts.access_mode(
-        windows_sys::Win32::Foundation::GENERIC_WRITE
-            | windows_sys::Win32::Storage::FileSystem::WRITE_DAC,
-    );
-    let file = opts.open(path)?;
-    if let Err(error) = protect(&file) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error);
+    return create_windows_file(path, true);
+    #[cfg(unix)]
+    {
+        let file = private_options().create_new(true).write(true).open(path)?;
+        if let Err(error) = protect(&file) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+        Ok(file)
     }
-    Ok(file)
 }
 
 #[cfg(unix)]
@@ -166,8 +169,13 @@ impl SecurityDescriptor {
         Ok(Self(descriptor))
     }
 
-    fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
-        self.0
+    fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
     }
 }
 
@@ -180,17 +188,154 @@ impl Drop for SecurityDescriptor {
 }
 
 #[cfg(windows)]
-fn protect(file: &File) -> io::Result<()> {
-    use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetKernelObjectSecurity,
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(path.as_os_str().encode_wide().chain([0]).collect())
+}
+
+#[cfg(windows)]
+fn volume_supports_acls(file: &File) -> io::Result<bool> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetVolumeInformationByHandleW,
+        System::SystemServices::FILE_PERSISTENT_ACLS,
     };
+    let mut flags = 0;
+    // SAFETY: the handle is live and only the flags output is requested.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
+}
+
+#[cfg(any(windows, test))]
+fn require_private_acl(persistent: bool) -> io::Result<()> {
+    if !persistent {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private storage requires persistent ACLs",
+        ));
+    }
+    Ok(())
+}
+
+/// Create an ordinary document's replacement with a protected DACL where
+/// available. Never use this for private application data.
+#[cfg(windows)]
+pub fn create_document_temp(path: &Path) -> io::Result<File> {
+    create_windows_file(path, false)
+}
+
+#[cfg(windows)]
+fn create_windows_file(path: &Path, private: bool) -> io::Result<File> {
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+    };
+    let wide = wide_path(path)?;
     let desc = SecurityDescriptor::new(false)?;
-    // SAFETY: the file and its descriptor outlive this synchronous call.
+    // SAFETY: the path and descriptor live through creation. No handle is
+    // shared, inherited or adopted on failure.
+    let file = unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &desc.attributes(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        File::from_raw_handle(handle)
+    };
+    if private && let Err(error) = volume_supports_acls(&file).and_then(require_private_acl) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn attributes_handle(path: &Path, access: u32) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+    File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | access)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// Create one new private directory, failing if it already exists or its
+/// filesystem cannot enforce an inheritable protected DACL.
+#[cfg(windows)]
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let wide = wide_path(path)?;
+    let desc = SecurityDescriptor::new(true)?;
+    // SAFETY: the terminated name and the descriptor outlive the call.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &desc.attributes()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = attributes_handle(path, 0).and_then(|dir| {
+        if file_info(&dir)?.dwFileAttributes
+            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            != FILE_ATTRIBUTE_DIRECTORY
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        require_private_acl(volume_supports_acls(&dir)?)
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir(path);
+    }
+    result
+}
+
+/// Restrict an existing application-owned directory or single-link file.
+/// Reject reparse points before changing the descriptor on the same handle.
+#[cfg(windows)]
+pub fn restrict_private(path: &Path, directory: bool) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Security::{
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetKernelObjectSecurity,
+        },
+        Storage::FileSystem::WRITE_DAC,
+    };
+    let file = attributes_handle(path, WRITE_DAC)?;
+    let info = file_info(&file)?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (!directory && info.nNumberOfLinks != 1)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    require_private_acl(volume_supports_acls(&file)?)?;
+    let desc = SecurityDescriptor::new(directory)?;
+    // SAFETY: both the validated handle and the descriptor remain live.
     if unsafe {
         SetKernelObjectSecurity(
             file.as_raw_handle(),
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            desc.as_ptr(),
+            desc.0,
         )
     } == 0
     {
@@ -202,13 +347,16 @@ fn protect(file: &File) -> io::Result<()> {
 /// Replace an existing document without discarding its Windows DACL.
 #[cfg(windows)]
 pub fn replace_document(temp: &Path, path: &Path) -> io::Result<()> {
-    use std::{os::windows::ffi::OsStrExt, ptr::null};
+    use std::ptr::null;
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let (path, temp) = (wide(path), wide(temp));
-    // SAFETY: both paths were opened through std::fs (no embedded NUL), and the
-    // terminated buffers outlive this synchronous call. ACL merge errors are fatal.
-    if unsafe { ReplaceFileW(path.as_ptr(), temp.as_ptr(), null(), 0, null(), null()) } == 0 {
+    let (to, from) = (wide_path(path)?, wide_path(temp)?);
+    // The temp is in the same directory. Only a known non-ACL volume may
+    // bypass the ACL merge. A failed query or merge is always fatal.
+    if !volume_supports_acls(&attributes_handle(temp, 0)?)? {
+        return fs::rename(temp, path);
+    }
+    // SAFETY: both paths are NUL-terminated with no embedded NUL.
+    if unsafe { ReplaceFileW(to.as_ptr(), from.as_ptr(), null(), 0, null(), null()) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -317,6 +465,109 @@ fn file_identity(file: &File) -> io::Result<(u32, u64)> {
     Ok(identity(&file_info(file)?))
 }
 
+/// Metadata captured without requesting file data or hydrating a placeholder.
+#[cfg(any(test, windows))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegularFileInfo {
+    volume_serial: u32,
+    file_index: u64,
+    /// Logical size in bytes.
+    pub size: u64,
+    creation_time: u64,
+    last_write_time: u64,
+    change_time: i64,
+    links: u32,
+    cloud_placeholder: bool,
+}
+
+#[cfg(any(test, windows))]
+impl RegularFileInfo {
+    /// Compare the approved identity after opening data. Cloud hydration may
+    /// change the placeholder attributes and change time, never the data version.
+    pub fn matches_after_read(&self, current: Self) -> bool {
+        let mut expected = *self;
+        if self.cloud_placeholder {
+            expected.cloud_placeholder = current.cloud_placeholder;
+            expected.change_time = current.change_time;
+        }
+        current == expected
+    }
+}
+
+/// Inspect a regular file using only a non-following attributes handle.
+#[cfg(windows)]
+pub fn inspect_regular(path: &Path) -> io::Result<RegularFileInfo> {
+    regular_file_info(&attributes_handle(path, 0)?)
+}
+
+/// Read the identity and timestamps from an already open regular file.
+#[cfg(windows)]
+pub fn regular_file_info(file: &File) -> io::Result<RegularFileInfo> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_BASIC_INFO,
+        FILE_TYPE_DISK, FileBasicInfo, GetFileInformationByHandleEx, GetFileType,
+    };
+    let info = file_info(file)?;
+    let attrs = info.dwFileAttributes;
+    // SAFETY: file owns the handle throughout the query.
+    if attrs & FILE_ATTRIBUTE_DIRECTORY != 0
+        || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut cloud_placeholder =
+        attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let tag = reparse_tag(file)?;
+        if !is_transparent_reparse_tag(tag) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        cloud_placeholder |= tag & !0x0000_F000 == 0x9000_001A;
+    }
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the buffer and size correspond to FileBasicInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let (volume_serial, file_index) = identity(&info);
+    let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    Ok(RegularFileInfo {
+        volume_serial,
+        file_index,
+        size: join(info.nFileSizeHigh, info.nFileSizeLow),
+        creation_time: join(
+            info.ftCreationTime.dwHighDateTime,
+            info.ftCreationTime.dwLowDateTime,
+        ),
+        last_write_time: join(
+            info.ftLastWriteTime.dwHighDateTime,
+            info.ftLastWriteTime.dwLowDateTime,
+        ),
+        change_time: basic.ChangeTime,
+        links: info.nNumberOfLinks,
+        cloud_placeholder,
+    })
+}
+
+/// Check the hard-link count of the open file, without reopening its name.
+pub fn is_single_link(file: &File) -> io::Result<bool> {
+    #[cfg(windows)]
+    return Ok(file_info(file)?.nNumberOfLinks == 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink() == 1)
+    }
+}
+
 /// Return the volume and file index of a regular Windows file with one link.
 /// The metadata comes from the live handle so a replaced name cannot redirect it.
 #[cfg(windows)]
@@ -341,12 +592,6 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
         .create(path);
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::{
-            Foundation::ERROR_ALREADY_EXISTS, Security::SECURITY_ATTRIBUTES,
-            Storage::FileSystem::CreateDirectoryW,
-        };
-
         if path.as_os_str().is_empty() {
             return Ok(());
         }
@@ -380,19 +625,9 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
             return Ok(());
         }
 
-        let desc = SecurityDescriptor::new(true)?;
-        let attrs = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: desc.as_ptr(),
-            bInheritHandle: 0,
-        };
         for dir in missing.into_iter().rev() {
-            let wide: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
-            // SAFETY: symlink_metadata rejected embedded NULs. The terminated
-            // path, attributes and descriptor all outlive this synchronous call.
-            if unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) } == 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32)
+            if let Err(error) = create_private_dir(dir) {
+                if error.kind() == io::ErrorKind::AlreadyExists
                     && fs::metadata(dir).is_ok_and(|meta| meta.is_dir())
                 {
                     continue;
@@ -414,30 +649,62 @@ pub fn directory_lock_file(path: &Path) -> io::Result<File> {
         .open(path);
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
-        };
-        let dir = File::options()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        let meta = dir.metadata()?;
-        if !meta.is_dir()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                && !is_transparent_reparse_tag(reparse_tag(&dir)?))
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut name = path.as_os_str().to_os_string();
-        name.push(".lock");
-        let probe = private_options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&name)?;
-        checked_regular(probe, || File::options().read(true).write(true).open(&name))
+        writable_lock(&lock_path(path)?)
     }
+}
+
+#[cfg(windows)]
+fn lock_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut name = path
+        .file_name()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .to_owned();
+    let dir = attributes_handle(path, 0)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && !is_transparent_reparse_tag(reparse_tag(&dir)?))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    name.push(".lock");
+    Ok(parent.join(name))
+}
+
+#[cfg(windows)]
+fn writable_lock(name: &Path) -> io::Result<File> {
+    let probe = private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)?;
+    checked_regular(probe, || File::options().read(true).write(true).open(name))
+}
+
+/// Acquire a shared sidecar lock for a cache reader. A read-only parent
+/// without a sidecar cannot create one, so allow an unlocked read there.
+#[cfg(windows)]
+pub fn directory_lock_file_readonly(path: &Path) -> io::Result<Option<File>> {
+    let name = lock_path(path)?;
+    let file = match read_regular(&name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match writable_lock(&name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                match read_regular(&name) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        },
+        Err(error) => return Err(error),
+    };
+    file.lock_shared()?;
+    Ok(Some(file))
 }
 
 /// A process tree owned by a Windows job.
@@ -484,6 +751,68 @@ mod tests {
             for sid in ["S-1-5-18", "S-1-5-32-544"] {
                 assert_eq!(private_sddl(sid, inherit), format!("D:P{common}"));
             }
+        }
+    }
+
+    #[test]
+    fn private_storage_fails_closed_without_persistent_acls() {
+        assert_eq!(
+            require_private_acl(false).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        require_private_acl(true).unwrap();
+    }
+
+    #[test]
+    fn only_placeholder_hydration_can_change_the_change_time() {
+        let regular = RegularFileInfo {
+            volume_serial: 1,
+            file_index: 2,
+            size: 3,
+            creation_time: 4,
+            last_write_time: 5,
+            change_time: 6,
+            links: 1,
+            cloud_placeholder: false,
+        };
+        let cloud = RegularFileInfo {
+            cloud_placeholder: true,
+            ..regular
+        };
+        let hydrated = RegularFileInfo {
+            change_time: 7,
+            ..regular
+        };
+        assert_ne!(cloud, hydrated);
+        assert!(cloud.matches_after_read(hydrated));
+        assert!(!regular.matches_after_read(hydrated));
+        for changed in [
+            RegularFileInfo {
+                volume_serial: 2,
+                ..hydrated
+            },
+            RegularFileInfo {
+                file_index: 3,
+                ..hydrated
+            },
+            RegularFileInfo {
+                size: 4,
+                ..hydrated
+            },
+            RegularFileInfo {
+                creation_time: 5,
+                ..hydrated
+            },
+            RegularFileInfo {
+                last_write_time: 6,
+                ..hydrated
+            },
+            RegularFileInfo {
+                links: 2,
+                ..hydrated
+            },
+        ] {
+            assert!(!cloud.matches_after_read(changed));
         }
     }
 

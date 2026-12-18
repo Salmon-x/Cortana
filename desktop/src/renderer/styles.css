@@ -6,7 +6,9 @@
   --bar-height: 48px;
   --gutter: clamp(14px, 2.5vw, 32px);
   --radius: 17px;
+  --window-inset: 80px;
 }
+:root.windows { --window-inset: 12px; }
 
 body { color-scheme: light dark; }
 :root[data-theme="light"] body { color-scheme: light; }
@@ -196,7 +198,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 .feature-menu {
   position: absolute;
   inset-block-start: calc(var(--bar-height) + 2px);
-  inset-inline-start: 80px;
+  inset-inline-start: var(--window-inset);
   z-index: 20;
   width: 236px;
   max-height: calc(100% - var(--bar-height) - 12px);
@@ -295,7 +297,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   align-items: center;
   justify-content: end;
   flex: 0 0 var(--bar-height);
-  padding-inline: 80px 12px;
+  padding-inline: var(--window-inset) 12px;
   -webkit-app-region: drag;
 }
 .toolbar-group { display: inline-flex; align-items: center; gap: 0; flex: none; }
@@ -359,7 +361,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   flex: 0 0 var(--bar-height);
   height: var(--bar-height);
   gap: 6px;
-  padding-inline: 80px 12px;
+  padding-inline: var(--window-inset) 12px;
 }
 .chat-topbar { grid-area: 1 / 1; }
 .chat-topbar, .view-header, .activity-header, .file-toolbar { z-index: 3; }
@@ -1098,7 +1100,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   user-select: none;
   -webkit-app-region: drag;
 }
-.file-viewer.overlay .file-toolbar { padding-inline-start: 80px; }
+.file-viewer.overlay .file-toolbar { padding-inline-start: var(--window-inset); }
 .file-toolbar button { -webkit-app-region: no-drag; }
 .file-toolbar .button { flex: none; min-height: 30px; }
 .file-toolbar .icon-button { width: 30px; }

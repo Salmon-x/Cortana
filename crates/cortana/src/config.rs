@@ -189,13 +189,12 @@ impl Config {
     /// Validate a candidate at the same path and with the same environment as startup.
     pub(super) fn parse_at(text: &str, path: &Path, telegram: bool) -> Result<Self, BoxError> {
         Self::parse_with(text, path, telegram, &|name| {
-            env::var(name).ok().or_else(|| {
-                if cfg!(windows) && name == "HOME" {
-                    env::var("USERPROFILE").ok()
-                } else {
-                    None
-                }
-            })
+            #[cfg(windows)]
+            if name == "HOME" {
+                return LocalPaths::windows_home(&|key| env::var(key).ok())
+                    .and_then(|path| path.into_os_string().into_string().ok());
+            }
+            env::var(name).ok()
         })
     }
 
@@ -329,7 +328,13 @@ impl Config {
             file_rules: files.rules(home.as_deref())?,
             file_mode: files.approval,
             files_enabled: files.enabled != Some(false),
-            paths: LocalPaths::new(home.clone(), config_path, &data_dir)?,
+            paths: LocalPaths::new(
+                home.clone(),
+                config_path,
+                &data_dir,
+                #[cfg(windows)]
+                lookup,
+            )?,
         };
         let files = local_policy.files_enabled.then(|| FilesConfig {
             home,

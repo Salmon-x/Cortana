@@ -88,10 +88,93 @@ pub(crate) struct LocalPaths {
     home_resolved: Option<PathBuf>,
     shell_home: Option<PathBuf>,
     shell_home_resolved: Option<PathBuf>,
+    #[cfg(windows)]
+    windows: WindowsRoots,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct WindowsRoots {
+    profile: Option<[PathBuf; 2]>,
+    app_data: Vec<PathBuf>,
+    system: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+fn absolute_root(value: String) -> Option<PathBuf> {
+    (!value.is_empty() && Path::new(&value).is_absolute()).then(|| PathBuf::from(value))
+}
+
+#[cfg(windows)]
+fn profile(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    lookup("USERPROFILE").and_then(absolute_root).or_else(|| {
+        let drive = lookup("HOMEDRIVE")?;
+        let path = lookup("HOMEPATH")?;
+        if drive.len() != 2 || !drive.ends_with(':') || !path.starts_with(['/', '\\']) {
+            return None;
+        }
+        absolute_root(drive + &path)
+    })
+}
+
+#[cfg(windows)]
+impl WindowsRoots {
+    fn new(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let roots = |keys: &[&str]| {
+            keys.iter()
+                .filter_map(|key| lookup(key).and_then(absolute_root))
+                .flat_map(|path| forms(&path))
+                .collect()
+        };
+        Self {
+            profile: profile(lookup).map(|path| forms(&path)),
+            app_data: roots(&["APPDATA", "LOCALAPPDATA"]),
+            system: roots(&[
+                "SystemRoot",
+                "WINDIR",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramData",
+            ]),
+        }
+    }
 }
 
 impl LocalPaths {
-    pub(crate) fn new(home: Option<PathBuf>, config: &Path, data: &Path) -> Result<Self, BoxError> {
+    #[cfg(windows)]
+    pub(crate) fn windows_home(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        lookup("HOME")
+            .and_then(absolute_root)
+            .or_else(|| profile(lookup))
+    }
+
+    #[cfg(windows)]
+    fn app_data_roots(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.windows
+            .app_data
+            .iter()
+            .cloned()
+            .chain(self.home_roots().flat_map(|home| {
+                ["Roaming", "Local", "LocalLow"].map(|name| home.join("AppData").join(name))
+            }))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows_grant_root(&self, parent: &Path) -> bool {
+        self.home_roots().any(|home| {
+            home.parent().is_some_and(|users| same(parent, users))
+                || same(parent, &home.join("AppData"))
+        }) || self.app_data_roots().any(|root| same(parent, &root))
+    }
+
+    pub(crate) fn new(
+        home: Option<PathBuf>,
+        config: &Path,
+        data: &Path,
+        #[cfg(windows)] lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, BoxError> {
+        #[cfg(windows)]
+        let home = home.filter(|path| !path.as_os_str().is_empty() && path.is_absolute());
         let config = std::path::absolute(config)?;
         let data = std::path::absolute(if data.as_os_str().is_empty() {
             Path::new(".")
@@ -99,6 +182,8 @@ impl LocalPaths {
             data
         })?;
         Ok(Self {
+            #[cfg(windows)]
+            windows: WindowsRoots::new(lookup),
             home_resolved: home.as_deref().and_then(|path| resolve(path).ok()),
             home,
             shell_home: None,
@@ -126,12 +211,16 @@ impl LocalPaths {
     }
 
     pub(crate) fn home_roots(&self) -> impl Iterator<Item = &Path> {
-        self.home
+        let homes = self
+            .home
             .as_deref()
             .into_iter()
             .chain(self.home_resolved.as_deref())
             .chain(self.shell_home.as_deref())
-            .chain(self.shell_home_resolved.as_deref())
+            .chain(self.shell_home_resolved.as_deref());
+        #[cfg(windows)]
+        let homes = homes.chain(self.windows.profile.iter().flatten().map(PathBuf::as_path));
+        homes
     }
 
     fn classify_one(&self, path: &Path) -> PathClass {
@@ -157,41 +246,39 @@ impl LocalPaths {
         }
         #[cfg(windows)]
         {
-            if self.home_roots().any(|home| {
+            if self.app_data_roots().any(|root| {
                 in_paths(
                     path,
-                    home,
+                    &root,
                     &[
-                        "AppData/Roaming/Microsoft/Credentials",
-                        "AppData/Local/Microsoft/Credentials",
-                        "AppData/Roaming/Microsoft/Protect",
-                        "AppData/Local/Google/Chrome/User Data",
-                        "AppData/Local/Microsoft/Edge/User Data",
-                        "AppData/Roaming/Mozilla/Firefox/Profiles",
-                        "AppData/Roaming/GitHub CLI/hosts.yml",
+                        "Microsoft/Credentials",
+                        "Microsoft/Protect",
+                        "Google/Chrome/User Data",
+                        "Microsoft/Edge/User Data",
+                        "Mozilla/Firefox/Profiles",
+                        "GitHub CLI/hosts.yml",
                     ],
                 )
             }) {
                 return SensitiveCredential;
             }
-            if [
-                "SystemRoot",
-                "ProgramFiles",
-                "ProgramFiles(x86)",
-                "ProgramData",
-            ]
-            .iter()
-            .filter_map(std::env::var_os)
-            .any(|root| under(path, Path::new(&root)))
+            if self.windows.system.iter().any(|root| under(path, root))
+                || self.app_data_roots().any(|root| {
+                    in_paths(
+                        path,
+                        &root,
+                        &[
+                            "Microsoft/Windows/Start Menu/Programs/Startup",
+                            "PowerShell",
+                            "WindowsPowerShell",
+                        ],
+                    )
+                })
                 || self.home_roots().any(|home| {
                     in_paths(
                         path,
                         home,
-                        &[
-                            "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
-                            "Documents/PowerShell",
-                            "Documents/WindowsPowerShell",
-                        ],
+                        &["Documents/PowerShell", "Documents/WindowsPowerShell"],
                     )
                 })
             {

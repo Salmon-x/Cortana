@@ -555,6 +555,7 @@ fn save_private(
         let written = (|| {
             file.write_all(bytes)?;
             file.sync_all()?;
+            drop(file);
             fs::rename(&pending, &final_path)
         })();
         if let Err(error) = written {
@@ -934,6 +935,15 @@ mod tests {
     #[tokio::test]
     async fn image_before_tail_start_stays_out_of_the_request() {
         check_tail_images(true, true).await;
+    }
+
+    #[test]
+    fn newly_published_attachment_is_closed_before_pruning() {
+        let dir = Temp::new();
+        let cache = dir.0.join("cache");
+        let file = save_private(&cache, "test.txt", b"fixture", FILE_AGE, 0).unwrap();
+        assert!(!file.exists());
+        assert!(fs::read_dir(&cache).unwrap().next().is_none());
     }
 
     #[test]

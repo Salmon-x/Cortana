@@ -15,3 +15,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "t
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync"] }
+
+[target.'cfg(windows)'.dependencies]
+cortana-platform.workspace = true

@@ -1215,3 +1215,117 @@ fn shell_rejects_non_utf8_cwd_before_prefix_rules() {
     let line = CommandLine::parse("pwd");
     assert!(line.check_redlines(&policy.paths, &cwd).is_err());
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_profiles_redirected_data_and_top_level_grants() {
+    let dir = Temp::new();
+    let mut policy = local_policy(&dir.0);
+    let lookup = |key: &str| {
+        Some(
+            match key {
+                "HOME" => r"C:\custom",
+                "USERPROFILE" => r"C:\Users\alice",
+                "APPDATA" => r"C:\redirected\roam",
+                "LOCALAPPDATA" => r"C:\redirected\local",
+                "SystemRoot" => r"C:\Windows",
+                "ProgramData" => "",
+                "ProgramFiles" => "relative",
+                "ProgramFiles(x86)" => r"C:relative",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    };
+    policy.paths = LocalPaths::new(
+        LocalPaths::windows_home(&lookup),
+        &dir.0.join("config.toml"),
+        &dir.0,
+        &lookup,
+    )
+    .unwrap();
+    let paths = &policy.paths;
+    let class = |text: &str| paths.classify(Path::new(text), Path::new(text));
+    for path in [
+        r"C:\custom\.ssh\a",
+        r"C:\Users\alice\.ssh\a",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\db",
+        r"C:\redirected\local\Microsoft\Edge\User Data\db",
+        r"C:\redirected\roam\Microsoft\Protect\secret",
+        r"C:\redirected\local\Microsoft\Credentials\secret",
+        r"C:\redirected\roam\GitHub CLI\hosts.yml",
+    ] {
+        assert_eq!(class(path), PathClass::SensitiveCredential, "{path}");
+    }
+    let startup = r"C:\redirected\roam\Microsoft\Windows\Start Menu\Programs\Startup\a.cmd";
+    for path in [startup, r"C:\Users\alice\Documents\PowerShell\profile.ps1"] {
+        assert_eq!(class(path), PathClass::SystemOrPersistence);
+    }
+    assert_eq!(class(r"C:\work\notes.txt"), PathClass::Normal);
+    for path in [
+        r"C:\note.txt",
+        r"D:\note.txt",
+        r"\\?\C:\note.txt",
+        r"C:\Users\note.txt",
+        r"C:\Users\alice\AppData\note.txt",
+        r"C:\Users\alice\AppData\LocalLow\note.txt",
+        r"C:\custom\AppData\Roaming\note.txt",
+        r"C:\redirected\roam\note.txt",
+        r"C:\redirected\local\note.txt",
+    ] {
+        let grant = FileTopicScope::for_path(paths, Path::new(path)).unwrap();
+        assert!(matches!(grant, FileTopicScope::File(_)), "{path}");
+        for target in [startup, r"C:\Windows\service.ini"] {
+            let path = Path::new(target);
+            let request = ApprovalRequest {
+                path: target,
+                display_path: path,
+                resolved_path: path,
+                path_resolved: true,
+                action: FileAction::Write { content: "fixture" },
+            };
+            assert!(matches!(
+                policy
+                    .file(&request, || grant.matches(path))
+                    .await
+                    .unwrap()
+                    .0,
+                Verdict::Ask { .. }
+            ));
+        }
+    }
+    let fallback = |key: &str| match key {
+        "HOME" => Some("relative".into()),
+        "USERPROFILE" => Some(String::new()),
+        "HOMEDRIVE" => Some("C:".into()),
+        "HOMEPATH" => Some(r"\Users\other".into()),
+        "SystemRoot" => Some(String::new()),
+        "ProgramData" => Some(".".into()),
+        _ => None,
+    };
+    assert_eq!(
+        LocalPaths::windows_home(&fallback).unwrap(),
+        Path::new(r"C:\Users\other")
+    );
+    let p = LocalPaths::new(Some(dir.0.clone()), &dir.0.join("cfg"), &dir.0, &fallback).unwrap();
+    for (name, expected) in [
+        (r"C:\work\a", PathClass::Normal),
+        (r"C:\Users\other\.ssh\a", PathClass::SensitiveCredential),
+    ] {
+        assert_eq!(p.classify(Path::new(name), Path::new(name)), expected);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_subtree_patterns_keep_the_drive_root() {
+    for (pattern, hit) in [
+        (r"D:\**", r"D:\doc\a"),
+        ("D:/**", r"D:\doc\a"),
+        (r"C:\dir\**", r"C:\dir\a"),
+        (r"~\dir\**", r"C:\owner\dir\a"),
+    ] {
+        let pattern = FilePattern::parse(pattern, Some(Path::new(r"C:\owner"))).unwrap();
+        assert!(pattern.asks(Path::new(hit), Path::new(hit)));
+    }
+}

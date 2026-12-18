@@ -545,6 +545,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)?;
         #[cfg(unix)]
         parent.sync_all()?;

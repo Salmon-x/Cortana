@@ -2,6 +2,7 @@ use crate::prompt_surface::PromptContext;
 use cortana_live::Outbox;
 use std::collections::VecDeque;
 use std::{
+    fs::OpenOptions,
     future::pending,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -2421,6 +2422,14 @@ async fn step_finished_precedes_delayed_compaction_interjection_and_cancel() {
 fn only_one_desktop_can_lock_a_data_directory() {
     let temp = Temp::new();
     let first = lock(&temp.0).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            first.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     assert!(
         lock(&temp.0)
             .unwrap_err()
@@ -3982,7 +3991,6 @@ async fn deferred_task_approval_and_concurrent_tasks_do_not_cross_steps() {
 #[cfg(unix)]
 #[tokio::test]
 async fn task_claude_code_streams_redacted_substeps_and_approval_wait() {
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let temp = Temp::new();

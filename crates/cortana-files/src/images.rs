@@ -319,7 +319,11 @@ fn safe_file_name(file: &str) -> bool {
 }
 
 fn load(dir: &Path, candidates: Vec<Candidate>, limit: usize) -> Vec<(Target, Image)> {
-    let Ok(_directory) = open_directory(dir) else {
+    #[cfg(windows)]
+    let directory = cortana_platform::directory_lock_file_readonly(dir);
+    #[cfg(unix)]
+    let directory = open_directory(dir);
+    let Ok(_directory) = directory else {
         return Vec::new();
     };
     candidates
@@ -357,4 +361,57 @@ fn read_cached(path: &Path, format: Format) -> io::Result<String> {
         return Err(invalid());
     }
     Ok(STANDARD.encode(bytes))
+}
+
+#[cfg(windows)]
+#[test]
+fn load_from_readonly_cache_without_creating_a_lock() {
+    let root = std::env::temp_dir().join(format!("cortana-images-ro-{}", std::process::id()));
+    let dir = root.join("images");
+    fs::create_dir_all(&dir).unwrap();
+    let bytes = b"GIF89a_image";
+    fs::write(dir.join("cached.gif"), bytes).unwrap();
+    let load_one = || {
+        load(
+            &dir,
+            vec![Candidate {
+                file: "cached.gif".into(),
+                format: Format::detect(bytes).unwrap(),
+                target: Target::Tool(0),
+            }],
+            1,
+        )
+    };
+    let lock = root.join("images.lock");
+    fs::write(&lock, "").unwrap();
+    let mut permissions = lock.metadata().unwrap().permissions();
+    let original = permissions.clone();
+    permissions.set_readonly(true);
+    fs::set_permissions(&lock, permissions).unwrap();
+    assert_eq!(load_one().len(), 1);
+    fs::set_permissions(&lock, original).unwrap();
+    fs::remove_file(&lock).unwrap();
+    let output = std::process::Command::new(
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    )
+    .env_remove("PSModulePath")
+    .env("CACHE_ROOT", &root)
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        r#"
+            $ErrorActionPreference = 'Stop'
+            $acl = Get-Acl -LiteralPath $env:CACHE_ROOT
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                [Security.Principal.WindowsIdentity]::GetCurrent().User, 'CreateFiles', 'Deny'))
+            Set-Acl -LiteralPath $env:CACHE_ROOT -AclObject $acl"#,
+    ])
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(load_one().len(), 1);
+    assert!(!lock.exists());
+    fs::remove_dir_all(root).unwrap();
 }

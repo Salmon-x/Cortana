@@ -293,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "cortana-platform",
  "rusqlite",
  "serde",
  "serde_json",
@@ -321,6 +322,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "cortana-core",
+ "cortana-platform",
  "serde",
  "serde_json",
  "tokio",
@@ -447,6 +449,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
