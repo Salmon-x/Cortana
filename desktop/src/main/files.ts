@@ -310,9 +310,9 @@ export class FilePreviewService {
     let parts: string[];
     try { parts = match[2].split('/').map(decodeURIComponent); } catch { return null; }
     if (parts.some((part) => !part || /[\/\\\0]/.test(part) || part === '.' || part === '..')) return null;
-    const resource = parts.join(sep);
-    if (session.kind === 'markdown' && !session.links?.has(resource)) return null;
-    const path = join(session.rootDir, resource);
+    const link = parts.join('/');
+    if (session.kind === 'markdown' && !session.links?.has(link)) return null;
+    const path = join(session.rootDir, ...parts);
     const entry = path === session.entryRealPath;
     if (!entry && (session.kind === 'image' || parts.some((part) => part.startsWith('.')))) return null;
     return { token, session, path, entry };

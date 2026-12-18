@@ -178,6 +178,26 @@ describe('Markdown boundaries and file limits', () => {
 });
 
 describe('cortana-preview protocol', () => {
+  it('serves only linked, visible Markdown images in subdirectories', async () => {
+    await mkdir(join(root, 'assets', 'sub'), { recursive: true });
+    await mkdir(join(root, '.hidden'));
+    const chart = await put('assets/sub/chart.png', 'chart');
+    const secret = await put('assets/sub/secret.png', 'secret');
+    await put('.hidden/a.png', 'hidden');
+    await put('../outside.png', 'outside');
+    const doc = await preview('charts.md', '![表](assets/sub/chart.png) ![隐藏](.hidden/a.png) ![外部](../outside.png)');
+    if (doc.kind !== 'markdown') throw new Error(doc.kind);
+    const response = await request(doc.assetBaseUrl + 'assets/sub/chart.png');
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('image/png');
+    expect(await response.text()).toBe('chart');
+    await expect(service.existingPath(chart)).resolves.toBe(chart);
+    await expect(service.existingPath(secret)).rejects.toThrow(denied);
+    for (const path of ['assets/sub/secret.png', '../outside.png', '.hidden/a.png']) {
+      expect((await request(doc.assetBaseUrl + path)).status, path).toBe(404);
+    }
+  });
+
   it('serves HTML with a session-specific policy, same-directory resources and HEAD metadata', async () => {
     const entry = await preview('.index 中文.html', '<h1>Hello</h1>');
     if (entry.kind !== 'html') throw new Error(entry.kind);

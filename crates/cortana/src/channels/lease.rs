@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, TryLockError},
+    fs::{File, TryLockError},
     io::{self, Read, Write},
     path::Path,
 };
@@ -61,7 +61,7 @@ impl Lease {
         } else {
             dir
         };
-        fs::create_dir_all(dir)?;
+        cortana_platform::private_dir(dir)?;
         let mut file = cortana_platform::private_options()
             .read(true)
             .write(true)

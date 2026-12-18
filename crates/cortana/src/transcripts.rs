@@ -15,7 +15,7 @@ pub(super) async fn open(data_dir: &Path) -> Result<SqliteTapeStore, BoxError> {
     } else {
         data_dir
     };
-    fs::create_dir_all(data_dir)?;
+    cortana_platform::private_dir(data_dir)?;
     let database = data_dir.join("transcripts.db");
     let store = SqliteTapeStore::open(&database)
         .map_err(|error| format!("Could not open {} ({error})", database.display()))?;

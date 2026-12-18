@@ -5,7 +5,13 @@ use cortana_core::{InMemoryTapeStore, RunContext, Tape, Tool, ToolCall, ToolCont
 use cortana_files::{self as files, Files, FilesConfig};
 use cortana_shell::{self as shell, Shell, ShellConfig};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -156,6 +162,130 @@ fn learns_only_from_single_link_files() {
     assert_eq!(id, cortana_platform::single_link_identity(&again).unwrap());
     fs::hard_link(&path, dir.0.join("alias")).unwrap();
     assert!(cortana_platform::single_link_identity(&opened).is_err());
+    assert!(cortana_platform::read_regular(&path).is_ok());
+}
+
+fn powershell(path: &Path, script: &str) -> String {
+    let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let output = Command::new(exe)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .env("CORTANA_TEST_PATH", path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn private_directories_protect_new_contents_and_preserve_existing_acls() {
+    let dir = Fixture::new("permissions");
+    let sddl = |path: &Path| powershell(path, "(Get-Acl -LiteralPath $env:CORTANA_TEST_PATH).Sddl");
+    let before = sddl(&dir.0);
+    assert!(!before.is_empty());
+    cortana_platform::private_dir(&dir.0).unwrap();
+    assert_eq!(sddl(&dir.0), before);
+
+    let parent = dir.0.join("private");
+    let nested = parent.join("nested");
+    cortana_platform::private_dir(&nested).unwrap();
+    assert_eq!(sddl(&dir.0), before);
+    let child = nested.join("inherited");
+    fs::write(&child, "data").unwrap();
+    let protected = nested.join("protected");
+    drop(cortana_platform::create_private(&protected).unwrap());
+
+    let has_user_full_control = |path: &Path| {
+        powershell(
+            path,
+            concat!(
+                "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ",
+                "$acl = Get-Acl -LiteralPath $env:CORTANA_TEST_PATH; ",
+                "$full = [Security.AccessControl.FileSystemRights]::FullControl; ",
+                "$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]); ",
+                "[bool]($rules | Where-Object { ",
+                "$_.AccessControlType -eq 'Allow' -and ",
+                "($_.FileSystemRights -band $full) -eq $full -and ",
+                "$_.IdentityReference.Value -eq $sid ",
+                "})"
+            ),
+        ) == "True"
+    };
+    for path in [&parent, &nested, &protected, &child] {
+        let acl = sddl(path);
+        // Protection is local to the descriptor. Only the access entries propagate.
+        if path != &child {
+            assert!(acl.contains("D:P"), "{path:?}: {acl}");
+        }
+        assert!(has_user_full_control(path), "{path:?}: {acl}");
+        for allowed in ["OW", "SY", "BA"] {
+            assert!(
+                acl.contains(&format!(";FA;;;{allowed})")),
+                "{path:?}: {acl}"
+            );
+        }
+        for broad in ["WD", "BU", "AU"] {
+            assert!(!acl.contains(&format!(";;;{broad})")), "{path:?}: {acl}");
+        }
+    }
+    assert_eq!(
+        cortana_platform::private_dir(&child).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+}
+
+#[test]
+fn directory_lock_rejects_junctions() {
+    let dir = Fixture::new("junction");
+    let actual = dir.0.join("actual");
+    fs::create_dir(&actual).unwrap();
+    let lock = cortana_platform::directory_lock_file(&actual).unwrap();
+    lock.try_lock().unwrap();
+    let output = Command::new("cmd.exe")
+        .current_dir(&dir.0)
+        .args(["/d", "/c", "mklink", "/J", "alias", "actual"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        cortana_platform::directory_lock_file(&dir.0.join("alias"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!dir.0.join("alias.lock").exists());
+}
+
+#[test]
+fn reads_a_compact_os_file() {
+    let dir = Fixture::new("compact");
+    let path = dir.0.join("sample.txt");
+    let contents = "CompactOS 测试\r\n".repeat(8192);
+    fs::write(&path, &contents).unwrap();
+    let output = Command::new("compact.exe")
+        .args(["/c", "/exe:xpress4k"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        let format = powershell(
+            &path,
+            "[IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:CORTANA_TEST_PATH)).DriveFormat",
+        );
+        if matches!(format.as_str(), "FAT" | "FAT32" | "exFAT" | "ReFS") {
+            eprintln!("CompactOS unavailable on {format}");
+            return;
+        }
+        panic!("compact failed on {format}: {output:?}");
+    }
+    let file = cortana_platform::read_regular(&path).unwrap();
+    assert_eq!(io::read_to_string(file).unwrap(), contents);
 }
 
 #[tokio::test]

@@ -369,6 +369,71 @@ async fn file_execution_uses_deterministic_approval_and_preserves_invalid_edit_e
     assert!(invoke("file_read", json!({"path":config})).await.is_ok());
 }
 
+#[test]
+fn powershell_trims_exact_rules_before_consulting_topic_grants() {
+    let dir = Temp::new();
+    let policy = ShellPolicy {
+        local: local_policy(&dir.0),
+        mode: ApprovalMode::Ask,
+        rules: ShellRules {
+            ask: vec!["Get-Location".into(), "".into()],
+            allow: vec!["Get-Location".into(), " Get-Date\t".into(), "".into()],
+        },
+        judge: None,
+        rg_configured: false,
+    };
+    let check = |cmd: &str, grant| policy.authorize_powershell(&dir.0, cmd, |_| grant);
+    for cmd in [" Get-Location \n", "Get-Location "] {
+        assert_eq!(
+            check(cmd, true),
+            Verdict::ask("Windows PowerShell 命令需要单次确认", true)
+        );
+    }
+    assert_eq!(check("Get-Date ", true), Verdict::Allow("allow_list"));
+    assert_eq!(
+        check("Get-Date -Format o", true),
+        Verdict::Allow("owner_topic")
+    );
+    for cmd in ["   ", "Get-Date -Format o"] {
+        assert_eq!(
+            check(cmd, false),
+            Verdict::ask("Windows PowerShell 命令需要确认", false)
+        );
+    }
+}
+
+#[test]
+fn powershell_redlines_precede_allow_rules_and_topic_grants() {
+    let dir = Temp::new();
+    let hidden_cmd = "Get-\u{200b}Date";
+    let policy = ShellPolicy {
+        local: local_policy(&dir.0),
+        mode: ApprovalMode::Auto,
+        rules: ShellRules {
+            allow: vec!["Get-Date".into(), hidden_cmd.into()],
+            ask: vec![],
+        },
+        judge: None,
+        rg_configured: false,
+    };
+    let check = |cwd: &Path, cmd: &str| policy.authorize_powershell(cwd, cmd, |_| true);
+    let hidden = dir.0.join("work\u{202e}");
+    let reason = Verdict::ask("命令或目录包含无法原样显示的字符", true);
+    assert_eq!(check(&dir.0, hidden_cmd), reason);
+    assert_eq!(check(&hidden, "Get-Date"), reason);
+    assert_eq!(
+        check(&dir.0.join(".ssh"), "Get-Date"),
+        Verdict::ask("访问敏感凭据或私密库", true)
+    );
+    #[cfg(unix)]
+    {
+        fs::create_dir(&hidden).unwrap();
+        let alias = dir.0.join("alias");
+        symlink(hidden, &alias).unwrap();
+        assert_eq!(check(&alias, "Get-Date"), reason);
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn powershell_checks_exact_rules_and_asks_before_reusing_a_grant() {

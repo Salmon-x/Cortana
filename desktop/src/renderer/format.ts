@@ -87,9 +87,16 @@ export function mcpPromptCommand(server: string, name: string, args: ReadonlyArr
   return ['/mcp prompt', server, name, ...assignments].join(' ');
 }
 
-export function shellQuote(value: string): string {
-  if (isWindows) return "'" + value.replaceAll("'", "''") + "'";
+/** Quote one literal argument for Windows PowerShell or a Unix shell. */
+export function shellQuote(value: string, windows = isWindows): string {
+  if (windows) return "'" + value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&') + "'";
   return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+/** Resume Claude only if the shell enters the session's working directory. */
+export function claudeResumeCommand(cwd: string, id: string, windows = isWindows): string {
+  if (windows) return `Set-Location -LiteralPath ${shellQuote(cwd, true)}; if ($?) { claude --resume ${shellQuote(id, true)} }`;
+  return `cd ${shellQuote(cwd, false)} && claude --resume ${shellQuote(id, false)}`;
 }
 
 export function errorText(error: unknown): string {

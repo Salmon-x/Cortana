@@ -1,5 +1,11 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { formatDuration, formatJsonDisplay, formatTokens, highlightPattern, localClockTime, localTime, mcpPromptCommand, noteLink, originLabel, repeatInterval, shellQuote, tapeLabel } from '../src/renderer/format';
+import { claudeResumeCommand, formatDuration, formatJsonDisplay, formatTokens, highlightPattern, localClockTime, localTime, mcpPromptCommand, noteLink, originLabel, repeatInterval, shellQuote, tapeLabel } from '../src/renderer/format';
+
+const sample = `owner's "q" ‘左’ ‚右‛ $env:PATH %TEMP% \` [1]; & 中文`;
 
 describe('desktop formatting', () => {
   it('quotes MCP values as documented, including whitespace, quotes, backslash and empty strings', () => {
@@ -50,5 +56,55 @@ describe('desktop formatting', () => {
   it('safely quotes the copied Claude resume command parameters', () => {
     expect(shellQuote("/tmp/owner's project")).toBe(process.platform === 'win32'
       ? "'/tmp/owner''s project'" : String.raw`'/tmp/owner'\''s project'`);
+    expect(shellQuote(sample, false)).toBe(`'owner'\\''s "q" ‘左’ ‚右‛ $env:PATH %TEMP% \` [1]; & 中文'`);
+    expect(shellQuote(sample, true)).toBe(`'owner''s "q" ‘‘左’’ ‚‚右‛‛ $env:PATH %TEMP% \` [1]; & 中文'`);
+    expect(shellQuote('', false)).toBe("''");
+    expect(shellQuote('', true)).toBe("''");
+  });
+
+  it('resumes Claude only after changing directories in the selected shell', () => {
+    expect(claudeResumeCommand("/tmp/owner's [1]", "a'b’", false))
+      .toBe("cd '/tmp/owner'\\''s [1]' && claude --resume 'a'\\''b’'");
+    const command = claudeResumeCommand("C:\\owner's [1]", "a'b’", true);
+    expect(command).toBe("Set-Location -LiteralPath 'C:\\owner''s [1]'; if ($?) { claude --resume 'a''b’’' }");
+    expect(command).not.toContain('&&');
   });
 });
+
+if (process.platform === 'win32') {
+  const exe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const powershell = (script: string) => execFileSync(exe, [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from('[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n' + script, 'utf16le').toString('base64'),
+  ], { encoding: 'utf8', windowsHide: true });
+
+  it('round-trips literal text through Windows PowerShell 5.1', () => {
+    expect(powershell(`[Console]::Write(${shellQuote(sample, true)})`)).toBe(sample);
+  });
+
+  it('parses and runs the resume command only in the requested directory on Windows PowerShell 5.1', () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "owner's [1] 中文 ")));
+    try {
+      const command = claudeResumeCommand(dir, sample, true);
+      const output = powershell(`
+        $tokens = $errors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput(${shellQuote(command, true)}, [ref]$tokens, [ref]$errors)
+        if ($errors.Count -ne 0) { throw $errors[0].Message }
+        function claude { $script:received = @($args) }
+        ${command}
+        @{ cwd = (Get-Location).ProviderPath; received = $script:received } | ConvertTo-Json -Compress
+      `);
+      expect(JSON.parse(output)).toEqual({ cwd: dir, received: ['--resume', sample] });
+      const missing = claudeResumeCommand(join(dir, 'missing'), sample, true);
+      expect(powershell(`
+        $ErrorActionPreference = 'SilentlyContinue'
+        $script:called = $false
+        function claude { $script:called = $true }
+        ${missing}
+        [Console]::Write($script:called)
+      `)).toBe('False');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

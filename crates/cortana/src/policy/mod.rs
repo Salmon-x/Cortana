@@ -246,6 +246,40 @@ pub(crate) struct ShellPolicy {
 }
 
 impl ShellPolicy {
+    // Windows grants bind the complete command and its working directory.
+    // A zsh command prefix is not a PowerShell security boundary.
+    fn authorize_powershell(
+        &self,
+        cwd: &Path,
+        command: &str,
+        topic: impl FnOnce(&CommandLine<'_>) -> bool,
+    ) -> Verdict {
+        if hidden_path(cwd) || hides_command_text(command) {
+            return Verdict::ask("命令或目录包含无法原样显示的字符", true);
+        }
+        let resolved_cwd = cortana_files::resolve(cwd).unwrap_or_else(|_| paths::lexical(cwd));
+        if hidden_path(&resolved_cwd) {
+            return Verdict::ask("命令或目录包含无法原样显示的字符", true);
+        }
+        if self.local.paths.classify(cwd, &resolved_cwd) == PathClass::SensitiveCredential {
+            return Verdict::ask("访问敏感凭据或私密库", true);
+        }
+
+        let trimmed = command.trim();
+        let matches = |entries: &[String]| {
+            !trimmed.is_empty() && entries.iter().any(|entry| entry.trim() == trimmed)
+        };
+        if matches(&self.rules.ask) {
+            Verdict::ask("Windows PowerShell 命令需要单次确认", true)
+        } else if matches(&self.rules.allow) {
+            Verdict::Allow("allow_list")
+        } else if topic(&CommandLine::parse(command)) {
+            Verdict::Allow("owner_topic")
+        } else {
+            Verdict::ask("Windows PowerShell 命令需要确认", false)
+        }
+    }
+
     pub(crate) async fn authorize(
         &self,
         ctx: &ToolContext,
@@ -255,23 +289,11 @@ impl ShellPolicy {
         if self.mode == ApprovalMode::Allow {
             return (Verdict::Allow("allow_all"), None);
         }
-        // A zsh command prefix is not a PowerShell security boundary.
-        // Windows grants bind the complete command and its working directory.
         if cfg!(windows) {
-            let cmd = request.command;
-            if hides_command_text(cmd) || self.rules.ask.iter().any(|entry| entry == cmd) {
-                return (
-                    Verdict::ask("Windows PowerShell 命令需要单次确认", true),
-                    None,
-                );
-            }
-            if self.rules.allow.iter().any(|entry| entry == cmd) {
-                return (Verdict::Allow("allow_list"), None);
-            }
-            if topic(&CommandLine::parse(cmd)) {
-                return (Verdict::Allow("owner_topic"), None);
-            }
-            return (Verdict::ask("Windows PowerShell 命令需要确认", false), None);
+            return (
+                self.authorize_powershell(request.cwd, request.command, topic),
+                None,
+            );
         }
         let (cwd, command) = (request.cwd, request.command);
         let line = CommandLine::parse(command);
