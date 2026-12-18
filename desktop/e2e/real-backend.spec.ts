@@ -14,8 +14,9 @@ type Fixture = Awaited<ReturnType<typeof createRealFixture>>;
 type Theme = 'light' | 'dark';
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const bundle = process.env.CORTANA_PACKAGE_APP ? resolve(process.env.CORTANA_PACKAGE_APP)
-  : join(desktop, 'release', process.arch === 'x64' ? 'mac' : `mac-${process.arch}`, 'Cortana.app');
-const packagedBackend = join(bundle, 'Contents/Resources/bin/cortana');
+  : process.platform === 'win32' ? join(desktop, 'release/win-unpacked') : join(desktop, 'release', process.arch === 'x64' ? 'mac' : `mac-${process.arch}`, 'Cortana.app');
+const packagedBackend = join(bundle, process.platform === 'win32' ? 'resources/bin/cortana.exe' : 'Contents/Resources/bin/cortana');
+const revealLabel = process.platform === 'win32' ? '在文件夹中显示' : '在访达中显示';
 const plaintextReply = turns.firstDelta + turns.lastDelta;
 const menuTrigger = (page: Page) => page.getByRole('button', { name: '功能菜单', exact: true });
 const nav = (page: Page, name: string) => page.getByRole('navigation', { name: '功能导航' }).getByRole('button', { name, exact: true });
@@ -58,9 +59,13 @@ const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: b
       await use(async ({ packaged = false, telegram = false, firstUse = false } = {}) => {
         fixture = await createRealFixture({ telegram });
         if (firstUse) await rename(fixture.config, fixture.config + '.unused');
+        const windowsFlags = process.platform === 'win32'
+          ? ['--force-device-scale-factor=1', '--disable-backgrounding-occluded-windows',
+              '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion']
+          : [];
         app = await _electron.launch({
-          executablePath: packaged ? join(bundle, 'Contents/MacOS/Cortana') : undefined,
-          args: packaged ? [] : [desktop],
+          executablePath: packaged ? join(bundle, process.platform === 'win32' ? 'Cortana.exe' : 'Contents/MacOS/Cortana') : undefined,
+          args: packaged ? windowsFlags : [...windowsFlags, resolve(desktop)],
           cwd: desktop,
           chromiumSandbox: true,
           timeout: 15_000,
@@ -78,6 +83,10 @@ const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: b
           const window = BrowserWindow.getAllWindows()[0];
           return { visible: window.isVisible(), focused: window.isFocused() };
         })).toEqual({ visible: false, focused: false });
+        if (process.platform === 'win32') {
+          await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1120, 760));
+          await expect.poll(() => page!.evaluate(() => [innerWidth, innerHeight])).toEqual([1120, 760]);
+        }
         if (!firstUse) {
           await expect(composer(page)).toBeEnabled();
           // Exercise a full renderer startup with the listeners already installed.
@@ -98,7 +107,10 @@ const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: b
           try {
             const reported = await page?.evaluate(async () => (await window.cortana.snapshot()).backend.pid).catch(() => null);
             if (reported) pids.add(reported);
-            for (const owned of processTree(app.process().pid!)) pids.add(owned);
+            const ownedPids = process.platform === 'win32'
+              ? await app.evaluate(({ app }) => app.getAppMetrics().map(({ pid }) => pid))
+              : processTree(app.process().pid!);
+            for (const owned of ownedPids) pids.add(owned);
           } finally {
             await app.close();
           }
@@ -166,11 +178,11 @@ test('renders and sends attachments through the Electron composer', async ({ lau
   await expect(page.getByText(turns.mediaReply, { exact: true })).toBeVisible();
   await expect(strip).toHaveCount(0);
   const live = page.locator('.message.owner').filter({ hasText: '/stop' });
-  await expect(live.getByRole('button', { name: '在访达中显示 picked.png' })).toBeVisible();
-  await expect(live.getByRole('button', { name: '在访达中显示 pasted.png' })).toBeVisible();
+  await expect(live.getByRole('button', { name: revealLabel + ' picked.png' })).toBeVisible();
+  await expect(live.getByRole('button', { name: revealLabel + ' pasted.png' })).toBeVisible();
   await page.reload();
   const restored = page.locator('.message.owner[id^="history:"]').filter({ hasText: '/stop' });
-  await expect(restored.getByRole('button', { name: '在访达中显示 pasted.png' })).toBeVisible();
+  await expect(restored.getByRole('button', { name: revealLabel + ' pasted.png' })).toBeVisible();
   await expect(restored.locator('img')).toHaveCount(2);
 });
 
@@ -267,7 +279,7 @@ test('uses the real release backend from conversation through restart', async ({
     console.log(releaseMissing);
     test.skip(true, releaseMissing);
   }
-  test.setTimeout(90_000);
+  test.setTimeout(process.platform === 'win32' ? 160_000 : 90_000);
   const { page, fixture, pids } = await launch();
   const firstPid = await readyInSettings(page, fixture);
   pids.add(firstPid);
@@ -357,7 +369,7 @@ test('uses the real release backend from conversation through restart', async ({
   });
   await send(page, '/mcp');
   await expect(inline(page).locator('.owner').filter({ hasText: '/mcp' })).toContainText('排队中');
-  await page.keyboard.press('Meta+.');
+  await page.keyboard.press('ControlOrMeta+.');
   await expect(inline(page).getByText('已停止', { exact: true })).toHaveCount(5);
   await expect(stop).toHaveCount(0);
   await expect(inline(page)).not.toContainText(/话题|〔/);
@@ -531,6 +543,7 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
 
   // A new poller with the same data directory proves the file lease is released.
   const cli = spawn(releaseBinary, ['--config', fixture.cliConfig, 'telegram'], {
+    windowsHide: true,
     cwd: fixture.root, env: { ...fixture.env, CORTANA_CONFIG: fixture.cliConfig }, stdio: 'ignore',
   });
   const closed = new Promise<void>((resolve) => { cli.once('close', () => resolve()); });
@@ -579,7 +592,7 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
 test('creates missing configuration in the app before the conversation backend is ready', async ({ launch }) => {
   test.skip(!existsSync(releaseBinary), releaseMissing);
   const { page, fixture, pids } = await launch({ firstUse: true });
-  await page.getByRole('button', { name: '编辑设置' }).click();
+  if (process.platform !== 'win32') await page.getByRole('button', { name: '编辑设置' }).click();
   await expect(page.locator('.config-notice')).toContainText('首次使用');
   await page.getByLabel('主模型名称').fill('first-use-model');
   await page.getByLabel('接口地址', { exact: true }).fill(fixture.mock.baseUrl);
@@ -590,10 +603,14 @@ test('creates missing configuration in the app before the conversation backend i
   const state = () => page.evaluate(async () => (await window.cortana.snapshot()).backend);
   if ((await state()).phase !== 'ready') await page.getByRole('button', { name: '重启后端' }).click();
   await expect.poll(async () => (await state()).status?.model).toBe('first-use-model');
+  if (process.platform === 'win32') {
+    const [hour, minute] = (await state()).status!.timezone.split(':');
+    expect((hour.startsWith('-') ? -1 : 1) * (Math.abs(Number(hour)) * 60 + Number(minute))).toBe(-new Date().getTimezoneOffset() || 0);
+  }
   pids.add((await state()).pid!);
-  await page.keyboard.press('Meta+1');
+  await page.keyboard.press('ControlOrMeta+1');
   await expect(composer(page)).toBeEnabled();
-  await page.keyboard.press('Meta+,');
+  await page.keyboard.press('ControlOrMeta+,');
   await page.locator('.config-nav').getByRole('button', { name: '主模型' }).click();
   await expect(page.getByLabel('API 密钥', { exact: true })).toHaveValue('');
   await expect(page.getByLabel('API 密钥', { exact: true })).toHaveAttribute('placeholder', /已设置/);
@@ -602,8 +619,10 @@ test('creates missing configuration in the app before the conversation backend i
 test('finds and edits advanced Lark fields with the offline CLI while the channel stays disabled', async ({ launch }) => {
   test.skip(!existsSync(releaseBinary), releaseMissing);
   const { page, fixture, app } = await launch();
-  const command = join(fixture.root, 'lark-fixture');
-  await writeFile(command, `#!/bin/sh
+  const command = join(fixture.root, process.platform === 'win32' ? 'lark-fixture.cmd' : 'lark-fixture');
+  await writeFile(command, process.platform === 'win32'
+    ? '@echo off\r\nif not "%~1"=="whoami" exit /b 1\r\necho {"data":{"onBehalfOf":{"openId":"ou_fixture","userName":"fixture"}}}\r\n'
+    : `#!/bin/sh
 [ "$1" = "whoami" ] || exit 1
 echo '{"data":{"onBehalfOf":{"openId":"ou_fixture","userName":"本机测试"}}}'
 `, { mode: 0o700 });
@@ -618,7 +637,7 @@ echo '{"data":{"onBehalfOf":{"openId":"ou_fixture","userName":"本机测试"}}}'
   expect(reply.result.channel.fields).toHaveLength(21);
   expect(reply.result.channel.enabled).toBe(false);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(480, 540));
-  await page.keyboard.press('Meta+,');
+  await page.keyboard.press('ControlOrMeta+,');
   await page.getByLabel('搜索设置').fill('min_confidence');
   await page.keyboard.press('Enter');
   const field = page.getByLabel('最低置信度');
@@ -641,13 +660,14 @@ echo '{"data":{"onBehalfOf":{"openId":"ou_fixture","userName":"本机测试"}}}'
   expect(content).toContain('never_auto_reply_chats = ["oc_offline_1"]');
   expect(content).toContain('never_auto_reply_senders = ["ou_offline_1"]');
   expect(content).not.toContain('full_poll_interval_secs');
-  await page.keyboard.press('Meta+,');
+  await page.keyboard.press('ControlOrMeta+,');
   await page.getByLabel('搜索设置').fill('最低置信度');
   await page.keyboard.press('Enter');
   await expect(field).toHaveValue('0.79');
 });
 
 test('edits local settings, validates drafts and restarts with the saved model without exposing credentials', async ({ launch }) => {
+  if (process.platform === 'win32') test.setTimeout(150_000);
   test.skip(!existsSync(releaseBinary), releaseMissing);
   const { app, page, fixture, pids } = await launch();
   const initial = await page.evaluate(() => window.cortana.snapshot());
@@ -655,7 +675,7 @@ test('edits local settings, validates drafts and restarts with the saved model w
   const first = initial.backend.pid!;
   pids.add(first);
   await composer(page).fill('保留这段文字');
-  await page.keyboard.press('Meta+,');
+  await page.keyboard.press('ControlOrMeta+,');
   const category = (name: string) => page.locator('.config-nav').getByRole('button', { name, exact: true });
   const button = (name: string) => page.getByRole('button', { name, exact: true });
   const field = (name: string) => page.getByLabel(name, { exact: true });
@@ -673,7 +693,7 @@ test('edits local settings, validates drafts and restarts with the saved model w
   await dialog.getByLabel('类型').selectOption('number');
   await dialog.getByLabel('参数值').fill('0.45');
   await dialog.getByRole('button', { name: '完成' }).click();
-  await page.keyboard.press('Meta+1');
+  await page.keyboard.press('ControlOrMeta+1');
   await expect(dialog).toContainText('放弃未保存');
   await dialog.getByRole('button', { name: '取消' }).click();
   await expect(model).toHaveValue('offline-model-2');
@@ -682,7 +702,7 @@ test('edits local settings, validates drafts and restarts with the saved model w
   const limit = field('每次回复或任务的步数上限');
   await expect(limit).toBeFocused();
   await limit.fill('1');
-  await page.keyboard.press('Meta+s');
+  await page.keyboard.press('ControlOrMeta+s');
   await expect(page.locator('.config-notice')).toContainText('至少 2');
   expect(await readFile(fixture.config, 'utf8')).toBe(original);
   await limit.fill('24');
@@ -734,9 +754,9 @@ test('edits local settings, validates drafts and restarts with the saved model w
   expect(active.status?.timezone).toBe('+05:30');
   expect(active.status?.features).toMatchObject({ files: null, claude_code: true, mcp: true });
   await expect.poll(() => running(first)).toBe(false);
-  await page.keyboard.press('Meta+1');
+  await page.keyboard.press('ControlOrMeta+1');
   await expect(composer(page)).toHaveValue('保留这段文字');
-  await page.keyboard.press('Meta+6');
+  await page.keyboard.press('ControlOrMeta+6');
   await button('配置 MCP 服务器').click();
   await button('配置服务器 offline').click();
   await field('连接方式').selectOption('stdio');
@@ -773,7 +793,7 @@ test('edits local settings, validates drafts and restarts with the saved model w
 });
 
 test('starts the packaged app with its bundled backend @package', async ({ launch }) => {
-  test.skip(process.platform !== 'darwin', 'The packaged app is built for macOS');
+  test.skip(!['win32', 'darwin'].includes(process.platform), 'The packaged app requires Windows or macOS');
   await expect(access(packagedBackend, constants.X_OK), 'Run npm run package first').resolves.toBeUndefined();
   const { app, page, fixture, pids } = await launch({ packaged: true });
   expect(await app.evaluate(({ app: electronApp }) => ({

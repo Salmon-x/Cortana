@@ -1,9 +1,7 @@
 //! Telegram file delivery for conversation turns and tasks, including deferred approvals.
 
 use std::{
-    fs::{self, Metadata},
     io::Read,
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{Arc, Weak},
 };
@@ -15,10 +13,16 @@ use cortana_files::{
     CheckedPath, Decision, DeferredApproval, DeferredResult, check_path, shown_path,
 };
 use cortana_live::{is_task, task_id, thread};
+#[cfg(windows)]
+use cortana_platform::RegularFileInfo as Metadata;
 use cortana_topic::run_topic;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(any(unix, test))]
+use std::fs;
+#[cfg(unix)]
+use std::{fs::Metadata, os::unix::fs::MetadataExt};
 use tokio::task::JoinHandle;
 
 use crate::{
@@ -263,7 +267,7 @@ impl Delivery {
         let data = audit.data();
         data["path"] = json!(shown_path(&file.path.display));
         data["kind"] = json!(kind_info(file.kind).0);
-        data["bytes"] = json!(file.metadata.len());
+        data["bytes"] = json!(file.size());
         let approval = match self
             .policy
             .send(&file.path.display, &file.path.resolved, chat, || {
@@ -363,7 +367,7 @@ impl Delivery {
         if let Some(id) = task_id(run) {
             body.line(&format!("任务 #{id}"), 80);
         }
-        body.line(&format!("大小：{} 字节", file.metadata.len()), 80);
+        body.line(&format!("大小：{} 字节", file.size()), 80);
         body.line(&format!("发送方式：{}", kind_info(file.kind).1), 100);
         if !body.line_whole(&format!("路径：{}", shown_path(&file.path.display)))
             || (file.path.display != file.path.resolved
@@ -619,10 +623,24 @@ struct CheckedFile {
 }
 
 impl CheckedFile {
+    fn size(&self) -> u64 {
+        #[cfg(windows)]
+        return self.metadata.size;
+        #[cfg(unix)]
+        return self.metadata.len();
+    }
+
     fn inspect(home: Option<&Path>, raw: &str, as_document: bool) -> Result<Self, BoxError> {
         let path = check_path(raw, home)?;
+        #[cfg(unix)]
         let metadata = fs::symlink_metadata(&path.resolved)?;
-        if !metadata.is_file() || !(1..=MAX_SEND_BYTES).contains(&metadata.len()) {
+        #[cfg(unix)]
+        let valid = metadata.is_file() && (1..=MAX_SEND_BYTES).contains(&metadata.len());
+        #[cfg(windows)]
+        let metadata = cortana_platform::inspect_regular(&path.resolved)?;
+        #[cfg(windows)]
+        let valid = (1..=MAX_SEND_BYTES).contains(&metadata.size);
+        if !valid {
             return Err("Expected a nonempty regular file of at most 50 MiB.".into());
         }
         let name = path
@@ -650,13 +668,21 @@ impl CheckedFile {
         let changed = || "The file changed before delivery. Request it again.";
         self.check_path().map_err(|_| changed())?;
         let file = open_regular(&self.path.resolved)?;
-        if !self.matches_metadata(&file.metadata()?) {
+        let matches = || -> std::io::Result<bool> {
+            #[cfg(unix)]
+            return Ok(self.matches_metadata(&file.metadata()?));
+            #[cfg(windows)]
+            return Ok(self
+                .metadata
+                .matches_after_read(cortana_platform::regular_file_info(&file)?));
+        };
+        if !matches()? {
             return Err(changed().into());
         }
-        let mut bytes = Vec::with_capacity(self.metadata.len() as usize);
+        let mut bytes = Vec::with_capacity(self.size() as usize);
         (&file).take(MAX_SEND_BYTES + 1).read_to_end(&mut bytes)?;
         self.check_path().map_err(|_| changed())?;
-        if bytes.len() as u64 != self.metadata.len() || !self.matches_metadata(&file.metadata()?) {
+        if bytes.len() as u64 != self.size() || !matches()? {
             return Err(changed().into());
         }
         Ok(OutboundMedia {
@@ -670,14 +696,23 @@ impl CheckedFile {
     }
 
     fn check_path(&self) -> Result<(), BoxError> {
-        if self.path.display.canonicalize()? != self.path.resolved
-            || !self.matches_metadata(&fs::symlink_metadata(&self.path.resolved)?)
-        {
-            return Err("File path or metadata changed".into());
+        if cortana_files::resolve(&self.path.display)? != self.path.resolved {
+            return Err("File path changed".into());
+        }
+        #[cfg(windows)]
+        let unchanged = {
+            let current = cortana_platform::inspect_regular(&self.path.resolved)?;
+            self.metadata.matches_after_read(current)
+        };
+        #[cfg(unix)]
+        let unchanged = self.matches_metadata(&fs::symlink_metadata(&self.path.resolved)?);
+        if !unchanged {
+            return Err("File metadata changed".into());
         }
         Ok(())
     }
 
+    #[cfg(unix)]
     fn matches_metadata(&self, current: &Metadata) -> bool {
         current.is_file()
             && current.dev() == self.metadata.dev()
@@ -748,6 +783,7 @@ impl Drop for Audit {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -857,6 +893,43 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn inspection_needs_no_data_access_and_checks_the_approved_version() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Temp::new();
+        let path = dir.0.join("report.txt");
+        let inspect = || CheckedFile::inspect(None, path.to_str().unwrap(), true).unwrap();
+        fs::write(&path, "first").unwrap();
+        // Deny data sharing. An attributes-only open still succeeds.
+        let exclusive = fs::File::options()
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(fs::File::open(&path).is_err());
+        let checked = inspect();
+        drop(exclusive);
+        assert_eq!(checked.read(None).unwrap().bytes, b"first");
+        let checked = inspect();
+        let other = dir.0.join("other");
+        fs::write(&other, "other").unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert!(checked.read(None).is_err());
+        let checked = inspect();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "third").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(checked.read(None).is_err());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_retargeted_symlink_or_replaced_file_invalidates_approval() {
         let dir = Temp::new();

@@ -164,6 +164,7 @@ impl ShellApproval {
         match self {
             Self::Ask => ApprovalMode::Ask,
             Self::Allow => ApprovalMode::Allow,
+            Self::Auto(_) if cfg!(windows) => ApprovalMode::Ask,
             Self::Auto(_) => ApprovalMode::Auto,
         }
     }
@@ -187,7 +188,14 @@ impl Config {
 
     /// Validate a candidate at the same path and with the same environment as startup.
     pub(super) fn parse_at(text: &str, path: &Path, telegram: bool) -> Result<Self, BoxError> {
-        Self::parse_with(text, path, telegram, &|name| env::var(name).ok())
+        Self::parse_with(text, path, telegram, &|name| {
+            #[cfg(windows)]
+            if name == "HOME" {
+                return LocalPaths::windows_home(&|key| env::var(key).ok())
+                    .and_then(|path| path.into_os_string().into_string().ok());
+            }
+            env::var(name).ok()
+        })
     }
 
     /// Parse config using the process environment, as at startup.
@@ -320,7 +328,13 @@ impl Config {
             file_rules: files.rules(home.as_deref())?,
             file_mode: files.approval,
             files_enabled: files.enabled != Some(false),
-            paths: LocalPaths::new(home.clone(), config_path, &data_dir)?,
+            paths: LocalPaths::new(
+                home.clone(),
+                config_path,
+                &data_dir,
+                #[cfg(windows)]
+                lookup,
+            )?,
         };
         let files = local_policy.files_enabled.then(|| FilesConfig {
             home,
@@ -824,6 +838,16 @@ struct ShellSettings {
     api_key: Option<String>,
 }
 
+/// Look up a shell variable using the child platform's key comparison.
+pub(super) fn shell_env<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a String> {
+    #[cfg(windows)]
+    return env
+        .iter()
+        .find_map(|(name, value)| name.eq_ignore_ascii_case(key).then_some(value));
+    #[cfg(unix)]
+    return env.get(key);
+}
+
 impl ShellSettings {
     fn resolve(
         self,
@@ -832,6 +856,28 @@ impl ShellSettings {
     ) -> Result<ShellSetup, BoxError> {
         const PASSTHROUGH: &[&str] = &[
             "PATH",
+            #[cfg(windows)]
+            "SystemRoot",
+            #[cfg(windows)]
+            "WINDIR",
+            #[cfg(windows)]
+            "PATHEXT",
+            #[cfg(windows)]
+            "ComSpec",
+            #[cfg(windows)]
+            "USERPROFILE",
+            #[cfg(windows)]
+            "APPDATA",
+            #[cfg(windows)]
+            "LOCALAPPDATA",
+            #[cfg(windows)]
+            "ProgramFiles",
+            #[cfg(windows)]
+            "ProgramData",
+            #[cfg(windows)]
+            "TEMP",
+            #[cfg(windows)]
+            "TMP",
             "HOME",
             "USER",
             "LOGNAME",
@@ -865,15 +911,26 @@ impl ShellSettings {
                 }
             }
         }
-        let mut env: BTreeMap<_, _> = PASSTHROUGH
-            .iter()
-            .filter_map(|&key| lookup(key).map(|value| (key.to_owned(), value)))
-            .collect();
-        env.insert("TERM".into(), "dumb".into());
+        let mut env = BTreeMap::<String, String>::new();
+        for &key in PASSTHROUGH {
+            #[cfg(windows)]
+            if shell_env(&env, key).is_some() {
+                continue;
+            }
+            if let Some(value) = lookup(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        let mut set = |key: String, value| {
+            #[cfg(windows)]
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
+            env.insert(key, value);
+        };
+        set("TERM".into(), "dumb".into());
         for (key, value) in self.env {
             let value = crate::expand::expand(&value, lookup)
                 .map_err(|error| format!("shell.env.{key}: {error}"))?;
-            env.insert(key, value);
+            set(key, value);
         }
         let judge = resolve_judge(
             "shell",

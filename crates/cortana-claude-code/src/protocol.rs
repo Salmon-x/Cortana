@@ -13,10 +13,15 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, Command},
+    process::{ChildStdin, Command},
     task::JoinSet,
     time,
 };
+
+#[cfg(windows)]
+use cortana_platform::JobChild as Child;
+#[cfg(unix)]
+use tokio::process::Child;
 
 use crate::{
     Activity, Approval, ClaudeCode, Permission, Question, Request, SessionInfo, WaitOutcome,
@@ -26,6 +31,14 @@ use crate::{
 
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_TAIL: usize = 4096;
+
+// JobObject::wait also waits for descendants, which can outlive the protocol.
+async fn wait_leader(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    return child.inner_mut().wait().await;
+    #[cfg(unix)]
+    return child.wait().await;
+}
 
 struct Turn {
     flight: Option<Arc<Flight>>,
@@ -168,31 +181,44 @@ impl ClaudeCode {
         } else {
             command.arg("--name").arg(&info.title);
         }
-        let mut child = command
+        command
             .args(&self.0.args)
             .current_dir(&info.cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                format!(
-                    "Could not start Claude Code ({}): {error}",
-                    self.0.command.display()
-                )
-            })?;
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        let mut command = cortana_platform::job(command);
+        let mut child = command.spawn().map_err(|error| {
+            format!(
+                "Could not start Claude Code ({}): {error}",
+                self.0.command.display()
+            )
+        })?;
         let mut stderr = JoinSet::new();
-        stderr.spawn(stderr_tail(child.stderr.take().expect("piped stderr")));
+        #[cfg(unix)]
+        let pipe = child.stderr.take();
+        #[cfg(windows)]
+        let pipe = child.stderr().take();
+        stderr.spawn(stderr_tail(pipe.expect("piped stderr")));
         // Exchanging messages owns stdin. Returning closes it before waiting for exit.
         let exchange = self.exchange(ctx, &mut turn, &prompt, &mut child).await;
-        let exit = match time::timeout(EXIT_GRACE, child.wait()).await {
+        let exit = match time::timeout(EXIT_GRACE, wait_leader(&mut child)).await {
             Ok(exit) => exit?,
             Err(_) => {
+                #[cfg(unix)]
                 child.kill().await?;
-                child.wait().await?
+                #[cfg(windows)]
+                child.start_kill()?;
+                wait_leader(&mut child).await?
             }
         };
+        #[cfg(windows)]
+        {
+            let _ = child.start_kill();
+            drop(child);
+        }
         let result = match exchange {
             Ok(Some(result)) => result,
             other => {
@@ -243,8 +269,12 @@ impl ClaudeCode {
         prompt: &str,
         child: &mut Child,
     ) -> Result<Option<ResultMessage>, BoxError> {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+        #[cfg(unix)]
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        #[cfg(windows)]
+        let (stdin, stdout) = (child.stdin().take(), child.stdout().take());
+        let mut stdin = stdin.expect("piped stdin");
+        let stdout = stdout.expect("piped stdout");
         let uuid = message_uuid();
         write_line(
             &mut stdin,
@@ -320,7 +350,7 @@ impl ClaudeCode {
                             let (mut guard, mut wait) =
                                 OwnerWaitGuard::pair(self, ctx, tool_id, tool, summary);
                             let response = tokio::select! {
-                                _ = child.wait() => return Ok(None),
+                                _ = wait_leader(child) => return Ok(None),
                                 response = self.permission(ctx, &turn.session.info, request, &mut wait) => response,
                             };
                             let outcome = if response["behavior"] == "allow" {

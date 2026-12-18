@@ -3,6 +3,11 @@ use cortana_provider_openai::OpenAiModel;
 use serde_json::json;
 
 const CONFIG_DIR: &str = "/tmp/cortana-config";
+const HOME: &str = if cfg!(windows) {
+    "C:/home/owner"
+} else {
+    "/home/owner"
+};
 const MINIMAL: &str = "[model]\nname = 'example-model'\n";
 const MODEL_WITH_ENDPOINT: &str = "
 [model]
@@ -119,7 +124,7 @@ fn browser_judge_prefers_openai_shell_then_topic_then_main_for_enabled_site_serv
             "{MODEL_WITH_ENDPOINT}echo_reasoning = true\n[model.extra]\nreasoning_effort = 'max'\n{shell}{topic}{mcp}"
         );
         let config = Config::parse_with(&text, Path::new("/tmp/fixture.toml"), false, &|key| {
-            (key == "HOME").then(|| "/home/owner".into())
+            (key == "HOME").then(|| HOME.into())
         })
         .unwrap();
         let fast = crate::browser_judge_config(&config).unwrap();
@@ -241,13 +246,13 @@ fn files_resolves_settings_and_supports_an_unset_home() {
             "data_dir = 'data'\n{MINIMAL}[files]\nenabled = true\napproval = '{setting}'\nmax_images = 0"
         );
         let config = Config::parse_with(&text, &path, false, &|name| {
-            (name == "HOME").then(|| "/home/owner".into())
+            (name == "HOME").then(|| HOME.into())
         })
         .unwrap();
         let files = config.files.unwrap();
         let data = Path::new(CONFIG_DIR).join("data");
         assert_eq!(config.local_policy.file_mode, approval);
-        assert_eq!(files.home.as_deref(), Some(Path::new("/home/owner")));
+        assert_eq!(files.home.as_deref(), Some(Path::new(HOME)));
         assert_eq!(files.max_images, 0);
         assert_eq!(files.images_dir, data.join("file-images"));
     }
@@ -410,7 +415,7 @@ fn claude_code_approval_is_independent_and_never_unconditional() {
             "{MODEL_WITH_ENDPOINT}echo_reasoning = true\n[model.extra]\nreasoning_effort='max'\n[claude_code]\n{settings}"
         );
         let config = Config::parse_with(&text, Path::new("/tmp/fixture.toml"), false, &|key| {
-            (key == "HOME").then(|| "/home/owner".into())
+            (key == "HOME").then(|| HOME.into())
         })
         .unwrap();
         assert_eq!(config.claude_code_approval, ClaudeCodeApproval::Auto);
@@ -865,12 +870,12 @@ fn shell_is_disabled_when_the_table_is_absent() {
 #[test]
 fn shell_defaults_to_zsh_auto_approval_and_the_environment_allow_list() {
     let lookup = |key: &str| match key {
-        "HOME" => Some("/home/owner".to_owned()),
+        "HOME" => Some(HOME.to_owned()),
         "LC_ALL" => None,
         _ => Some(format!("fixture-{key}")),
     };
     let shell = parse_shell("[shell]\n", &lookup).unwrap().shell.unwrap();
-    assert_eq!(shell.home, Path::new("/home/owner"));
+    assert_eq!(shell.home, Path::new(HOME));
     assert!(matches!(shell.approval, ShellApproval::Auto(None)));
     assert!(shell.rules.allow.is_empty());
     let mut expected = [
@@ -892,19 +897,76 @@ fn shell_defaults_to_zsh_auto_approval_and_the_environment_allow_list() {
         "HTTP_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
+        #[cfg(unix)]
         "https_proxy",
+        #[cfg(unix)]
         "http_proxy",
+        #[cfg(unix)]
         "all_proxy",
+        #[cfg(unix)]
         "no_proxy",
     ]
     .into_iter()
     .map(|key| (key.to_owned(), lookup(key).unwrap()))
     .collect::<BTreeMap<_, _>>();
+    #[cfg(windows)]
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "PATHEXT",
+        "ComSpec",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramData",
+        "TEMP",
+        "TMP",
+    ] {
+        expected.insert(key.into(), lookup(key).unwrap());
+    }
     expected.insert("TERM".into(), "dumb".into());
     assert_eq!(shell.env, expected);
     for key in ["OPENROUTER_APIKEY", "EDGE_EXTENSION_TOKEN", "EXAMPLE_TOKEN"] {
         assert!(lookup(key).is_some());
         assert!(!shell.env.contains_key(key));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_env_overrides_replace_case_variants_and_policy_sees_them() {
+    let lookup = |key: &str| match key {
+        "HOME" => Some(HOME.to_owned()),
+        "HTTP_PROXY" | "http_proxy" | "ComSpec" => Some(key.to_owned()),
+        _ => None,
+    };
+    let shell = parse_shell("[shell]", &lookup).unwrap().shell.unwrap();
+    assert_eq!(shell.env["HTTP_PROXY"], "HTTP_PROXY");
+    assert!(!shell.env.contains_key("http_proxy"));
+    let shell = parse_shell(
+        r#"
+[shell.env]
+http_proxy = "override"
+COMSPEC = "custom"
+home = 'C:\owner'
+term = "test"
+ripgrep_config_path = "config"
+"#,
+        &lookup,
+    )
+    .unwrap()
+    .shell
+    .unwrap();
+    assert_eq!(shell.env.len(), 5);
+    for (key, value) in [
+        ("HTTP_PROXY", "override"),
+        ("ComSpec", "custom"),
+        ("HOME", r"C:\owner"),
+        ("TERM", "test"),
+        ("RIPGREP_CONFIG_PATH", "config"),
+    ] {
+        assert_eq!(shell_env(&shell.env, key).unwrap(), value);
     }
 }
 
@@ -927,14 +989,14 @@ approval = "allow"
 allow = ["  df -h  ", "uptime"]
 env = { PATH = "/example/bin:${PATH}", TERM = "vt100", LANG = "${LANG:-en_US.UTF-8}", HOME = "/other/home", LITERAL = "$${HOME}" }
 "#, &|key| match key {
-        "HOME" => Some("/home/owner".into()),
+        "HOME" => Some(HOME.into()),
         "PATH" => Some("/usr/bin:/bin".into()),
         "LANG" => Some(String::new()),
         _ => None,
     }).unwrap().shell.unwrap();
     assert!(matches!(shell.approval, ShellApproval::Allow));
     assert_eq!(shell.rules.allow, ["  df -h  ", "uptime"]);
-    assert_eq!(shell.home, Path::new("/home/owner"));
+    assert_eq!(shell.home, Path::new(HOME));
     for (key, expected) in [
         ("PATH", "/example/bin:/usr/bin:/bin"),
         ("TERM", "vt100"),
@@ -954,7 +1016,7 @@ fn shell_environment_errors_name_the_field_without_echoing_values() {
 EXAMPLE = "literal-marker-${VALUE}-${MISSING}"
 "#,
         &|key| match key {
-            "HOME" => Some("/home/owner".into()),
+            "HOME" => Some(HOME.into()),
             "VALUE" => Some("expanded-marker".into()),
             _ => None,
         },
@@ -974,12 +1036,10 @@ fn shell_rejects_unknown_fields_invalid_approval_and_blank_allow_entries() {
         ("allow = [ 'true', '   ' ]", "shell.allow[1]"),
         ("ask = [' ']", "shell.ask[0]"),
     ] {
-        let error = parse_shell(&format!("[shell]\n{settings}"), &|_| {
-            Some("/home/owner".into())
-        })
-        .err()
-        .unwrap()
-        .to_string();
+        let error = parse_shell(&format!("[shell]\n{settings}"), &|_| Some(HOME.into()))
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains(diagnostic), "{error}");
     }
 }
@@ -989,7 +1049,7 @@ fn auto_shell_judge(settings: &str) -> Option<JudgeConfig> {
         &format!("{MODEL_WITH_ENDPOINT}[shell]\napproval = 'auto'\n{settings}"),
         &Path::new(CONFIG_DIR).join("config.toml"),
         false,
-        &|key| (key == "HOME").then(|| "/home/owner".into()),
+        &|key| (key == "HOME").then(|| HOME.into()),
     )
     .unwrap();
     let ShellApproval::Auto(judge) = config.shell.unwrap().approval else {
@@ -1091,7 +1151,7 @@ fn shell_judge_settings_apply_in_the_default_auto_mode_only() {
             &format!(
                 "[shell]\n{approval}\nprovider = 'typesafe'\nmodel = 'jev-fast'\nbase_url = 'http://localhost:9000/v1'\napi_key = 'judge-key'"
             ),
-            &|key| (key == "HOME").then(|| "/home/owner".into()),
+            &|key| (key == "HOME").then(|| HOME.into()),
         )
         .unwrap()
         .shell
@@ -1111,7 +1171,7 @@ fn shell_judge_settings_apply_in_the_default_auto_mode_only() {
 
 #[test]
 fn shell_validates_judge_settings_for_every_approval_mode() {
-    let lookup = |key: &str| (key == "HOME").then(|| "/home/owner".into());
+    let lookup = |key: &str| (key == "HOME").then(|| HOME.into());
     for approval in [
         "",
         "approval = 'ask'",
@@ -1153,7 +1213,7 @@ fn parse_mcp(text: &str) -> Result<Config, BoxError> {
     let lookup = |name: &str| match name {
         "GITHUB_TOKEN" => Some("ghp-secret-value".to_owned()),
         "HASS_TOKEN" => Some("hass-secret-value".to_owned()),
-        "HOME" => Some("/home/owner".to_owned()),
+        "HOME" => Some(HOME.to_owned()),
         _ => None,
     };
     Config::parse_with(
@@ -1241,7 +1301,7 @@ enabled = true
     assert_eq!(server.name.as_ref(), "github");
     let (command, args, env, cwd) = stdio(server);
     assert_eq!(command, Path::new("/opt/homebrew/bin/github-mcp-server"));
-    assert_eq!(args, ["stdio", "--home=/home/owner"]);
+    assert_eq!(args, ["stdio", &format!("--home={HOME}")]);
     assert_eq!(
         env,
         &BTreeMap::from([
@@ -1252,7 +1312,7 @@ enabled = true
             ("LITERAL".to_owned(), "$5".to_owned()),
         ])
     );
-    assert_eq!(cwd, Some(Path::new("/home/owner/work")));
+    assert_eq!(cwd, Some(Path::new(HOME).join("work").as_path()));
     assert_eq!(server.description.as_deref(), Some("主人的 GitHub 仓库"));
     assert_eq!(
         server.filter,
@@ -1480,7 +1540,7 @@ redirect_uri = "${HOME}/callback"
     let (url, headers, auth) = http(&servers[0]);
     assert_eq!(url, "http://homeassistant.local:8123/api/mcp");
     assert_eq!(headers["Authorization"], "Bearer hass-secret-value");
-    assert_eq!(headers["X-Plain"], "/home/owner");
+    assert_eq!(headers["X-Plain"], HOME);
     assert_eq!(auth, &HttpAuth::None);
     assert_eq!(
         http(&servers[1]),
@@ -1497,7 +1557,7 @@ redirect_uri = "${HOME}/callback"
         http(&servers[2]).2,
         &HttpAuth::OAuth {
             client_id: Some("${not-expanded}".to_owned()),
-            redirect_uri: Some("/home/owner/callback".to_owned()),
+            redirect_uri: Some(format!("{HOME}/callback")),
         }
     );
     let debug = format!("{:?}", servers[0].transport);
@@ -1704,9 +1764,9 @@ fn file_rules_are_validated_even_when_file_tools_are_disabled() {
             assert!(parse_error(&text, false).contains(&format!("files.{field}[0]")));
         }
     }
-    let text = format!("{MINIMAL}[files]\nallow = ['~/work/**']\nask = ['/tmp/fixture']");
+    let text = format!("{MINIMAL}[files]\nallow = ['~/work/**']\nask = ['~/fixture']");
     let config = Config::parse_with(&text, Path::new("/tmp/test.toml"), false, &|key| {
-        (key == "HOME").then(|| "/home/owner".into())
+        (key == "HOME").then(|| HOME.into())
     })
     .unwrap();
     assert_eq!(config.local_policy.file_rules.allow.len(), 1);
@@ -1717,7 +1777,7 @@ fn file_rules_are_validated_even_when_file_tools_are_disabled() {
 fn configured_typesafe_shell_builds_a_single_stage_judge() {
     let config = parse_shell(
         "[shell]\nprovider = 'typesafe'\nmodel = 'jev-fixture'",
-        &|key| (key == "HOME").then(|| "/home/owner".into()),
+        &|key| (key == "HOME").then(|| HOME.into()),
     )
     .unwrap();
     let main: std::sync::Arc<dyn cortana_core::Model> =
@@ -1752,12 +1812,12 @@ fn lark_command_defaults_timezones_and_expansion_match_the_host() {
     assert_eq!(
         setup.config,
         LarkConfig {
-            data_dir: Path::new(CONFIG_DIR).join("lark"),
+            data_dir: std::path::absolute(Path::new(CONFIG_DIR).join("lark")).unwrap(),
             ..defaults
         }
     );
     let lookup = |key: &str| match key {
-        "HOME" => Some("/fixture/home".into()),
+        "HOME" => Some(HOME.into()),
         "LARK_BIN" => Some("lark-tools".into()),
         _ => None,
     };
@@ -1776,11 +1836,11 @@ fn lark_command_defaults_timezones_and_expansion_match_the_host() {
     assert_eq!(lark.command, "~/${LARK_BIN}/lark-cli");
     assert_eq!(
         lark.config.command,
-        Path::new("/fixture/home/lark-tools/lark-cli")
+        Path::new(HOME).join("lark-tools/lark-cli")
     );
     assert_eq!(
         lark.config.data_dir,
-        Path::new(CONFIG_DIR).join("data/lark")
+        std::path::absolute(Path::new(CONFIG_DIR).join("data/lark")).unwrap()
     );
     assert_eq!(lark.config.timezone_offset_secs, -12600);
     assert_eq!(lark.config.min_confidence, 0.95);

@@ -2,9 +2,8 @@
 //! The host's live channel settings stay on the verified channel_update path.
 
 use std::{
-    fs::{self, DirBuilder},
+    fs,
     io::{self, Read},
-    os::unix::fs::DirBuilderExt,
     path::Path,
 };
 
@@ -78,11 +77,7 @@ fn handle(path: &Path, request: Request) -> Result<Json, Error> {
     if expected == MISSING
         && let Some(parent) = path.parent()
     {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|_| Error::io())?;
+        cortana_platform::private_dir(parent).map_err(|_| Error::io())?;
     }
     // Follow a symlink to a real file, never replace the link or a dangling target.
     let target = if expected == MISSING {

@@ -3,27 +3,29 @@
   "version": "0.1.0",
   "private": true,
   "productName": "Cortana",
-  "description": "Cortana 的 macOS 桌面应用",
+  "description": "Cortana 的 Windows 和 macOS 桌面应用",
   "author": "Cortana contributors",
   "type": "module",
   "main": "dist/main.js",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.main.json --noEmit",
+    "pretest": "node scripts/build-win-job.mjs",
     "test": "vitest run",
     "build": "tsc -p tsconfig.main.json && node scripts/build-glass.mjs && vite build",
     "e2e": "npm run build && playwright test desktop.spec.ts",
-    "test:real": "tsc -p tsconfig.main.json && node --test e2e/real-backend.node.mjs",
+    "test:real": "node scripts/build-win-job.mjs && tsc -p tsconfig.main.json && node --test e2e/real-backend.node.mjs",
     "e2e:real": "npm run build && playwright test real-backend.spec.ts --grep-invert @package",
     "e2e:package": "playwright test real-backend.spec.ts --grep @package",
     "start": "node scripts/launch.mjs",
     "setup-signing": "node scripts/setup-signing.mjs",
+    "package:win": "npm run build && node scripts/package-windows.mjs",
     "package": "node scripts/package.mjs"
   },
   "build": {
     "appId": "dev.abersheeran.cortana",
     "productName": "Cortana",
     "electronDist": "node_modules/electron/dist",
-    "asarUnpack": ["dist/main/glass.node"],
+    "asarUnpack": ["dist/main/glass.node", "dist/main/win-job.node"],
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -32,13 +34,18 @@
       "dist/**/*",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "${env.CORTANA_PACKAGE_BIN}",
-        "to": "bin/cortana"
-      }
-    ],
+    "win": {
+      "target": ["dir"],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": true
+    },
     "mac": {
+      "extraResources": [
+        {
+          "from": "${env.CORTANA_PACKAGE_BIN}",
+          "to": "bin/cortana"
+        }
+      ],
       "target": [
         "dir"
       ],

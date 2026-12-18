@@ -671,7 +671,7 @@ it('adds Finder files without pasting filenames and sends a slash caption as a n
   expect(bridge.request).not.toHaveBeenCalledWith('stop');
   expect(container.querySelector('.composer-attachments')).toBeNull();
   const live = container.querySelector<HTMLButtonElement>('.owner-attachments button')!;
-  expect(live.getAttribute('aria-label')).toBe('在访达中显示 budget.txt');
+  expect(live.getAttribute('aria-label')).toBe(process.platform === 'win32' ? '在文件夹中显示 budget.txt' : '在访达中显示 budget.txt');
   await act(async () => live.click());
   expect(bridge.revealAttachment).toHaveBeenCalledWith(info.path);
 });

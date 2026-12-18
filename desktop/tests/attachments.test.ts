@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { link, mkdtemp, mkdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -16,7 +16,7 @@ it('inspects only regular files and generates thumbnails for supported raster im
     const shortcut = join(root, 'shortcut');
     const missing = join(root, 'missing');
     await Promise.all([writeFile(image, png), writeFile(large, png), writeFile(misnamed, 'text'), mkdir(dir)]);
-    await Promise.all([truncate(large, maxImageBytes + 1), symlink(image, shortcut)]);
+    await Promise.all([truncate(large, maxImageBytes + 1), process.platform === 'win32' ? link(image, shortcut) : symlink(image, shortcut)]);
     const thumbnail = vi.fn(async (_bytes: Buffer, _path: string) => 'data:image/png;base64,fixture');
     const { files, errors } = await inspectFiles([image, dir, misnamed, large, shortcut, missing, 'relative'], thumbnail);
     expect(files.map(({ name, is_image }) => [name, is_image])).toEqual([

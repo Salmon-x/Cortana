@@ -1,7 +1,8 @@
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
-    os::unix::fs::symlink,
     path::PathBuf,
 };
 
@@ -425,6 +426,7 @@ async fn foreground_workspace_archive_and_transcripts_then_update_and_retrieve_a
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("outside.md"), "outside-sentinel").unwrap();
+    #[cfg(unix)]
     symlink(&other, root.join("escape")).unwrap();
     fs::write(
         f.notes.join("owner.md"),
@@ -685,7 +687,11 @@ fn roots_are_literal_preapproved_and_never_expanded_from_stored_text() {
             ".cortana/config.toml",
             ".cortana/mcp-credentials.json",
             ".cortana/note",
-            "/etc/hosts",
+            if cfg!(windows) {
+                "Documents/PowerShell/profile.ps1"
+            } else {
+                "/etc/hosts"
+            },
         ] {
             let protected = home.join(path);
             assert!(policy.learn_read(&protected, &project).is_err(), "{path}");
@@ -1023,6 +1029,7 @@ async fn blind_judge_accepts_one_optional_json_fence_and_no_extra_content() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn exclusions_start_below_the_bound_root_and_file_citations_accept_its_alias() {
     let f = Fixture::new();

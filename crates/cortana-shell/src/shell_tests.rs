@@ -1,6 +1,5 @@
 use std::{
     fs,
-    process::Stdio,
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
@@ -8,7 +7,11 @@ use std::{
 };
 
 use cortana_core::{EntryKind, InMemoryTapeStore, RunContext, ToolCall};
-use tokio::{io::AsyncWriteExt, process::Command, time};
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
+use tokio::process::Command;
+use tokio::{io::AsyncWriteExt, time};
 
 use super::*;
 use crate::capture::{Capture, PIPE_OPEN, Reader};
@@ -24,7 +27,13 @@ impl Temp {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        #[cfg(unix)]
+        let path = path.canonicalize().unwrap();
+        #[cfg(windows)]
+        let path = cortana_platform::strip_verbatim_disk(
+            &cortana_platform::resolve_local_dir_no_network(&path).unwrap(),
+        );
+        Self(path)
     }
 
     fn config(&self) -> ShellConfig {
@@ -35,6 +44,7 @@ impl Temp {
         }
     }
 
+    #[cfg(unix)]
     fn pids(&self) -> Option<[u32; 2]> {
         let text = fs::read_to_string(self.0.join("pids")).ok()?;
         let (shell, child) = text.strip_suffix('\n')?.split_once(' ')?;
@@ -44,7 +54,12 @@ impl Temp {
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        // Preserve the original test failure if a cancelled child is still shutting down.
+        if let Err(error) = fs::remove_dir_all(&self.0)
+            && !std::thread::panicking()
+        {
+            panic!("test directory cleanup failed: {error}");
+        }
     }
 }
 
@@ -97,6 +112,14 @@ async fn invoke(tool: &dyn Tool, ctx: &ToolContext) -> Result<String, ToolError>
     tool.call(ctx, ctx.call.arguments.clone()).await
 }
 
+fn native(unix: &str, windows: &str) -> String {
+    if cfg!(windows) {
+        windows.to_owned()
+    } else {
+        unix.to_owned()
+    }
+}
+
 async fn shell(dir: &Temp, command: &str) -> String {
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
     invoke(&*tool, &context(json!({"command": command})))
@@ -116,8 +139,10 @@ async fn event(ctx: &ToolContext) -> Value {
     data.clone()
 }
 
+#[cfg(unix)]
 const BACKGROUND: &str = "unsetopt bg_nice; /bin/sleep 30 & printf '%s %s\\n' \"$$\" \"$!\" > pids";
 
+#[cfg(unix)]
 async fn exists(pid: u32) -> bool {
     assert!(pid > 1, "expected a test-owned process PID");
     Command::new("/bin/kill")
@@ -132,6 +157,7 @@ async fn exists(pid: u32) -> bool {
         .success()
 }
 
+#[cfg(unix)]
 async fn wait_for_exit([shell, child]: [u32; 2]) {
     time::timeout(Duration::from_secs(5), async {
         loop {
@@ -149,7 +175,9 @@ async fn wait_for_exit([shell, child]: [u32; 2]) {
 async fn approved_command_returns_stdout_and_records_its_audit() {
     let dir = Temp::new();
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
-    let ctx = context(json!({"command": "printf 'hello'; printf 'note' >&2"}));
+    let ctx = context(
+        json!({"command": native("printf 'hello'; printf 'note' >&2","[Console]::Write('hello'); [Console]::Error.Write('note')")}),
+    );
     assert_eq!(
         invoke(&*tool, &ctx).await.unwrap(),
         "exit code: 0\nstdout:\nhello\nstderr:\nnote"
@@ -174,6 +202,12 @@ async fn approved_command_returns_stdout_and_records_its_audit() {
 #[test]
 fn the_description_names_the_configured_shell_and_explains_code_mode() {
     let dir = Temp::new();
+    #[cfg(windows)]
+    let check_description = |description: &str| {
+        assert!(description.contains("PowerShell 5.1"));
+        assert!(description.contains("Background processes end with the command"));
+    };
+    #[cfg(unix)]
     let check_description = |description: &str| {
         for clause in [
             "Run a command on the owner's Mac with `/bin/zsh -f -c`",
@@ -204,11 +238,19 @@ fn the_description_names_the_configured_shell_and_explains_code_mode() {
 async fn nonzero_exit_is_a_normal_result() {
     let dir = Temp::new();
     assert_eq!(
-        shell(&dir, "printf 'failed' >&2; exit 7").await,
+        shell(
+            &dir,
+            &native(
+                "printf 'failed' >&2; exit 7",
+                "[Console]::Error.Write('failed'); exit 7"
+            )
+        )
+        .await,
         "exit code: 7\nstderr:\nfailed"
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn signal_exit_reports_the_signal_number() {
     let dir = Temp::new();
@@ -218,6 +260,7 @@ async fn signal_exit_reports_the_signal_number() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_timeout_kills_the_group_and_returns_partial_output() {
     let dir = Temp::new();
@@ -242,6 +285,7 @@ async fn a_timeout_kills_the_group_and_returns_partial_output() {
     assert_eq!(data["stderr_bytes"], 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn finishing_a_command_terminates_its_background_processes() {
     let dir = Temp::new();
@@ -250,6 +294,7 @@ async fn finishing_a_command_terminates_its_background_processes() {
     assert_eq!(result, "exit code: 0\n(no output)");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dropping_the_tool_future_kills_the_group() {
     let dir = Temp::new();
@@ -282,10 +327,10 @@ async fn dropping_the_tool_future_kills_the_group() {
 async fn both_pipes_keep_their_own_head_and_tail_and_count_omissions() {
     let dir = Temp::new();
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
-    let ctx = context(json!({"command": r#"
+    let ctx = context(json!({"command": native(r#"
         printf 'BEGIN'; /usr/bin/awk 'BEGIN { for (i=0; i<100000; i++) printf "x" }'; printf 'END'
         { printf 'FIRST'; /usr/bin/awk 'BEGIN { for (i=0; i<100000; i++) printf "y" }'; printf 'LAST'; } >&2
-    "#, "timeout_seconds": 5}));
+    "#, "[Console]::Write('BEGIN'+('x'*100000)+'END'); [Console]::Error.Write('FIRST'+('y'*100000)+'LAST')"), "timeout_seconds": 5}));
     let result = invoke(&*tool, &ctx).await.unwrap();
     assert_eq!(
         result,
@@ -320,7 +365,14 @@ async fn a_reader_stops_waiting_for_an_open_pipe_and_keeps_its_capture() {
 async fn invalid_utf8_is_replaced() {
     let dir = Temp::new();
     assert_eq!(
-        shell(&dir, "printf '\\377ok'").await,
+        shell(
+            &dir,
+            &native(
+                "printf '\\377ok'",
+                "[Console]::OpenStandardOutput().Write([byte[]](255,111,107),0,3)"
+            )
+        )
+        .await,
         "exit code: 0\nstdout:\n�ok"
     );
 }
@@ -344,17 +396,33 @@ fn a_utf8_character_can_cross_the_head_boundary_without_truncation() {
 async fn nul_bytes_make_the_stream_binary() {
     let dir = Temp::new();
     assert_eq!(
-        shell(&dir, "printf 'a\\000b'").await,
+        shell(
+            &dir,
+            &native("printf 'a\\000b'", "[Console]::Write(('a'+[char]0+'b'))")
+        )
+        .await,
         "exit code: 0\nstdout:\n[binary output, 3 bytes]"
+    );
+}
+
+fn assert_cwd(result: String, expected: &std::path::Path) {
+    // Get-Location expands short Windows paths such as RUNNER~1.
+    let actual = result
+        .strip_prefix("exit code: 0\nstdout:\n")
+        .and_then(|line| line.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("{result}"));
+    assert_eq!(
+        std::path::Path::new(actual).canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
     );
 }
 
 #[tokio::test]
 async fn the_configured_home_is_the_default_working_directory() {
     let dir = Temp::new();
-    assert_eq!(
-        shell(&dir, "pwd -P").await,
-        format!("exit code: 0\nstdout:\n{}\n", dir.0.display())
+    assert_cwd(
+        shell(&dir, &native("pwd -P", "(Get-Location).Path")).await,
+        &dir.0,
     );
 }
 
@@ -364,11 +432,8 @@ async fn an_explicit_absolute_working_directory_is_used() {
     let cwd = dir.0.join("sub directory");
     fs::create_dir(&cwd).unwrap();
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
-    let ctx = context(json!({"command": "pwd -P", "cwd": cwd}));
-    assert_eq!(
-        invoke(&*tool, &ctx).await.unwrap(),
-        format!("exit code: 0\nstdout:\n{}\n", cwd.display())
-    );
+    let ctx = context(json!({"command": native("pwd -P","(Get-Location).Path"), "cwd": cwd}));
+    assert_cwd(invoke(&*tool, &ctx).await.unwrap(), &cwd);
 }
 
 #[tokio::test]
@@ -409,13 +474,16 @@ async fn a_working_directory_must_exist_and_be_a_directory() {
 async fn stdin_is_empty() {
     let dir = Temp::new();
     let tool = Shell::new(dir.config(), Arc::new(Owner::default())).tool();
-    let ctx = context(json!({"command": "/bin/cat", "timeout_seconds": 1}));
+    let ctx = context(
+        json!({"command": native("/bin/cat","[Console]::Write([Console]::In.ReadToEnd())"), "timeout_seconds": 5}),
+    );
     assert_eq!(
         invoke(&*tool, &ctx).await.unwrap(),
         "exit code: 0\n(no output)"
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_shell_gets_only_the_configured_environment() {
     let dir = Temp::new();
@@ -510,8 +578,9 @@ fn deferred_shell(
 async fn deferred_shell_returns_pending_deduplicates_and_runs_the_snapshot_once() {
     let dir = Temp::new();
     let (tool, answer, received) = deferred_shell(&dir);
-    let mut ctx =
-        context(json!({"command":"printf snapshot >> marker", "cwd": dir.0, "timeout_seconds": 5}));
+    let mut ctx = context(
+        json!({"command":native("printf snapshot >> marker","[IO.File]::AppendAllText((Join-Path $PWD 'marker'),'snapshot')"), "cwd": dir.0, "timeout_seconds": 5}),
+    );
     let pending = time::timeout(Duration::from_secs(2), invoke(&*tool, &ctx))
         .await
         .unwrap()
@@ -631,4 +700,97 @@ async fn a_start_failure_records_its_error_without_the_command() {
         event(&ctx).await,
         json!({"call_id": "test-call", "basis": "owner", "error": error})
     );
+}
+
+#[cfg(windows)]
+#[path = "../../cortana-platform/tests/fixtures/junction.rs"]
+mod fixture;
+#[cfg(windows)]
+use fixture::junction;
+
+#[cfg(windows)]
+#[tokio::test]
+async fn only_verified_local_directories_reach_the_approver() {
+    let dir = Temp::new();
+    let owner = Arc::new(Owner {
+        denial: Some("fixture".into()),
+        ..Default::default()
+    });
+    let tool = Shell::new(dir.config(), owner.clone()).tool();
+    let remote = junction(&dir.0, "remote", r"\??\UNC\127.0.0.1\nonexistent");
+    for cwd in [
+        PathBuf::from(r"\\invalid.invalid\share"),
+        r"\\?\UNC\invalid.invalid\share".into(),
+        r"\\.\C:\Windows".into(),
+        "C:\\nul\0path".into(),
+        "C:relative".into(),
+        remote.clone(),
+        remote.join("nested"),
+    ] {
+        let ctx = context(json!({"command":"Get-Date","cwd":cwd}));
+        assert!(invoke(&*tool, &ctx).await.is_err());
+        assert!(owner.seen.lock().unwrap().is_empty(), "{cwd:?}");
+    }
+    let target = dir.0.join("target");
+    fs::create_dir(&target).unwrap();
+    let local = junction(&dir.0, "local", &format!(r"\??\{}", target.display()));
+    for cwd in [target.clone(), local] {
+        assert_eq!(
+            cortana_platform::resolve_local_dir_no_network(&cwd).unwrap(),
+            target.canonicalize().unwrap()
+        );
+        let ctx = context(json!({"command":"Get-Date","cwd":cwd}));
+        assert!(invoke(&*tool, &ctx).await.is_err());
+    }
+    assert_eq!(owner.seen.lock().unwrap().len(), 2);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn approval_and_powershell_use_the_same_resolved_directory() {
+    let dir = Temp::new();
+    let target = dir.0.join(r"nested\target");
+    let sibling = dir.0.join("sibling");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    let link = junction(&dir.0, "link", &format!(r"\??\{}", target.display()));
+    let owner = Arc::new(Owner::default());
+    let tool = Shell::new(dir.config(), owner.clone()).tool();
+    for (cwd, expected) in [(link.clone(), target), (link.join(r"..\sibling"), sibling)] {
+        let ctx = context(json!({"command":"(Get-Location).Path","cwd":cwd}));
+        let result = invoke(&*tool, &ctx).await.unwrap();
+        assert_eq!(owner.seen.lock().unwrap().pop().unwrap().1, expected);
+        assert_eq!(
+            result,
+            format!("exit code: 0\nstdout:\n{}\n", expected.display())
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn deferred_shell_rejects_a_replaced_directory() {
+    let dir = Temp::new();
+    let cwd = dir.0.join("cwd");
+    let other = dir.0.join("other");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(&other).unwrap();
+    let (tool, answer, received) = deferred_shell(&dir);
+    let ctx = context(json!({"command":"Set-Content marker ran", "cwd":cwd}));
+    assert!(
+        invoke(&*tool, &ctx)
+            .await
+            .unwrap()
+            .contains("Approval pending")
+    );
+    fs::remove_dir(&cwd).unwrap();
+    junction(&dir.0, "cwd", &format!(r"\??\{}", other.display()));
+    answer.send(Decision::Allow).unwrap();
+    let result = received.await.unwrap();
+    assert!(result.approved && result.is_error);
+    assert_eq!(
+        result.output,
+        "The working directory changed before execution. Request it again."
+    );
+    assert!(!other.join("marker").exists());
 }

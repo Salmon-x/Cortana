@@ -1,6 +1,7 @@
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::{
     ffi::OsString,
-    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -158,6 +159,12 @@ async fn hidden_invalid_or_overlong_paths_are_denied_instead_of_prompting() {
         .unwrap();
         assert!(matches!(result, Authorization::Deny(Some(reason)) if reason.contains("verbatim")));
     }
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        PathBuf::from(OsString::from_wide(&[0xd800]))
+    };
+    #[cfg(unix)]
     let invalid = PathBuf::from(OsString::from_vec(b"/\xff".to_vec()));
     let long = "/".to_owned() + &"a".repeat(BODY_LIMIT);
     let escaped = "/".to_owned() + &"&".repeat(700);

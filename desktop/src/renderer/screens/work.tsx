@@ -1,8 +1,9 @@
+import { revealLabel } from '../platform';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Task } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, Confirm, CopyButton, Empty, ErrorLine, Fields, HeaderActions, Icon, Markdown, useResource, type Notify } from '../components';
-import { dateTime, errorText, originLabel, relativeTime, repeatInterval, shellQuote } from '../format';
+import { claudeResumeCommand, dateTime, errorText, originLabel, relativeTime, repeatInterval } from '../format';
 import type { TasksState } from '../tasks';
 import { TaskTraceLoader, TurnProgress } from './progress';
 
@@ -241,9 +242,9 @@ export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; a
       </dl>}
       <div className="actions">
         <CopyButton label="复制会话 ID" text={session.id} />
-        <CopyButton label="复制继续命令" text={`cd ${shellQuote(session.cwd)} && claude --resume ${shellQuote(session.id)}`} />
+        <CopyButton label="复制继续命令" text={claudeResumeCommand(session.cwd, session.id)} />
         <button className="button quiet" onClick={() => void api.reveal({ kind: 'session', id: session.id })
-          .catch((reason) => notify(errorText(reason), true))}><Icon name="folder" /> 在访达中显示</button>
+          .catch((reason) => notify(errorText(reason), true))}><Icon name="folder" /> {revealLabel}</button>
       </div>
     </details>)}
     {limit < sessions.length && <button type="button" className="button more-rows" onClick={() => setLimit(limit + pageSize)}>

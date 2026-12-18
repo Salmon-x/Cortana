@@ -9,6 +9,7 @@ use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use cortana_core::BoxError;
 use percent_encoding::percent_decode_str;
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -39,11 +40,24 @@ impl Source {
         if source.contains('\0') {
             return Err("来源不能包含 NUL 字符".into());
         }
-        let local = if let Some(relative) = source.strip_prefix("~/") {
+        let local = if let Some(suffix) = source.strip_prefix('~') {
+            let relative = suffix
+                .strip_prefix(std::path::is_separator)
+                .or_else(|| suffix.is_empty().then_some(""))
+                .ok_or("Expected ~ or a path below ~/")?;
+            if relative.starts_with(['/', '\\'])
+                || Path::new(relative).is_absolute()
+                || matches!(
+                    Path::new(relative).components().next(),
+                    Some(std::path::Component::Prefix(_))
+                )
+            {
+                return Err("Expected a relative path after ~/".into());
+            }
             let home = home
                 .filter(|path| path.is_absolute())
                 .ok_or("找不到主目录，无法展开 ~/")?;
-            Some(home.join(relative.trim_start_matches('/')))
+            Some(home.join(relative))
         } else {
             let path = Path::new(source);
             path.is_absolute().then(|| path.to_path_buf())
@@ -228,7 +242,6 @@ async fn run_git(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .kill_on_drop(true);
     // Repository discovery and storage must stay in the fresh checkout, even when
     // Cortana was launched from a Git hook or an alternate worktree.
@@ -241,19 +254,35 @@ async fn run_git(
     ] {
         command.env_remove(key);
     }
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    let mut command = cortana_platform::job(command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("无法启动 git {operation}：{error}"))?;
+    #[cfg(unix)]
     let _group = ProcessGroup(
         child
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw),
     );
+    #[cfg(windows)]
+    let (stdout, stderr) = (
+        child.stdout().take().expect("piped stdout"),
+        child.stderr().take().expect("piped stderr"),
+    );
+    #[cfg(unix)]
     let stdout = child.stdout.take().expect("piped stdout");
+    #[cfg(unix)]
     let stderr = child.stderr.take().expect("piped stderr");
     let (status, stdout, stderr) = time::timeout_at(deadline, async {
-        tokio::try_join!(child.wait(), drain(stdout), drain(stderr))
+        #[cfg(unix)]
+        let wait = child.wait();
+        #[cfg(windows)]
+        let wait = cortana_platform::wait_job_leader(child);
+        tokio::try_join!(wait, drain(stdout), drain(stderr))
     })
     .await
     .map_err(|_| format!("git {operation} 超过安装的 300 秒时限"))?
@@ -264,8 +293,10 @@ async fn run_git(
     Ok(stdout)
 }
 
+#[cfg(unix)]
 struct ProcessGroup(Option<Pid>);
 
+#[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Some(group) = self.0 {
@@ -293,4 +324,30 @@ async fn drain(mut pipe: impl AsyncRead + Unpin) -> io::Result<String> {
         text.push('…');
     }
     Ok(text)
+}
+
+#[test]
+fn home_expansion_never_replaces_the_base() {
+    let home = std::env::temp_dir();
+    let parse = |raw: &str| match Source::parse(raw, None, Some(&home)) {
+        Ok(Source::Local(path)) => Some(path),
+        _ => None,
+    };
+    assert_eq!(parse("~"), Some(home.clone()));
+    assert_eq!(parse("~/notes"), Some(home.join("notes")));
+    for bad in ["~//etc/passwd", r"~/\Windows"] {
+        assert!(parse(bad).is_none(), "{bad}");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(parse(r"~\notes"), Some(home.join("notes")));
+        for bad in [
+            r"~\\Windows\System32",
+            r"~\D:\secret.txt",
+            r"~/D:\secret.txt",
+            r"~\C:foo",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+    }
 }

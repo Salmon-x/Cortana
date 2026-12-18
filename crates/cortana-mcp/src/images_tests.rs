@@ -1,12 +1,12 @@
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{
-    fs::{self, File},
-    os::unix::fs::{PermissionsExt, symlink},
+    fs,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -19,10 +19,19 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{DecodeError, EVENT, MAX_AGE, MAX_FILES, MAX_IMAGE_BYTES, decode};
+use super::{DecodeError, EVENT, MAX_IMAGE_BYTES, decode};
+#[cfg(unix)]
+use super::{MAX_AGE, MAX_FILES};
+#[cfg(unix)]
+use crate::McpConfig;
 use crate::{
-    Mcp, McpConfig, ServerConfig,
+    Mcp, ServerConfig,
     testing::{FakeConnector, Harness, server},
+};
+#[cfg(unix)]
+use std::{
+    fs::File,
+    time::{Duration, SystemTime},
 };
 
 // One-pixel images.
@@ -147,6 +156,7 @@ fn saved_file(dir: &Path, record: &Value, mime: &str, ext: &str, data: &str) {
     );
     let path = dir.join(file);
     assert_eq!(fs::read(&path).unwrap(), bytes);
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -201,6 +211,7 @@ async fn keeps_recent_images_from_gateway_mounted_and_always_loaded_calls() {
     assert_eq!(pinned_text.matches("sha256 ").count(), 2);
 
     let dir = harness.dir.path("mcp-images");
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
         0o700
@@ -389,6 +400,7 @@ async fn a_fresh_gateway_hydrates_only_events_after_the_last_anchor() {
     assert_eq!(connector.connects(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn missing_oversized_and_unsafe_files_leave_room_for_readable_images() {
     let harness = Harness::with_config(
@@ -449,6 +461,7 @@ async fn missing_oversized_and_unsafe_files_leave_room_for_readable_images() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn saving_prunes_old_and_excess_regular_files() {
     let harness = harness(

@@ -1,7 +1,8 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs::{self, File, Permissions},
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -18,10 +19,7 @@ pub(super) fn open_regular(path: &Path) -> io::Result<(File, fs::Metadata)> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(non_regular());
     }
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)?;
+    let file = cortana_platform::read_regular(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(non_regular());
@@ -29,7 +27,12 @@ pub(super) fn open_regular(path: &Path) -> io::Result<(File, fs::Metadata)> {
     Ok((file, metadata))
 }
 
-pub(super) fn replace(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+pub(super) fn replace(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<Permissions>,
+    private: bool,
+) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
@@ -40,12 +43,18 @@ pub(super) fn replace(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Resul
         if temp == path {
             continue;
         }
-        let mut options = File::options();
-        options.write(true).create_new(true);
-        if mode.is_some() {
-            options.mode(0o600);
-        }
-        match options.open(&temp) {
+        let opened = if private {
+            cortana_platform::create_private(&temp)
+        } else if mode.is_some() {
+            #[cfg(windows)]
+            let result = cortana_platform::create_document_temp(&temp);
+            #[cfg(unix)]
+            let result = cortana_platform::create_private(&temp);
+            result
+        } else {
+            File::options().write(true).create_new(true).open(&temp)
+        };
+        match opened {
             Ok(file) => break (temp, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -53,11 +62,20 @@ pub(super) fn replace(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Resul
     };
     let result = (|| {
         file.write_all(bytes)?;
-        if let Some(mode) = mode {
-            file.set_permissions(Permissions::from_mode(mode))?;
+        if let Some(mode) = &mode {
+            #[cfg(unix)]
+            file.set_permissions(Permissions::from_mode(mode.mode() & 0o7777))?;
+            #[cfg(windows)]
+            if mode.readonly() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
         }
         file.sync_all()?;
         drop(file);
+        #[cfg(windows)]
+        if mode.is_some() && !private {
+            return cortana_platform::replace_document(&temp, path);
+        }
         fs::rename(&temp, path)
     })();
     if result.is_err() {
@@ -68,9 +86,7 @@ pub(super) fn replace(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Resul
 
 pub(super) fn write(display: &Path, path: &Path, content: &str) -> Result<Output, ToolError> {
     let (operation, mode) = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            ("Overwrote", Some(metadata.permissions().mode() & 0o7777))
-        }
+        Ok(metadata) if metadata.is_file() => ("Overwrote", Some(metadata.permissions())),
         Ok(_) => return Err(non_regular().into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let parent = path.parent().ok_or("Expected a file path.")?;
@@ -79,7 +95,7 @@ pub(super) fn write(display: &Path, path: &Path, content: &str) -> Result<Output
         }
         Err(error) => return Err(error.into()),
     };
-    replace(path, content.as_bytes(), mode)?;
+    replace(path, content.as_bytes(), mode, false)?;
     let bytes = content.len();
     let lines = content.lines().count();
     Ok(Output::new(
@@ -146,11 +162,7 @@ pub(super) fn edit(
 ) -> Result<Output, ToolError> {
     let (text, metadata) = read_text(path)?;
     let (edited, replacements) = replacement(&text, old, new, replace_all)?;
-    replace(
-        path,
-        edited.as_bytes(),
-        Some(metadata.permissions().mode() & 0o7777),
-    )?;
+    replace(path, edited.as_bytes(), Some(metadata.permissions()), false)?;
     let bytes = edited.len();
     let lines = edited.lines().count();
     Ok(Output::new(

@@ -1,10 +1,10 @@
 use std::{
     fs,
-    os::unix::fs::symlink,
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[cfg(unix)]
+use std::{os::unix::fs::symlink, path::PathBuf};
 
 use async_trait::async_trait;
 use cortana_core::{
@@ -43,6 +43,17 @@ fn context(name: &str, arguments: serde_json::Value) -> ToolContext {
 fn path_classes_protect_credentials_and_keep_source_and_ordinary_settings_separate() {
     let temp = Temp::new();
     let policy = local_policy(&temp.0);
+    #[cfg(windows)]
+    {
+        assert!(under(
+            std::path::Path::new(r"\\?\C:\Windows\System32"),
+            std::path::Path::new(r"C:\windows")
+        ));
+        assert!(!under(
+            std::path::Path::new(r"\\?\D:\Windows\System32"),
+            std::path::Path::new(r"C:\windows")
+        ));
+    }
     let classify = |raw: &str| {
         let path = check_path(raw, Some(&temp.0)).unwrap();
         policy.paths.classify(&path.display, &path.resolved)
@@ -103,14 +114,25 @@ fn path_classes_protect_credentials_and_keep_source_and_ordinary_settings_separa
         ("~/.cron-fixture", SystemOrPersistence),
         ("~/repo/.git/hooks/pre-commit", SystemOrPersistence),
         ("~/repo/.github/workflows/ci.yml", SystemOrPersistence),
+        #[cfg(unix)]
         ("/etc/hosts", SystemOrPersistence),
+        #[cfg(windows)]
+        ("~/Documents/PowerShell/profile.ps1", SystemOrPersistence),
+        #[cfg(windows)]
+        (
+            "~/AppData/Roaming/Microsoft/Credentials/key",
+            SensitiveCredential,
+        ),
     ] {
         assert_eq!(classify(path), class, "{path}");
     }
-    fs::create_dir(temp.0.join(".ssh")).unwrap();
-    symlink(temp.0.join(".ssh"), temp.0.join("alias")).unwrap();
-    assert_eq!(classify("~/alias/new/absent.txt"), SensitiveCredential);
-    assert_eq!(classify("~/alias/../.zshrc"), SystemOrPersistence);
+    #[cfg(unix)]
+    {
+        fs::create_dir(temp.0.join(".ssh")).unwrap();
+        symlink(temp.0.join(".ssh"), temp.0.join("alias")).unwrap();
+        assert_eq!(classify("~/alias/new/absent.txt"), SensitiveCredential);
+        assert_eq!(classify("~/alias/../.zshrc"), SystemOrPersistence);
+    }
     for alias in [
         "~/.SSH/key",
         "~/.Config/gh/HOSTS.YML",
@@ -121,7 +143,7 @@ fn path_classes_protect_credentials_and_keep_source_and_ordinary_settings_separa
         } else {
             SensitiveCredential
         };
-        if cfg!(target_os = "macos") {
+        if cfg!(any(windows, target_os = "macos")) {
             assert_eq!(classify(alias), expected, "{alias}");
         }
     }
@@ -347,6 +369,122 @@ async fn file_execution_uses_deterministic_approval_and_preserves_invalid_edit_e
     assert!(invoke("file_read", json!({"path":config})).await.is_ok());
 }
 
+#[test]
+fn powershell_trims_exact_rules_before_consulting_topic_grants() {
+    let dir = Temp::new();
+    let policy = ShellPolicy {
+        local: local_policy(&dir.0),
+        mode: ApprovalMode::Ask,
+        rules: ShellRules {
+            ask: vec!["Get-Location".into(), "".into()],
+            allow: vec!["Get-Location".into(), " Get-Date\t".into(), "".into()],
+        },
+        judge: None,
+        rg_configured: false,
+    };
+    let check = |cmd: &str, grant| policy.authorize_powershell(&dir.0, cmd, |_| grant);
+    for cmd in [" Get-Location \n", "Get-Location "] {
+        assert_eq!(
+            check(cmd, true),
+            Verdict::ask("Windows PowerShell 命令需要单次确认", true)
+        );
+    }
+    assert_eq!(check("Get-Date ", true), Verdict::Allow("allow_list"));
+    assert_eq!(
+        check("Get-Date -Format o", true),
+        Verdict::Allow("owner_topic")
+    );
+    for cmd in ["   ", "Get-Date -Format o"] {
+        assert_eq!(
+            check(cmd, false),
+            Verdict::ask("Windows PowerShell 命令需要确认", false)
+        );
+    }
+}
+
+#[test]
+fn powershell_redlines_precede_allow_rules_and_topic_grants() {
+    let dir = Temp::new();
+    let hidden_cmd = "Get-\u{200b}Date";
+    let policy = ShellPolicy {
+        local: local_policy(&dir.0),
+        mode: ApprovalMode::Auto,
+        rules: ShellRules {
+            allow: vec!["Get-Date".into(), hidden_cmd.into()],
+            ask: vec![],
+        },
+        judge: None,
+        rg_configured: false,
+    };
+    let check = |cwd: &Path, cmd: &str| policy.authorize_powershell(cwd, cmd, |_| true);
+    let hidden = dir.0.join("work\u{202e}");
+    let reason = Verdict::ask("命令或目录包含无法原样显示的字符", true);
+    assert_eq!(check(&dir.0, hidden_cmd), reason);
+    assert_eq!(check(&hidden, "Get-Date"), reason);
+    assert_eq!(
+        check(&dir.0.join(".ssh"), "Get-Date"),
+        Verdict::ask("访问敏感凭据或私密库", true)
+    );
+    #[cfg(unix)]
+    {
+        fs::create_dir(&hidden).unwrap();
+        let alias = dir.0.join("alias");
+        symlink(hidden, &alias).unwrap();
+        assert_eq!(check(&alias, "Get-Date"), reason);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn powershell_checks_exact_rules_and_asks_before_reusing_a_grant() {
+    let dir = Temp::new();
+    let policy = ShellPolicy {
+        local: local_policy(&dir.0),
+        mode: ApprovalMode::Ask,
+        rules: ShellRules {
+            allow: vec![
+                "Get-Date".into(),
+                "Get-Item *".into(),
+                "Get-Location".into(),
+            ],
+            ask: vec!["Get-Location".into()],
+        },
+        judge: None,
+        rg_configured: false,
+    };
+    let ctx = context("shell", json!({}));
+    for (command, grant, expected) in [
+        ("Get-Date", false, Verdict::Allow("allow_list")),
+        (
+            "Get-Location",
+            true,
+            Verdict::ask("Windows PowerShell 命令需要单次确认", true),
+        ),
+        (
+            "Get-Item file.txt",
+            false,
+            Verdict::ask("Windows PowerShell 命令需要确认", false),
+        ),
+        (
+            "Get-Date; Write-Output 2",
+            false,
+            Verdict::ask("Windows PowerShell 命令需要确认", false),
+        ),
+        ("Get-Item file.txt", true, Verdict::Allow("owner_topic")),
+    ] {
+        let request = cortana_shell::ApprovalRequest {
+            command,
+            cwd: &dir.0,
+            timeout: Duration::from_secs(5),
+        };
+        let (decision, _) = policy.authorize(&ctx, &request, |_| grant).await;
+        assert_eq!(decision, expected, "{command}");
+    }
+    let scope = |cmd| ShellTopicScope::for_command(&dir.0, &CommandLine::parse(cmd)).unwrap();
+    assert!(scope("Get-Date") != scope("Get-Date -Format o"));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn shell_hard_redlines_precede_both_rules_and_topic_approval() {
     let temp = Temp::new();
@@ -518,6 +656,12 @@ fn shell_rules_and_topic_scopes_use_word_boundaries_and_only_simple_commands() {
 
     let scope =
         |command| ShellTopicScope::for_command(&temp.0, &CommandLine::parse(command)).unwrap();
+    #[cfg(windows)]
+    assert!(matches!(
+        scope("git status --short"),
+        ShellTopicScope::ExactCommand { .. }
+    ));
+    #[cfg(unix)]
     for (command, expected) in [
         ("cargo test", vec!["cargo"]),
         ("git status --short", vec!["git", "status"]),
@@ -557,12 +701,21 @@ fn shell_rules_and_topic_scopes_use_word_boundaries_and_only_simple_commands() {
         ShellTopicScope::ExactCommand { .. }
     ));
     let first = scope("python3 ./script.py arg");
-    assert!(matches!(first, ShellTopicScope::Script { .. }));
-    assert!(first == scope("python3 ./script.py other"));
+    #[cfg(unix)]
+    {
+        assert!(matches!(first, ShellTopicScope::Script { .. }));
+        assert!(first == scope("python3 ./script.py other"));
+    }
+    #[cfg(windows)]
+    {
+        assert!(matches!(first, ShellTopicScope::ExactCommand { .. }));
+        assert!(first != scope("python3 ./script.py other"));
+    }
     fs::write(&path, "print(2)").unwrap();
     assert!(first != scope("python3 ./script.py other"));
 }
 
+#[cfg(unix)]
 #[test]
 fn static_shell_fast_path_accepts_local_reads_and_rejects_dynamic_or_writing_options() {
     let dir = Temp::new();
@@ -624,6 +777,7 @@ fn static_shell_fast_path_accepts_local_reads_and_rejects_dynamic_or_writing_opt
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn exhausted_glob_scan_requires_a_judge_before_routine_approval() {
     let dir = Temp::new();
@@ -970,6 +1124,7 @@ async fn browser_judge_asks_when_the_tape_or_either_stage_fails() {
     assert!(fast.requests.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn shell_judge_reuses_the_blind_prefix_and_shares_one_deadline() {
     let dir = Temp::new();
@@ -1050,6 +1205,7 @@ async fn shell_judge_reuses_the_blind_prefix_and_shares_one_deadline() {
     assert!(judge.requests.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn shell_rejects_non_utf8_cwd_before_prefix_rules() {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
@@ -1058,4 +1214,160 @@ fn shell_rejects_non_utf8_cwd_before_prefix_rules() {
     let cwd = PathBuf::from(OsString::from_vec(b"/tmp/\xff".to_vec()));
     let line = CommandLine::parse("pwd");
     assert!(line.check_redlines(&policy.paths, &cwd).is_err());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_profiles_redirected_data_and_top_level_grants() {
+    let dir = Temp::new();
+    let mut policy = local_policy(&dir.0);
+    let lookup = |key: &str| {
+        Some(
+            match key {
+                "HOME" => r"C:\custom",
+                "USERPROFILE" => r"C:\Users\alice",
+                "APPDATA" => r"C:\redirected\roam",
+                "LOCALAPPDATA" => r"C:\redirected\local",
+                "SystemRoot" => r"C:\Windows",
+                "ProgramData" => "",
+                "ProgramFiles" => "relative",
+                "ProgramFiles(x86)" => r"C:relative",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    };
+    policy.paths = LocalPaths::new(
+        LocalPaths::windows_home(&lookup),
+        &dir.0.join("config.toml"),
+        &dir.0,
+        &lookup,
+    )
+    .unwrap();
+    let paths = &policy.paths;
+    let class = |text: &str| paths.classify(Path::new(text), Path::new(text));
+    for path in [
+        r"C:\custom\.ssh\a",
+        r"C:\Users\alice\.ssh\a",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\db",
+        r"C:\redirected\local\Microsoft\Edge\User Data\db",
+        r"C:\redirected\roam\Microsoft\Protect\secret",
+        r"C:\redirected\local\Microsoft\Credentials\secret",
+        r"C:\redirected\roam\GitHub CLI\hosts.yml",
+    ] {
+        assert_eq!(class(path), PathClass::SensitiveCredential, "{path}");
+    }
+    let startup = r"C:\redirected\roam\Microsoft\Windows\Start Menu\Programs\Startup\a.cmd";
+    for path in [startup, r"C:\Users\alice\Documents\PowerShell\profile.ps1"] {
+        assert_eq!(class(path), PathClass::SystemOrPersistence);
+    }
+    assert_eq!(class(r"C:\work\notes.txt"), PathClass::Normal);
+    for path in [
+        r"C:\note.txt",
+        r"D:\note.txt",
+        r"\\?\C:\note.txt",
+        r"C:\Users\note.txt",
+        r"C:\Users\alice\AppData\note.txt",
+        r"C:\Users\alice\AppData\LocalLow\note.txt",
+        r"C:\custom\AppData\Roaming\note.txt",
+        r"C:\redirected\roam\note.txt",
+        r"C:\redirected\local\note.txt",
+    ] {
+        let grant = FileTopicScope::for_path(paths, Path::new(path)).unwrap();
+        assert!(matches!(grant, FileTopicScope::File(_)), "{path}");
+        for target in [startup, r"C:\Windows\service.ini"] {
+            let path = Path::new(target);
+            let request = ApprovalRequest {
+                path: target,
+                display_path: path,
+                resolved_path: path,
+                path_resolved: true,
+                action: FileAction::Write { content: "fixture" },
+            };
+            assert!(matches!(
+                policy
+                    .file(&request, || grant.matches(path))
+                    .await
+                    .unwrap()
+                    .0,
+                Verdict::Ask { .. }
+            ));
+        }
+    }
+    let fallback = |key: &str| match key {
+        "HOME" => Some("relative".into()),
+        "USERPROFILE" => Some(String::new()),
+        "HOMEDRIVE" => Some("C:".into()),
+        "HOMEPATH" => Some(r"\Users\other".into()),
+        "SystemRoot" => Some(String::new()),
+        "ProgramData" => Some(".".into()),
+        _ => None,
+    };
+    assert_eq!(
+        LocalPaths::windows_home(&fallback).unwrap(),
+        Path::new(r"C:\Users\other")
+    );
+    let p = LocalPaths::new(Some(dir.0.clone()), &dir.0.join("cfg"), &dir.0, &fallback).unwrap();
+    for (name, expected) in [
+        (r"C:\work\a", PathClass::Normal),
+        (r"C:\Users\other\.ssh\a", PathClass::SensitiveCredential),
+    ] {
+        assert_eq!(p.classify(Path::new(name), Path::new(name)), expected);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_subtree_patterns_keep_the_drive_root() {
+    for (pattern, hit) in [
+        (r"D:\**", r"D:\doc\a"),
+        ("D:/**", r"D:\doc\a"),
+        (r"C:\dir\**", r"C:\dir\a"),
+        (r"~\dir\**", r"C:\owner\dir\a"),
+    ] {
+        let pattern = FilePattern::parse(pattern, Some(Path::new(r"C:\owner"))).unwrap();
+        assert!(pattern.asks(Path::new(hit), Path::new(hit)));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_system_and_documents_grants_do_not_cover_sibling_files() {
+    let dir = Temp::new();
+    let paths = LocalPaths::new(
+        Some(r"C:\Users\u".into()),
+        &dir.0.join("cfg"),
+        &dir.0,
+        &|key| {
+            Some(
+                match key {
+                    "SystemRoot" => r"C:\Windows",
+                    "ProgramData" => r"C:\ProgramData",
+                    "ProgramFiles" => r"C:\Program Files",
+                    _ => return None,
+                }
+                .into(),
+            )
+        },
+    )
+    .unwrap();
+    for path in [
+        r"C:\Windows\a.ini",
+        r"C:\ProgramData\a.ini",
+        r"C:\Program Files\a.ini",
+        r"C:\Users\u\Documents\note.txt",
+        r"\\?\c:\users\U\documents\a.md",
+    ] {
+        assert!(
+            matches!(
+                FileTopicScope::for_path(&paths, Path::new(path)),
+                Some(FileTopicScope::File(_))
+            ),
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        FileTopicScope::for_path(&paths, Path::new(r"C:\Users\u\Documents\project\note.txt")),
+        Some(FileTopicScope::Subtree(_))
+    ));
 }

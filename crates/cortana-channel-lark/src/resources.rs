@@ -138,20 +138,19 @@ fn attribute<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 }
 
 pub(crate) fn private_data_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
+    }
+    #[cfg(windows)]
+    if let Some(parent) = path.parent() {
+        cortana_platform::private_dir(parent)?;
     }
     private_dir(path)
 }
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
-    let mut dir = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        dir.mode(0o700);
-    }
-    match dir.create(path) {
+    match create_dir(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             if fs::symlink_metadata(path)?.is_dir() {
@@ -164,17 +163,24 @@ pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+fn create_dir(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return cortana_platform::create_private_dir(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+}
+
 pub(crate) fn private_mode(path: &Path, mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-        Ok(())
-    }
+    #[cfg(windows)]
+    cortana_platform::restrict_private(path, mode == 0o700)
 }
 
 pub(crate) struct DownloadDir {
@@ -193,13 +199,7 @@ impl DownloadDir {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             let path = root.join(&relative);
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(path) {
+            match create_dir(&path) {
                 Ok(()) => {
                     return Ok(Self {
                         root: root.to_owned(),
@@ -247,13 +247,21 @@ impl DownloadDir {
             ));
         }
         #[cfg(unix)]
-        {
+        let file = File::open(&path)?;
+        #[cfg(windows)]
+        let file = cortana_platform::read_regular(&path)?;
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let single_link = {
             use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return Err(io::Error::other(
-                    "lark-cli attachment must not be a hard link",
-                ));
-            }
+            metadata.nlink() == 1
+        };
+        #[cfg(windows)]
+        let single_link = cortana_platform::is_single_link(&file)?;
+        if !single_link {
+            return Err(io::Error::other(
+                "lark-cli attachment must not be a hard link",
+            ));
         }
         if metadata.len() > limit {
             return Err(io::Error::other(
@@ -270,7 +278,7 @@ impl DownloadDir {
             });
         let extension = match extension {
             Some(extension) => extension.to_owned(),
-            None => sniff(&path)?.to_owned(),
+            None => sniff(&file)?.to_owned(),
         };
         let id = Sha256::digest(format!("{message_id}\0{}\0{}", resource.kind, resource.key));
         let filename: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -278,8 +286,27 @@ impl DownloadDir {
         if !extension.is_empty() {
             destination.set_extension(extension);
         }
-        private_mode(&path, 0o600)?;
-        fs::rename(path, &destination)?;
+        #[cfg(unix)]
+        {
+            private_mode(&path, 0o600)?;
+            fs::rename(path, &destination)?;
+        }
+        #[cfg(windows)]
+        {
+            // Publish only bytes from the checked handle, under our own DACL.
+            use std::io::{Seek, Write};
+            let mut file = file;
+            file.rewind()?;
+            let temp = self.root.join(&self.relative).join("private.tmp");
+            let mut output = cortana_platform::create_private(&temp)?;
+            let copied = io::copy(&mut file.take(limit.saturating_add(1)), &mut output)?;
+            if copied != metadata.len() {
+                return Err(io::Error::other("attachment size changed"));
+            }
+            output.flush()?;
+            drop(output);
+            fs::rename(temp, &destination)?;
+        }
         Ok((destination, metadata.len()))
     }
 }
@@ -290,9 +317,9 @@ impl Drop for DownloadDir {
     }
 }
 
-fn sniff(path: &Path) -> io::Result<&'static str> {
+fn sniff(file: &File) -> io::Result<&'static str> {
     let mut head = Vec::with_capacity(16);
-    File::open(path)?.take(16).read_to_end(&mut head)?;
+    file.take(16).read_to_end(&mut head)?;
     let extension = match head.as_slice() {
         [0x89, b'P', b'N', b'G', ..] => "png",
         [0xff, 0xd8, 0xff, ..] => "jpg",

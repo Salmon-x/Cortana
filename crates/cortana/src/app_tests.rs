@@ -1050,7 +1050,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
         let dir = Temp::new();
         let model = Arc::new(Script {
             tool_calls: enabled
-                .then(|| call("shell", json!({"command": "printf 'ready'"})))
+                .then(|| call("shell", json!({"command": if cfg!(windows) {"[Console]::Write('ready')"} else {"printf 'ready'"}})))
                 .into_iter()
                 .collect(),
             ..Default::default()
@@ -2615,6 +2615,7 @@ fn active_work_caps_each_kind_and_shares_the_byte_budget() {
     assert!(prompt.ends_with(&format!("\n- ... ({omitted} more)")));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn configured_shell_model_fast_screen_escalates_to_the_main_reviewer() {
     use cortana_core::{ToolCall, ToolContext};

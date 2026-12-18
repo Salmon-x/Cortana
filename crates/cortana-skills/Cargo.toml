@@ -13,9 +13,14 @@ cap-std = "4"
 cortana-core.workspace = true
 percent-encoding = "2"
 rand = "0.10"
-rustix = { version = "1", features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+cortana-platform.workspace = true

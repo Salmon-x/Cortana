@@ -1,7 +1,10 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[path = "../tests/fixtures/installer.rs"]
+mod fixture;
 use std::{
     fs,
     future::Future,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
         Arc,
@@ -31,15 +34,13 @@ impl Fake {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
-        let command = dir.join("cli");
-        fs::write(&command, include_str!("../tests/fixtures/lark-cli.sh")).unwrap();
-        fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture::install(&dir);
         Self(dir)
     }
 
     fn config(&self) -> LarkConfig {
         LarkConfig {
-            command: self.0.join("cli"),
+            command: fixture::command(&self.0),
             data_dir: self.0.join("lark"),
             timezone_offset_secs: 8 * 3600,
             ..LarkConfig::default()
@@ -628,6 +629,7 @@ async fn archive_orders_minutes_and_late_messages_and_searches_fts_and_cjk() {
     );
     assert!(archive.list_pending(20).await.unwrap().is_empty());
     assert!(!archive.mark_done("om_latest", "second mark").await.unwrap());
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(fake.config().data_dir.join("archive.db"))
             .unwrap()
@@ -672,6 +674,7 @@ async fn downloads_resources_safely_and_only_reads_supported_lark_links() {
         );
         assert_eq!(result.path.extension().unwrap(), ext);
         assert_eq!(fs::read(&result.path).unwrap(), bytes);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&result.path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -1907,4 +1910,74 @@ async fn clients_sharing_an_archive_serialize_competing_owner_and_automatic_repl
         serde_json::from_str::<Value>(&fake.args("reply")[9]).unwrap()["text"].as_str(),
         action.reply_text.as_deref()
     );
+}
+
+#[test]
+fn downloaded_hard_links_are_never_published() {
+    let fake = Fake::new();
+    let root = fake.0.join("attachments");
+    let download = resources::DownloadDir::new(&root).unwrap();
+    let other = fake.0.join("other.txt");
+    fs::write(&other, b"private").unwrap();
+    fs::hard_link(&other, root.join(download.output())).unwrap();
+    let resource = resources::Resource {
+        key: "test",
+        kind: "file",
+        name: "a.txt",
+    };
+    let error = download.save("id", &resource, 1024).unwrap_err();
+    assert!(error.to_string().contains("hard link"), "{error}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn archive_and_attachments_exclude_inherited_public_access() {
+    let fake = Fake::new();
+    let dir = fake.0.join("lark");
+    let _archive = LarkArchive::open(&dir).await.unwrap();
+    let root = dir.join("attachments");
+    let download = resources::DownloadDir::new(&root).unwrap();
+    let path = root.join(download.output());
+    fs::write(&path, b"fixture").unwrap();
+    let resource = resources::Resource {
+        key: "test",
+        kind: "file",
+        name: "a.txt",
+    };
+    let (file, _) = download.save("id", &resource, 1024).unwrap();
+    for item in [
+        &dir,
+        &dir.join("archive.db"),
+        &root,
+        path.parent().unwrap(),
+        &file,
+        &dir.join("archive.db-wal"),
+        &dir.join("archive.db-shm"),
+    ] {
+        let output = std::process::Command::new(
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        )
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-Acl -LiteralPath $env:ITEM).Sddl",
+        ])
+        .env_remove("PSModulePath")
+        .env("ITEM", item)
+        .output()
+        .unwrap();
+        let acl = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success() && acl.contains(";;;SY)") && acl.contains(";;;BA)"),
+            "{item:?} {acl}"
+        );
+        assert!(
+            !["WD", "AU", "BU"]
+                .iter()
+                .any(|who| acl.contains(&format!(";;;{who})"))),
+            "{acl}"
+        );
+    }
 }

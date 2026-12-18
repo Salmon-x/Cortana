@@ -29,16 +29,34 @@ pub(crate) fn hidden_path(path: &Path) -> bool {
 }
 
 pub(crate) fn under(path: &Path, parent: &Path) -> bool {
+    strip_root(path, parent).is_some()
+}
+
+/// Strip a policy root using the same component comparison as containment checks.
+pub(crate) fn strip_root<'a>(path: &'a Path, parent: &Path) -> Option<&'a Path> {
     let mut actual = path.components();
-    parent.components().all(|expected| {
-        actual.next().is_some_and(|component| {
-            let (a, b) = (component.as_os_str(), expected.as_os_str());
-            a == b
-                || (cfg!(target_os = "macos")
-                    && a.as_encoded_bytes()
-                        .eq_ignore_ascii_case(b.as_encoded_bytes()))
-        })
-    })
+    for expected in parent.components() {
+        let component = actual.next()?;
+        // A drive rule also protects the corresponding verbatim canonical path.
+        #[cfg(windows)]
+        if let (Component::Prefix(a), Component::Prefix(b)) = (component, expected) {
+            use std::path::Prefix::{Disk, VerbatimDisk};
+            if let (Disk(a) | VerbatimDisk(a), Disk(b) | VerbatimDisk(b)) = (a.kind(), b.kind())
+                && a.eq_ignore_ascii_case(&b)
+            {
+                continue;
+            }
+        }
+        let (a, b) = (component.as_os_str(), expected.as_os_str());
+        if a != b
+            && !(cfg!(any(windows, target_os = "macos"))
+                && a.as_encoded_bytes()
+                    .eq_ignore_ascii_case(b.as_encoded_bytes()))
+        {
+            return None;
+        }
+    }
+    Some(actual.as_path())
 }
 
 pub(crate) fn same(path: &Path, other: &Path) -> bool {
@@ -78,10 +96,95 @@ pub(crate) struct LocalPaths {
     home_resolved: Option<PathBuf>,
     shell_home: Option<PathBuf>,
     shell_home_resolved: Option<PathBuf>,
+    #[cfg(windows)]
+    windows: WindowsRoots,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct WindowsRoots {
+    profile: Option<[PathBuf; 2]>,
+    app_data: Vec<PathBuf>,
+    system: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+fn absolute_root(value: String) -> Option<PathBuf> {
+    (!value.is_empty() && Path::new(&value).is_absolute()).then(|| PathBuf::from(value))
+}
+
+#[cfg(windows)]
+fn profile(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    lookup("USERPROFILE").and_then(absolute_root).or_else(|| {
+        let drive = lookup("HOMEDRIVE")?;
+        let path = lookup("HOMEPATH")?;
+        if drive.len() != 2 || !drive.ends_with(':') || !path.starts_with(['/', '\\']) {
+            return None;
+        }
+        absolute_root(drive + &path)
+    })
+}
+
+#[cfg(windows)]
+impl WindowsRoots {
+    fn new(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let roots = |keys: &[&str]| {
+            keys.iter()
+                .filter_map(|key| lookup(key).and_then(absolute_root))
+                .flat_map(|path| forms(&path))
+                .collect()
+        };
+        Self {
+            profile: profile(lookup).map(|path| forms(&path)),
+            app_data: roots(&["APPDATA", "LOCALAPPDATA"]),
+            system: roots(&[
+                "SystemRoot",
+                "WINDIR",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramData",
+            ]),
+        }
+    }
 }
 
 impl LocalPaths {
-    pub(crate) fn new(home: Option<PathBuf>, config: &Path, data: &Path) -> Result<Self, BoxError> {
+    #[cfg(windows)]
+    pub(crate) fn windows_home(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        lookup("HOME")
+            .and_then(absolute_root)
+            .or_else(|| profile(lookup))
+    }
+
+    #[cfg(windows)]
+    fn app_data_roots(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.windows
+            .app_data
+            .iter()
+            .cloned()
+            .chain(self.home_roots().flat_map(|home| {
+                ["Roaming", "Local", "LocalLow"].map(|name| home.join("AppData").join(name))
+            }))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows_grant_root(&self, parent: &Path) -> bool {
+        self.home_roots().any(|home| {
+            home.parent().is_some_and(|users| same(parent, users))
+                || same(parent, &home.join("AppData"))
+                || same(parent, &home.join("Documents"))
+        }) || self.app_data_roots().any(|root| same(parent, &root))
+            || self.windows.system.iter().any(|root| same(parent, root))
+    }
+
+    pub(crate) fn new(
+        home: Option<PathBuf>,
+        config: &Path,
+        data: &Path,
+        #[cfg(windows)] lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, BoxError> {
+        #[cfg(windows)]
+        let home = home.filter(|path| !path.as_os_str().is_empty() && path.is_absolute());
         let config = std::path::absolute(config)?;
         let data = std::path::absolute(if data.as_os_str().is_empty() {
             Path::new(".")
@@ -89,6 +192,8 @@ impl LocalPaths {
             data
         })?;
         Ok(Self {
+            #[cfg(windows)]
+            windows: WindowsRoots::new(lookup),
             home_resolved: home.as_deref().and_then(|path| resolve(path).ok()),
             home,
             shell_home: None,
@@ -116,12 +221,16 @@ impl LocalPaths {
     }
 
     pub(crate) fn home_roots(&self) -> impl Iterator<Item = &Path> {
-        self.home
+        let homes = self
+            .home
             .as_deref()
             .into_iter()
             .chain(self.home_resolved.as_deref())
             .chain(self.shell_home.as_deref())
-            .chain(self.shell_home_resolved.as_deref())
+            .chain(self.shell_home_resolved.as_deref());
+        #[cfg(windows)]
+        let homes = homes.chain(self.windows.profile.iter().flatten().map(PathBuf::as_path));
+        homes
     }
 
     fn classify_one(&self, path: &Path) -> PathClass {
@@ -144,6 +253,47 @@ impl LocalPaths {
                 .any(|home| in_paths(path, home, CREDENTIAL_LOCATIONS))
         {
             return SensitiveCredential;
+        }
+        #[cfg(windows)]
+        {
+            if self.app_data_roots().any(|root| {
+                in_paths(
+                    path,
+                    &root,
+                    &[
+                        "Microsoft/Credentials",
+                        "Microsoft/Protect",
+                        "Google/Chrome/User Data",
+                        "Microsoft/Edge/User Data",
+                        "Mozilla/Firefox/Profiles",
+                        "GitHub CLI/hosts.yml",
+                    ],
+                )
+            }) {
+                return SensitiveCredential;
+            }
+            if self.windows.system.iter().any(|root| under(path, root))
+                || self.app_data_roots().any(|root| {
+                    in_paths(
+                        path,
+                        &root,
+                        &[
+                            "Microsoft/Windows/Start Menu/Programs/Startup",
+                            "PowerShell",
+                            "WindowsPowerShell",
+                        ],
+                    )
+                })
+                || self.home_roots().any(|home| {
+                    in_paths(
+                        path,
+                        home,
+                        &["Documents/PowerShell", "Documents/WindowsPowerShell"],
+                    )
+                })
+            {
+                return SystemOrPersistence;
+            }
         }
         if SYSTEM.iter().any(|root| under(path, Path::new(root)))
             || self.home_roots().any(|home| {
@@ -188,7 +338,7 @@ fn in_paths(path: &Path, base: &Path, paths: &[&str]) -> bool {
 }
 
 fn fold(text: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(windows, target_os = "macos")) {
         text.to_ascii_lowercase().into()
     } else {
         text.into()

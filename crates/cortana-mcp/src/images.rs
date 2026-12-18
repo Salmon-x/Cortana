@@ -3,13 +3,14 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    fs::{self, File, Permissions},
+    fs,
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
+#[cfg(unix)]
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cortana_core::{EntryKind, Image, LlmRequest, Message, RunContext, ToolContext};
@@ -197,15 +198,13 @@ pub(crate) async fn process_call_result(
 }
 
 fn persist(dir: &Path, pending: VecDeque<PendingImage>) -> io::Result<Vec<(usize, SavedImage)>> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(dir)?;
+    cortana_platform::private_dir(dir)?;
     check_directory(dir)?;
+    #[cfg(unix)]
     fs::set_permissions(dir, Permissions::from_mode(0o700))?;
     // Coordinate writers in the same data directory, including other Cortana processes.
     // A prune pass must not see another writer's temporary files.
-    let directory = File::open(dir)?;
+    let directory = cortana_platform::directory_lock_file(dir)?;
     directory.lock()?;
     let mut saved = Vec::new();
     for image in pending {
@@ -451,10 +450,7 @@ fn read(path: PathBuf) -> io::Result<String> {
     if !valid(&fs::symlink_metadata(&path)?) {
         return Err(invalid());
     }
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = cortana_platform::read_regular(&path)?;
     let metadata = file.metadata()?;
     if !valid(&metadata) {
         return Err(invalid());

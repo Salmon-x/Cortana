@@ -6,7 +6,7 @@ import { modelName, startMockOpenAi } from './mock-openai.mjs';
 import { ownerId, startMockTelegram, token } from './mock-telegram.mjs';
 
 export const releaseBinary = process.env.CORTANA_RELEASE_BIN ? resolve(process.env.CORTANA_RELEASE_BIN)
-  : fileURLToPath(new URL('../../target/desktop/release/cortana', import.meta.url));
+  : fileURLToPath(new URL('../../target/desktop/release/cortana' + (process.platform === 'win32' ? '.exe' : ''), import.meta.url));
 export const releaseMissing = `Release backend missing at ${releaseBinary}. Run cargo build --release -p cortana with CARGO_TARGET_DIR=target/desktop from the repo root.`;
 export const memoryTitle = '桌面端测试记忆';
 export const taskPrompt = '在终端检查备份';
@@ -36,7 +36,7 @@ export async function createRealFixture({ telegram = false } = {}) {
     try {
       await Promise.all([mock?.close(), bot?.close()]);
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 4 });
     }
   };
   try {
@@ -78,9 +78,18 @@ api_base = "${bot.baseUrl}"
       writeFile(config, baseConfig + telegramConfig + (bot ? 'enabled = false\n' : ''), { mode: 0o600 }),
       ...(bot ? [writeFile(cliConfig, baseConfig + telegramConfig, { mode: 0o600 })] : []),
     ]);
-    return {
-      root, data, config, cliConfig, mock, bot, close, env: { HOME: home, TMPDIR: root, PATH: '/usr/bin:/bin', CORTANA_CONFIG: config },
+    /** @type {Record<string, string>} */
+    const env = {
+        ...(process.platform === 'win32' ? {
+          SystemRoot: process.env.SystemRoot || 'C:\\Windows', USERPROFILE: home, TEMP: root, TMP: root,
+          PATH: process.env.PATH || '', PATHEXT: process.env.PATHEXT || '.EXE;.CMD',
+          ...(process.env.PSModuleAnalysisCachePath && { PSModuleAnalysisCachePath: process.env.PSModuleAnalysisCachePath }),
+          LOCALAPPDATA: home, APPDATA: home, WINDIR: process.env.WINDIR || 'C:\\Windows',
+          COMSPEC: process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe',
+        } : { PATH: '/usr/bin:/bin' }),
+        HOME: home, TMPDIR: root, CORTANA_CONFIG: config,
     };
+    return {root, data, config, cliConfig, mock, bot, close, env};
   } catch (error) {
     await close();
     throw error;

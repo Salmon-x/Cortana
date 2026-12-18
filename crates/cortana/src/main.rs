@@ -98,9 +98,13 @@ async fn run() -> Result<(), BoxError> {
 
 /// The config file used without `--config`.
 fn default_config_path() -> Option<PathBuf> {
-    env::var_os("HOME")
+    #[cfg(windows)]
+    let home = policy::LocalPaths::windows_home(&|key| env::var(key).ok());
+    #[cfg(unix)]
+    let home = env::var_os("HOME")
         .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".cortana/config.toml"))
+        .map(PathBuf::from);
+    home.map(|home| home.join(".cortana/config.toml"))
 }
 
 async fn run_command(
@@ -182,6 +186,7 @@ async fn run_command(
     } else {
         resources.await?
     };
+    #[cfg(unix)]
     let mut terminate = desktop_input
         .is_none()
         .then(|| signal::unix::signal(signal::unix::SignalKind::terminate()))
@@ -194,6 +199,9 @@ async fn run_command(
                 }
             }
             _ = async {
+                #[cfg(windows)]
+                std::future::pending::<()>().await;
+                #[cfg(unix)]
                 if let Some(signal) = &mut terminate {
                     signal.recv().await;
                 } else {
@@ -232,7 +240,7 @@ async fn run_command(
         if let Some(home) = config
             .shell
             .as_ref()
-            .and_then(|shell| shell.env.get("HOME"))
+            .and_then(|shell| config::shell_env(&shell.env, "HOME"))
         {
             local.paths.set_shell_home(std::path::Path::new(home));
         }
@@ -494,7 +502,7 @@ fn build_shell_config(
             Some(judge)
         }
     };
-    if let Some(home) = settings.env.get("HOME") {
+    if let Some(home) = config::shell_env(&settings.env, "HOME") {
         local.paths.set_shell_home(std::path::Path::new(home));
     }
     let policy = ShellPolicy {
@@ -502,7 +510,7 @@ fn build_shell_config(
         mode,
         judge,
         rules: settings.rules,
-        rg_configured: settings.env.contains_key("RIPGREP_CONFIG_PATH"),
+        rg_configured: config::shell_env(&settings.env, "RIPGREP_CONFIG_PATH").is_some(),
     };
     let execution = ShellConfig {
         env: settings.env,

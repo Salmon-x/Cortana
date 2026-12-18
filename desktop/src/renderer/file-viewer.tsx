@@ -1,3 +1,4 @@
+import { isWindows, revealLabel } from './platform';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FilePreview } from '../shared/desktop.js';
 import { relativeFileLink } from '../shared/local-files.js';
@@ -79,7 +80,7 @@ export function useFileViewer() {
 
 const kinds = { markdown: 'Markdown', html: 'HTML', image: '图片', text: '文本', unsupported: '文件' };
 const reasons = {
-  directory: '这是一个文件夹，可以在访达中查看。',
+  directory: isWindows ? '这是一个文件夹，可以在文件资源管理器中查看。' : '这是一个文件夹，可以在访达中查看。',
   'too-large': '文件超过预览大小限制，可以用默认应用打开。',
   binary: '暂不支持预览此文件格式，可以用默认应用打开。',
 };
@@ -130,7 +131,7 @@ export function FileViewer({ viewer, canDock, notify }: {
   const copy = () => void run(api.copy(path).then(() => notify('已复制文件路径')));
   const external = () => void run(api.openLocalFile(path));
   const reveal = () => void run(api.revealLocalFile(path));
-  const name = preview?.name || path.split('/').at(-1) || path;
+  const name = preview?.name || path.split(/[\\/]/).at(-1) || path;
 
   const content = () => {
     if (error) return <div className="file-status" role="alert"><h2>无法打开文件</h2>
@@ -162,7 +163,7 @@ export function FileViewer({ viewer, canDock, notify }: {
           <p>{reasons[preview.reason]}</p><p className="meta path">{path} · {fileSize(preview.size)}</p>
           <div className="actions">
             {!directory && <button className="button primary" onClick={external}>用默认应用打开</button>}
-            <button className={directory ? 'button primary' : 'button'} onClick={reveal}>在访达中显示</button>
+            <button className={directory ? 'button primary' : 'button'} onClick={reveal}>{revealLabel}</button>
             <button className="button" onClick={copy}>复制路径</button>
           </div>
         </section>;
@@ -188,7 +189,7 @@ export function FileViewer({ viewer, canDock, notify }: {
       <div className="toolbar-group">
         <ToolbarButton label="刷新" icon="refresh" onClick={refresh} />
         {preview && !directory && <ToolbarButton label="用默认应用打开" icon="external" onClick={external} />}
-        {preview && <ToolbarButton label="在访达中显示" icon="folder" onClick={reveal} />}
+        {preview && <ToolbarButton label={revealLabel} icon="folder" onClick={reveal} />}
       </div>
       {canDock && <ToolbarButton label={docked ? '全宽预览' : '分栏预览'} icon={docked ? 'expand' : 'panelRight'} onClick={toggleExpanded} />}
       <ToolbarButton label="关闭预览" icon="close" onClick={close} />

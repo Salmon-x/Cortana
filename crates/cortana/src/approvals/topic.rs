@@ -1,12 +1,13 @@
 use std::{
     collections::VecDeque,
-    fs::{self, File},
+    fs,
     io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use super::{ApprovalOptions, State};
 use crate::policy::{LocalPaths, same, shell::CommandLine, under};
@@ -80,20 +81,26 @@ pub(crate) enum ShellTopicScope {
 
 impl ShellTopicScope {
     pub(crate) fn for_command(cwd: &Path, line: &CommandLine<'_>) -> Option<Self> {
-        if let Some((interpreter, resolved)) = line.local_script(cwd)
-            && let Ok(Some(sha256)) = script_digest(&resolved, interpreter.is_none())
-        {
-            return Some(Self::Script {
-                interpreter,
-                resolved,
-                sha256,
-            });
+        if !cfg!(windows) {
+            if let Some((interpreter, resolved)) = line.local_script(cwd)
+                && let Ok(Some(sha256)) = script_digest(&resolved, interpreter.is_none())
+            {
+                return Some(Self::Script {
+                    interpreter,
+                    resolved,
+                    sha256,
+                });
+            }
+            if let Some(prefix) = line.command_prefix() {
+                return Some(Self::CommandPrefix { prefix });
+            }
         }
-        if let Some(prefix) = line.command_prefix() {
-            return Some(Self::CommandPrefix { prefix });
-        }
+        #[cfg(unix)]
+        let cwd = cwd.canonicalize().ok()?;
+        #[cfg(windows)]
+        let cwd = cortana_platform::resolve_local_dir_no_network(cwd).ok()?;
         Some(Self::ExactCommand {
-            cwd: cwd.canonicalize().ok()?,
+            cwd,
             command: line.original.trim().to_owned(),
         })
     }
@@ -125,10 +132,7 @@ impl ShellTopicScope {
 }
 
 fn script_digest(path: &Path, require_shebang: bool) -> io::Result<Option<[u8; 32]>> {
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut file = cortana_platform::read_regular(path)?;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -153,6 +157,15 @@ fn script_digest(path: &Path, require_shebang: bool) -> io::Result<Option<[u8; 3
         digest.update(&buffer[..len]);
     }
     let after = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    if !after.is_file()
+        || before.len() != after.len()
+        || before.modified()? != after.modified()?
+        || before.created()? != after.created()?
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
     if !after.is_file()
         || before.dev() != after.dev()
         || before.ino() != after.ino()
@@ -166,7 +179,7 @@ fn script_digest(path: &Path, require_shebang: bool) -> io::Result<Option<[u8; 3
     Ok(Some(digest.finalize().into()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
@@ -203,10 +216,12 @@ pub(crate) enum FileTopicScope {
 impl FileTopicScope {
     pub(crate) fn for_path(paths: &LocalPaths, path: &Path) -> Option<Self> {
         let parent = path.parent()?;
-        let root = same(parent, Path::new("/"))
+        let root = parent.parent().is_none()
             || paths
                 .home_roots()
                 .any(|home| same(parent, home) || same(parent, &home.join("Library")));
+        #[cfg(windows)]
+        let root = root || paths.windows_grant_root(parent);
         Some(if root {
             Self::File(path.to_owned())
         } else {

@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use serde_json::json;
@@ -39,6 +40,7 @@ fn access_token(stored: &StoredCredentials) -> String {
         .to_owned()
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -57,7 +59,9 @@ async fn saved_tokens_are_private_and_found_by_server_and_url() {
     );
     store.save(tokens("access-1")).await.unwrap();
 
+    #[cfg(unix)]
     assert_eq!(mode(&path), 0o600);
+    #[cfg(unix)]
     assert_eq!(mode(path.parent().unwrap()), 0o700);
     assert!(credentials.has_tokens("linear", URL));
     assert!(!credentials.has_tokens("linear", "https://other.example.com/mcp"));

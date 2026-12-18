@@ -4,7 +4,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { FilePreview } from '../shared/desktop.js';
-import { extractLocalFilePaths, fileMarkdown, imageTypes, localFileLink, relativeFileLink, toolFiles } from '../shared/local-files.js';
+import { extractLocalFilePaths, fileMarkdown, imageTypes, localFileLink, relativeFileLink, toolFiles, unsafeWindowsPath } from '../shared/local-files.js';
 import type { ProtocolEvent, Result, StepToolTrace, StepTrace } from '../shared/protocol.js';
 
 const MiB = 1024 ** 2;
@@ -256,7 +256,7 @@ export class FilePreviewService {
   async preview(target: unknown, basePath?: string): Promise<FilePreview> {
     const path = this.#authorized(target, basePath);
     const { real, stat } = await inspect(path, this.#relativeRoots.get(path));
-    const displayPath = path.startsWith(this.home + sep) ? '~' + path.slice(this.home.length) : path;
+    const displayPath = path.startsWith(this.home + sep) ? '~' + path.slice(this.home.length).split(sep).join('/') : path;
     const info = { path, name: basename(path), size: stat.size, displayPath };
     const binary = { ...info, kind: 'unsupported', reason: 'binary' } as const;
     if (stat.isDirectory()) return { ...info, kind: 'unsupported', reason: 'directory' };
@@ -310,9 +310,10 @@ export class FilePreviewService {
     let parts: string[];
     try { parts = match[2].split('/').map(decodeURIComponent); } catch { return null; }
     if (parts.some((part) => !part || /[\/\\\0]/.test(part) || part === '.' || part === '..')) return null;
-    const resource = parts.join(sep);
-    if (session.kind === 'markdown' && !session.links?.has(resource)) return null;
-    const path = join(session.rootDir, resource);
+    const link = parts.join('/');
+    if (unsafeWindowsPath(link)) return null;
+    if (session.kind === 'markdown' && !session.links?.has(link)) return null;
+    const path = join(session.rootDir, ...parts);
     const entry = path === session.entryRealPath;
     if (!entry && (session.kind === 'image' || parts.some((part) => part.startsWith('.')))) return null;
     return { token, session, path, entry };

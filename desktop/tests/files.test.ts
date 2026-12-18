@@ -124,10 +124,14 @@ describe('Markdown boundaries and file limits', () => {
     const other = await put('not-linked.md', 'other');
     const outside = join(home, 'outside.md');
     await writeFile(outside, 'outside');
-    await symlink(outside, join(root, 'escape.md'));
-    const doc = await put('main.md', '[下篇](报告%202.md#正文) ![图](./figure.png) [外部](escape.md) [越界](../../outside.md)');
-    const alias = join(home, 'alias.md');
-    await symlink(doc, alias);
+    const windows = process.platform === 'win32';
+    const escape = windows ? 'escape/outside.md' : 'escape.md';
+    if (windows) await symlink(home, join(root, 'escape'), 'junction');
+    else await symlink(outside, join(root, escape));
+    const doc = await put('main.md', '[下篇](报告%202.md#正文) ![图](./figure.png) [外部](' + escape + ') [越界](../../outside.md)');
+    const alias = windows ? join(home, 'alias/main.md') : join(home, 'alias.md');
+    if (windows) await symlink(root, join(home, 'alias'), 'junction');
+    else await symlink(doc, alias);
     service.rememberAttachment(alias);
     await expect(service.preview(target)).rejects.toThrow(denied);
     const result = await service.preview(alias);
@@ -136,7 +140,7 @@ describe('Markdown boundaries and file limits', () => {
     await expect(service.existingPath(image)).resolves.toBe(image);
     await expect(service.preview('not-linked.md', result.path)).rejects.toThrow(denied);
     await expect(service.preview(other)).rejects.toThrow(denied);
-    await expect(service.preview('escape.md', result.path)).rejects.toThrow(denied);
+    await expect(service.preview(escape, result.path)).rejects.toThrow(denied);
     await expect(service.preview(outside)).rejects.toThrow(denied);
     expect((await request(result.assetBaseUrl + 'figure.png')).headers.get('content-type')).toBe('image/png');
     expect((await request(result.assetBaseUrl + 'private.png')).ok).toBe(false);
@@ -174,6 +178,26 @@ describe('Markdown boundaries and file limits', () => {
 });
 
 describe('cortana-preview protocol', () => {
+  it('serves only linked, visible Markdown images in subdirectories', async () => {
+    await mkdir(join(root, 'assets', 'sub'), { recursive: true });
+    await mkdir(join(root, '.hidden'));
+    const chart = await put('assets/sub/chart.png', 'chart');
+    const secret = await put('assets/sub/secret.png', 'secret');
+    await put('.hidden/a.png', 'hidden');
+    await put('../outside.png', 'outside');
+    const doc = await preview('charts.md', '![表](assets/sub/chart.png) ![隐藏](.hidden/a.png) ![外部](../outside.png)');
+    if (doc.kind !== 'markdown') throw new Error(doc.kind);
+    const response = await request(doc.assetBaseUrl + 'assets/sub/chart.png');
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('image/png');
+    expect(await response.text()).toBe('chart');
+    await expect(service.existingPath(chart)).resolves.toBe(chart);
+    await expect(service.existingPath(secret)).rejects.toThrow(denied);
+    for (const path of ['assets/sub/secret.png', '../outside.png', '.hidden/a.png']) {
+      expect((await request(doc.assetBaseUrl + path)).status, path).toBe(404);
+    }
+  });
+
   it('serves HTML with a session-specific policy, same-directory resources and HEAD metadata', async () => {
     const entry = await preview('.index 中文.html', '<h1>Hello</h1>');
     if (entry.kind !== 'html') throw new Error(entry.kind);
@@ -183,6 +207,12 @@ describe('cortana-preview protocol', () => {
     expect(service.canNavigate(entry.previewUrl)).toBe(true);
     expect(service.canNavigate(base + 'next.htm', entry.previewUrl)).toBe(true);
     expect(service.canNavigate(base + 'style.css')).toBe(false);
+    if (process.platform === 'win32') {
+      for (const bad of ['a%3Astream.htm', 'conout$.htm', 'com0.htm', 'foo/NUL.html', 'aux%20.html', 'D:/page.html']) {
+        expect(service.canNavigate(base + bad)).toBe(false);
+        expect((await request(base + bad)).status).toBe(404);
+      }
+    }
     expect(service.canNavigate('https://invalid')).toBe(false);
     const response = await request(entry.previewUrl);
     expect(response.status).toBe(200);
@@ -214,15 +244,22 @@ describe('cortana-preview protocol', () => {
     await put('.dir/x.js', 'hidden');
     const outside = join(home, 'outside.js');
     await writeFile(outside, 'hidden');
-    await symlink(outside, join(root, 'escape.js'));
-    await symlink(join(root, '.keys'), join(root, 'hidden.js'));
+    const windows = process.platform === 'win32';
+    if (windows) {
+      await symlink(home, join(root, 'escape'), 'junction');
+      await symlink(join(root, '.dir'), join(root, 'hidden'), 'junction');
+    } else {
+      await symlink(outside, join(root, 'escape.js'));
+      await symlink(join(root, '.keys'), join(root, 'hidden.js'));
+    }
     await truncate(await put('large.css'), 20 * MiB + 1);
     for (const path of ['.keys', '.dir/x.js', '%2ekeys', '%00', '../outside.js', '%2e%2e/outside.js', '..%2Foutside.js',
-      'escape.js', 'hidden.js', 'large.css', '%ZZ', '%5Cbad', 'a.html/../a.html']) {
+      windows ? 'escape/outside.js' : 'escape.js', windows ? 'hidden/x.js' : 'hidden.js', 'large.css', '%ZZ', '%5Cbad', 'a.html/../a.html']) {
       expect((await request(base + path)).ok, path).toBe(false);
     }
     await rm(page.path);
-    await symlink(outside, page.path);
+    if (windows) await symlink(home, page.path, 'junction');
+    else await symlink(outside, page.path);
     expect((await request(page.previewUrl)).ok).toBe(false);
   });
 

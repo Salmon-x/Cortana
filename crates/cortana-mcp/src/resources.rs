@@ -3,13 +3,13 @@
 
 use std::{
     cmp::Ordering,
-    fs::{self, Permissions},
-    io,
-    os::unix::fs::PermissionsExt,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
+#[cfg(unix)]
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cortana_core::{BoxError, ToolContext};
@@ -176,6 +176,7 @@ pub(crate) fn write_binary(
         .join(server)
         .join(format!("{prefix}-{}", file_name(uri)));
     files::create_private_parent(&path)?;
+    #[cfg(unix)]
     fs::set_permissions(dir, Permissions::from_mode(0o700))?;
     files::replace_private(&path, bytes)?;
     Ok(path)
@@ -185,7 +186,7 @@ pub(crate) fn write_binary(
 /// `resource` when empty.
 pub(crate) fn file_name(uri: &str) -> String {
     let last = uri.rsplit('/').next().unwrap_or_default();
-    let name = last
+    let mut name = last
         .chars()
         .take(NAME_CHARS)
         .map(|c| {
@@ -196,6 +197,7 @@ pub(crate) fn file_name(uri: &str) -> String {
             }
         })
         .collect::<String>();
+    name.truncate(name.trim_end_matches('.').len());
     if name.is_empty() {
         "resource".to_owned()
     } else {

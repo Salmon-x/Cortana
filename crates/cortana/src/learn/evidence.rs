@@ -144,7 +144,20 @@ impl Reads {
         };
         start <= end
             && self.files.iter().any(|f| {
-                (path == f.canonical || path == f.display_path || path == f.relative)
+                let matches = |candidate: &str| {
+                    #[cfg(windows)]
+                    {
+                        crate::policy::same(
+                            std::path::Path::new(path),
+                            std::path::Path::new(candidate),
+                        )
+                    }
+                    #[cfg(unix)]
+                    {
+                        path == candidate
+                    }
+                };
+                (matches(&f.canonical) || matches(&f.display_path) || matches(&f.relative))
                     && f.start <= start
                     && end <= f.end
             })
@@ -318,4 +331,23 @@ impl Hook for EvidenceLedger {
         }
         Ok(None)
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn verified_file_coordinates_accept_windows_aliases_only_within_read_ranges() {
+    let ledger = EvidenceLedger::default();
+    ledger.file(
+        r"\\?\C:\repo\src\main.rs".into(),
+        r"C:\repo\src\main.rs".into(),
+        r"src\main.rs".into(),
+        2,
+        5,
+    );
+    let reads = ledger.reads.lock().unwrap();
+    assert!(reads.verified(r"file:c:\REPO\SRC\main.rs:2-5"));
+    assert!(reads.verified(r"file:\\?\c:\repo\src\MAIN.rs:3"));
+    assert!(reads.verified("file:SRC/main.rs:4"));
+    assert!(!reads.verified(r"file:c:\repo\src\main.rs:1-5"));
+    assert!(!reads.verified(r"file:D:\repo\src\main.rs:3"));
 }

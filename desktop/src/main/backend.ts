@@ -1,15 +1,18 @@
+import { platform } from 'node:process';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { isActiveChannel, type BackendState, type DesktopUpdate } from '../shared/desktop.js';
 import {
   methods, readChannels, readEvent, readRestartedChannel, readSavedChannel, readStatus, withChannel, type Params,
 } from '../shared/protocol.js';
+import { createWindowsJob } from './win-job.js';
 import { Lines, Rpc } from './ndjson.js';
 import { RestartBackoff } from './restart-backoff.js';
-import { redactDiagnostic, type DiagnosticLog } from './system.js';
+import { backendCommand, redactDiagnostic, type DiagnosticLog } from './system.js';
 
 interface Child {
   process: ChildProcessWithoutNullStreams;
   closed: Promise<void>;
+  job?: ReturnType<typeof createWindowsJob>;
 }
 
 export class Backend {
@@ -52,21 +55,38 @@ export class Backend {
     });
     const args = config ? ['--config', config, 'desktop'] : ['desktop'];
     let process: ChildProcessWithoutNullStreams;
+    let job: Child['job'];
     const startupFailed = (error: NodeJS.ErrnoException) => {
       const message = this.#redact(`无法启动 Cortana 后端（${error.code ?? '启动失败'}）：${bin}`);
       this.log.add(message);
       if (this.state.phase !== 'stopping') this.#set({ phase: 'fatal', error: message });
     };
     try {
-      process = spawn(bin, args, { cwd, env, stdio: 'pipe', detached: true });
+      const command = backendCommand(bin, args, env);
+      if (platform === 'win32') job = createWindowsJob();
+      process = spawn(command.bin, command.args, {
+        cwd, env: command.env, stdio: 'pipe', detached: platform !== 'win32', windowsHide: true,
+      });
+      if (job && process.pid) {
+        try {
+          job.assign(process.pid);
+        } catch (error) {
+          // Fail closed if job assignment is unavailable. Use the live child
+          // handle only, never look up a process by PID on an exit callback.
+          process.on('error', () => {});
+          if (process.exitCode === null && process.signalCode === null) process.kill('SIGKILL');
+          throw error;
+        }
+      }
     } catch (error) {
+      job?.close();
       startupFailed(error as NodeJS.ErrnoException);
       this.#finish(restart);
       return;
     }
     let resolveClosed!: () => void;
     const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
-    const child = { process, closed };
+    const child = { process, closed, job };
     this.#child = child;
     const stdout = new Lines((line) => {
       if (line && !this.#rpc.receive(line)) this.log.add('后端发送了一条无效的 NDJSON 记录');
@@ -90,6 +110,7 @@ export class Backend {
       drainTimer.unref();
     });
     process.once('close', (code, signal) => {
+      child.job?.close();
       clearTimeout(drainTimer);
       stdout.finish();
       stderr.finish();
@@ -182,6 +203,7 @@ export class Backend {
   }
 
   #fatal(error: string) {
+    if (platform === 'win32' && error.includes('was not found. Create it')) this.#allowRetry = false;
     this.#set({ phase: 'fatal', error });
     if (this.#child) void this.#stopChild(this.#child);
   }
@@ -233,6 +255,11 @@ export class Backend {
 function signalGroup(child: Child, signal: NodeJS.Signals) {
   const pid = child.process.pid;
   if (!pid) return;
+  if (platform === 'win32') {
+    if (signal === 'SIGKILL' && child.job) child.job.terminate();
+    else if (child.process.exitCode === null && child.process.signalCode === null) child.process.kill(signal);
+    return;
+  }
   try {
     // Only the process group created by start() belongs to this app.
     process.kill(-pid, signal);

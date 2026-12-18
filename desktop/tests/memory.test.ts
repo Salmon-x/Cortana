@@ -32,6 +32,18 @@ describe('memory paths', () => {
     await writeFile(join(data, 'outside.txt'), 'outside');
     await writeFile(join(root, '.hidden.md'), 'hidden');
     await writeFile(join(root, 'safe.md'), 'inside');
+    if (process.platform === 'win32') {
+      // Junctions exercise reparse-point checks without requiring Developer Mode.
+      await symlink(data, join(root, 'escape'), 'junction');
+      await symlink(root, join(root, 'topics/cycle'), 'junction');
+      const notes = (await MemoryNotes.open(data))!;
+      expect((await notes.list('')).map(({ path }) => path)).toEqual(['safe.md']);
+      for (const path of [join(data, 'outside.txt'), '../outside.txt', '..\\\\outside.txt', '.hidden.md', 'escape/outside.txt', 'safe.md:stream']) {
+        await expect(notes.read(path)).rejects.toThrow();
+      }
+      await expect(notes.read('safe.md')).resolves.toBe('inside');
+      return;
+    }
     await symlink(join(data, 'outside.txt'), join(root, 'escape.md'));
     await symlink(join(root, '.hidden.md'), join(root, 'hidden-alias.md'));
     await symlink(join(root, 'safe.md'), join(root, 'inside.md'));
@@ -53,7 +65,7 @@ describe('memory paths', () => {
     await expect(notes.read('binary.txt')).rejects.toThrow();
     await rm(root, { recursive: true });
     await mkdir(join(data, 'elsewhere'));
-    await symlink(join(data, 'elsewhere'), root);
+    await symlink(join(data, 'elsewhere'), root, process.platform === 'win32' ? 'junction' : 'dir');
     await expect(MemoryNotes.open(data)).rejects.toThrow();
   });
 });

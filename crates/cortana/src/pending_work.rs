@@ -1,9 +1,8 @@
 //! Foreground work saved across a graceful process exit.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufReader},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -175,6 +174,7 @@ impl PendingWorkStore {
                 } else {
                     write(&directory, &path, &pending)?;
                 }
+                #[cfg(unix)]
                 File::open(directory)?.sync_all()?;
             }
             Ok(result)
@@ -184,8 +184,7 @@ impl PendingWorkStore {
 }
 
 fn lock(directory: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .mode(0o600)
+    let file = cortana_platform::private_options()
         .create(true)
         .truncate(false)
         .write(true)
@@ -202,13 +201,10 @@ fn write(directory: &Path, path: &Path, pending: &PendingFile) -> io::Result<()>
         Err(error) => return Err(error),
     }
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .mode(0o600)
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
+        let mut file = cortana_platform::create_private(&temp)?;
         serde_json::to_writer(&mut file, pending)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)
     })();
     if result.is_err() {
@@ -221,6 +217,30 @@ fn write(directory: &Path, path: &Path, pending: &PendingFile) -> io::Result<()>
 mod tests {
     use super::*;
     use crate::test_support::Temp;
+
+    #[test]
+    fn repeated_publication_leaves_no_open_temp_file() {
+        let temp = Temp::new();
+        let path = temp.0.join(FILE_NAME);
+        for version in [1, 2] {
+            write(
+                &temp.0,
+                &path,
+                &PendingFile {
+                    version,
+                    items: Vec::new(),
+                },
+            )
+            .unwrap();
+            assert!(!temp.0.join(TEMP_NAME).exists());
+            assert_eq!(
+                serde_json::from_slice::<PendingFile>(&fs::read(&path).unwrap())
+                    .unwrap()
+                    .version,
+                version
+            );
+        }
+    }
 
     fn continuation(channel: &str, interrupted_tool: bool) -> PendingTurn {
         PendingTurn {

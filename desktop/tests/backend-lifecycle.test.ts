@@ -8,6 +8,8 @@ import { Backend } from '../src/main/backend';
 import { DiagnosticLog } from '../src/main/system';
 
 const { spawn } = vi.hoisted(() => ({ spawn: vi.fn() }));
+// Synthetic PIDs must never be assigned to real kernel jobs.
+vi.mock('../src/main/win-job.js', () => ({ createWindowsJob: () => undefined }));
 vi.mock('node:child_process', async (importOriginal) => ({
   ...await importOriginal<typeof import('node:child_process')>(), spawn,
 }));
@@ -19,6 +21,7 @@ const signal = vi.fn<typeof process.kill>();
 
 function fakeChild(pid: number) {
   const child = Object.assign(new EventEmitter(), {
+    kill: (name: NodeJS.Signals) => signal(pid, name),
     pid, stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
     exitCode: null as number | null, signalCode: null as string | null,
     send(event: object) { child.stdout.write(JSON.stringify(event) + '\n'); },
@@ -115,11 +118,11 @@ it('waits 12 seconds after EOF and 3 after SIGTERM before escalating', async () 
   await vi.advanceTimersByTimeAsync(11_999);
   expect(signal).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
-  expect(signal).toHaveBeenCalledExactlyOnceWith(-child().pid, 'SIGTERM');
+  expect(signal).toHaveBeenCalledExactlyOnceWith(process.platform === 'win32' ? child().pid : -child().pid, 'SIGTERM');
   await vi.advanceTimersByTimeAsync(2999);
   expect(signal).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1);
-  expect(signal).toHaveBeenLastCalledWith(-child().pid, 'SIGKILL');
+  expect(signal).toHaveBeenLastCalledWith(process.platform === 'win32' ? child().pid : -child().pid, 'SIGKILL');
   child().close();
   await done;
   expect(backend.state.retryAt).toBeNull();
@@ -133,6 +136,6 @@ it('finishes early on exit and exposes the stopping-channels state', async () =>
   child().close(0);
   await done;
   expect(backend.state).toMatchObject({ phase: 'exited', stoppingChannels: false, retryAt: null });
-  expect(signal).not.toHaveBeenCalledWith(-child().pid, 'SIGTERM');
+  expect(signal).not.toHaveBeenCalledWith(process.platform === 'win32' ? child().pid : -child().pid, 'SIGTERM');
   expect(vi.getTimerCount()).toBe(0);
 });

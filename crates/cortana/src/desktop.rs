@@ -4,10 +4,12 @@ mod history;
 mod prompts;
 mod stdio;
 
+#[cfg(test)]
+use std::fs;
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{File, TryLockError},
     num::NonZeroU64,
     path::Path,
     pin::pin,
@@ -166,8 +168,8 @@ pub(super) fn lock(data_dir: &Path) -> Result<File, BoxError> {
     };
     let path = dir.join("desktop.lock");
     let file = (|| {
-        fs::create_dir_all(dir)?;
-        OpenOptions::new()
+        cortana_platform::private_dir(dir)?;
+        cortana_platform::private_options()
             .write(true)
             .create(true)
             .truncate(false)

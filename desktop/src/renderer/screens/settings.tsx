@@ -1,3 +1,4 @@
+import { isWindows, revealLabel } from '../platform';
 import { useCallback, useState } from 'react';
 import type { BackendState, Preferences } from '../../shared/desktop.js';
 import { api } from '../api';
@@ -34,13 +35,13 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
       <label className="setting-row"><span>桌面通知<small>窗口未聚焦时提醒</small></span>
         <input type="checkbox" role="switch" checked={prefs.notifications}
           onChange={(event) => action(save({ notifications: event.target.checked }))} /></label>
-      <label className="setting-row"><span>全局快捷键<small>⌃ ⌥ 空格 · 显示或隐藏窗口</small></span>
+      <label className="setting-row"><span>全局快捷键<small>{isWindows ? 'Ctrl + Alt + 空格' : '⌃ ⌥ 空格'} · 显示或隐藏窗口</small></span>
         <input type="checkbox" role="switch" checked={prefs.globalShortcut}
           onChange={(event) => action(save({ globalShortcut: event.target.checked }))} /></label>
-      <label className="setting-row"><span>登录时启动（在后台）{!loginItemAvailable && <small>仅打包版可用</small>}</span>
+      {!isWindows && <label className="setting-row"><span>登录时启动（在后台）{!loginItemAvailable && <small>仅打包版可用</small>}</span>
         <input type="checkbox" role="switch" aria-label="登录时启动（在后台）"
           disabled={!loginItemAvailable} checked={loginItemAvailable && prefs.openAtLogin}
-          onChange={(event) => action(save({ openAtLogin: event.target.checked }))} /></label>
+          onChange={(event) => action(save({ openAtLogin: event.target.checked }))} /></label>}
       <label className="setting-row"><span>退出时确认</span>
         <input type="checkbox" role="switch" checked={prefs.confirmQuit}
           onChange={(event) => action(save({ confirmQuit: event.target.checked }))} /></label>
@@ -50,13 +51,13 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
       <div className="path-section"><h3>配置文件</h3><p className="path">{config}</p>
         <div className="actions">
           <button className="button" onClick={() => action(api.openConfig())}>打开配置文件</button>
-          <button className="button quiet" onClick={() => action(api.reveal({ kind: 'config' }))}>在访达中显示</button>
+          <button className="button quiet" onClick={() => action(api.reveal({ kind: 'config' }))}>{revealLabel}</button>
         </div>
       </div>
       {status && <div className="path-section"><h3>数据目录</h3><p className="path">{status.data_dir}</p>
         <div className="actions">
           <button className="button" onClick={editDirectory}>更改目录</button>
-          <button className="button quiet" onClick={() => action(api.reveal({ kind: 'data' }))}>在访达中显示</button>
+          <button className="button quiet" onClick={() => action(api.reveal({ kind: 'data' }))}>{revealLabel}</button>
         </div>
       </div>}
     </section>

@@ -266,6 +266,7 @@ dependencies = [
  "cortana-live",
  "cortana-mcp",
  "cortana-memory",
+ "cortana-platform",
  "cortana-provider-openai",
  "cortana-provider-typesafe",
  "cortana-shell",
@@ -284,6 +285,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -292,6 +294,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "cortana-platform",
  "rusqlite",
  "serde",
  "serde_json",
@@ -320,6 +323,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "cortana-core",
+ "cortana-platform",
  "serde",
  "serde_json",
  "tokio",
@@ -344,6 +348,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "cortana-core",
+ "cortana-platform",
  "libc",
  "serde",
  "serde_json",
@@ -371,7 +376,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "cortana-core",
- "libc",
+ "cortana-platform",
  "reqwest",
  "rmcp",
  "serde",
@@ -395,6 +400,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cortana-platform"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "process-wrap",
+ "tokio",
+ "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -429,10 +445,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "cortana-core",
+ "cortana-platform",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -443,6 +461,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "cortana-core",
+ "cortana-platform",
  "percent-encoding",
  "rand 0.10.4",
  "rustix",

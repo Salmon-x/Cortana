@@ -1,21 +1,32 @@
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt};
 
+#[cfg(unix)]
 use rmcp::model::CallToolResponse;
+#[cfg(unix)]
 use serde_json::Map;
+#[cfg(unix)]
 use tokio::io::AsyncBufReadExt;
 
 use super::*;
+#[cfg(unix)]
 use crate::{
     catalog,
-    connect::{Changes, Connection, Connector, Transports, Watcher},
+    connect::{Changes, Connection, Connector, Transports},
     credentials::Credentials,
     render,
-    testing::{TempDir, server, transport},
+    testing::TempDir,
+};
+use crate::{
+    connect::Watcher,
+    testing::{server, transport},
 };
 
 /// A pre-2026 stdio server in `sh`: it rejects `server/discover`, so the client falls back to
 /// `initialize`, then answers `tools/list` and `tools/call`. Its grandchild keeps the pipes
 /// open until `terminate` stops the group.
+#[cfg(unix)]
 const LEGACY_SERVER: &str = r#"
 sleep 30 &
 echo "fake server up" >&2
@@ -35,6 +46,7 @@ while IFS= read -r line; do
 done
 "#;
 
+#[cfg(unix)]
 fn sh(script: &str) -> Transport {
     Transport::Stdio {
         command: "sh".into(),
@@ -58,6 +70,7 @@ async fn start(transport: &Transport) -> ConnectError {
 
 /// Starts `sh -c "<script>; echo ready; wait"` leading its own group and waits for `ready`, so
 /// its background jobs exist. A task reaps the shell, as rmcp does for a real server.
+#[cfg(unix)]
 async fn group(script: &str) -> u32 {
     let mut child = Command::new("sh")
         .args(["-c", &format!("{script} echo ready; wait")])
@@ -75,6 +88,7 @@ async fn group(script: &str) -> u32 {
 }
 
 /// Whether the group empties within `within`.
+#[cfg(unix)]
 async fn gone(pgid: u32, within: Duration) -> bool {
     let deadline = time::Instant::now() + within;
     while time::Instant::now() < deadline {
@@ -133,6 +147,7 @@ fn extension_mode_uses_effective_arguments_and_truthy_environment() {
     assert!(!is_playwright_extension(&config));
 }
 
+#[cfg(unix)]
 #[test]
 fn browser_window_launchers_quote_targets_and_preserve_arguments() {
     let dir = TempDir::new();
@@ -225,6 +240,7 @@ fn browser_window_launchers_quote_targets_and_preserve_arguments() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn launcher_setup_skips_ineligible_servers_and_invalid_paths() {
     let dir = TempDir::new();
@@ -293,6 +309,7 @@ fn launcher_setup_skips_ineligible_servers_and_invalid_paths() {
     assert_eq!(fs::read_dir(launchers_dir).unwrap().count(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stdio_connect_passes_wrapped_paths_and_falls_back_on_io_errors() {
     for blocked in [false, true] {
@@ -331,6 +348,7 @@ async fn stdio_connect_passes_wrapped_paths_and_falls_back_on_io_errors() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_legacy_server_negotiates_lists_calls_and_terminates() {
     let (server, transport) = ("legacy".parse().unwrap(), sh(LEGACY_SERVER));
@@ -373,6 +391,7 @@ async fn a_legacy_server_negotiates_lists_calls_and_terminates() {
     process.terminate(Duration::from_secs(5)).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_server_that_exits_reports_its_stderr() {
     let error = start(&sh("echo 'GITHUB_TOKEN is not set' >&2; exit 3")).await;
@@ -403,6 +422,7 @@ async fn a_missing_command_cannot_start() {
     assert_eq!(error.stderr, "");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn terminating_a_group_stops_its_grandchildren() {
     let pgid = group("sleep 30 & sleep 30 &").await;
@@ -411,6 +431,7 @@ async fn terminating_a_group_stops_its_grandchildren() {
     assert!(gone(pgid, Duration::from_secs(2)).await);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn terminating_kills_a_group_that_ignores_sigterm() {
     let pgid = group("trap '' TERM; sleep 30 &").await;
@@ -420,6 +441,7 @@ async fn terminating_kills_a_group_that_ignores_sigterm() {
     assert!(gone(pgid, Duration::from_secs(2)).await);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dropping_a_group_kills_it() {
     let pgid = group("sleep 30 & sleep 30 &").await;

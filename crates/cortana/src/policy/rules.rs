@@ -22,12 +22,23 @@ pub(crate) struct FilePattern {
 
 impl FilePattern {
     pub(crate) fn parse(raw: &str, home: Option<&Path>) -> Result<Self, BoxError> {
-        let (raw, subtree) = match raw.strip_suffix("/**") {
-            Some("") => ("/", true),
-            Some(dir) => (dir, true),
-            None => (raw, false),
+        let dir = raw.strip_suffix("/**");
+        #[cfg(windows)]
+        let dir = dir.or_else(|| raw.strip_suffix(r"\**"));
+        let subtree = dir.is_some();
+        let raw = match dir {
+            Some("") => "/",
+            // Keep the separator so a drive root cannot become drive-relative.
+            #[cfg(windows)]
+            Some(dir) if dir.ends_with(':') => &raw[..raw.len() - 2],
+            Some(dir) => dir,
+            None => raw,
         };
-        if raw.contains(['*', '?', '[', ']']) {
+        #[cfg(windows)]
+        let pattern = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        #[cfg(unix)]
+        let pattern = raw;
+        if pattern.contains(['*', '?', '[', ']']) {
             return Err("Only a trailing /** path pattern is supported.".into());
         }
         let path = expand(raw, home)?;

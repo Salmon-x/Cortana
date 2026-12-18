@@ -371,7 +371,7 @@ async function run() {
     event('turn_started', { turn: turn.id });
     announce();
     if (turn.text === '模拟连接中断') {
-      later(() => process.exit(9), 100);
+      later(() => process.exit(1), 100);
       return;
     }
     if (turn.text === '模拟回复失败') {
@@ -604,7 +604,7 @@ async function run() {
   writeFileSync(join(data, 'fake-backend.pid'), String(process.pid));
   if (process.env.CORTANA_FAKE_WORKER === '1') {
     // Deliberately leaves a worker in the backend's process group for the shutdown test.
-    const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
     if (worker.pid) writeFileSync(join(data, 'fake-worker.pid'), String(worker.pid));
     worker.unref();
   }

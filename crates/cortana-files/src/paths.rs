@@ -1,10 +1,12 @@
 use std::{
     borrow::Cow,
-    fs, io,
+    io,
     path::{Component, Path, PathBuf},
 };
 
 use cortana_core::ToolError;
+#[cfg(unix)]
+use std::fs;
 
 /// Expand the owner’s home shorthand and validate the resulting absolute path.
 pub fn expand(path: &str, home: Option<&Path>) -> Result<PathBuf, ToolError> {
@@ -12,22 +14,42 @@ pub fn expand(path: &str, home: Option<&Path>) -> Result<PathBuf, ToolError> {
         return Err("path must be nonempty and cannot contain NUL bytes.".into());
     }
     let path = if let Some(suffix) = path.strip_prefix('~') {
-        if !suffix.is_empty() && !suffix.starts_with('/') {
-            return Err("Only ~ and ~/ can be expanded in a file path.".into());
+        let relative = suffix
+            .strip_prefix(std::path::is_separator)
+            .or_else(|| suffix.is_empty().then_some(""))
+            .ok_or("Expected ~ or a path below ~/")?;
+        if relative.starts_with(['/', '\\'])
+            || Path::new(relative).is_absolute()
+            || matches!(
+                Path::new(relative).components().next(),
+                Some(std::path::Component::Prefix(_))
+            )
+        {
+            return Err("Expected a relative path after ~/".into());
         }
         let home = home
             .filter(|home| home.is_absolute())
             .ok_or("Cannot expand ~ because HOME is unavailable.")?;
-        home.join(suffix.trim_start_matches('/'))
+        home.join(relative)
     } else {
         PathBuf::from(path)
     };
     if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err("Expected an absolute path or a path starting with ~/.".into());
     }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        // Never open device names, network shares or alternate data streams as ordinary files.
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            || path.components().any(|part| matches!(part, Component::Normal(name) if !cortana_platform::is_local_path_component(name))) {
+            return Err("Expected a local drive path to an ordinary Windows file.".into());
+        }
+    }
     Ok(path)
 }
 
+#[cfg(unix)]
 fn push_component(path: &mut PathBuf, component: Component<'_>) {
     match component {
         Component::ParentDir => {
@@ -38,7 +60,14 @@ fn push_component(path: &mut PathBuf, component: Component<'_>) {
     }
 }
 
+/// Resolve local files and missing descendants without following network mappings.
+#[cfg(windows)]
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    cortana_platform::resolve_local_path_no_network(path)
+}
+
 /// Resolve symbolic links, including those in ancestors of a missing target.
+#[cfg(unix)]
 pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     let mut base = path;
     let mut missing = Vec::new();
@@ -81,5 +110,28 @@ pub(super) fn shown(path: &Path) -> Cow<'_, str> {
         format!("{path:?}").into()
     } else {
         Cow::Borrowed(text)
+    }
+}
+
+#[test]
+fn home_expansion_never_replaces_the_base() {
+    let home = std::env::temp_dir();
+    let parse = |raw: &str| expand(raw, Some(&home)).ok();
+    assert_eq!(parse("~"), Some(home.clone()));
+    assert_eq!(parse("~/notes"), Some(home.join("notes")));
+    for bad in ["~//etc/passwd", r"~/\Windows"] {
+        assert!(parse(bad).is_none(), "{bad}");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(parse(r"~\notes"), Some(home.join("notes")));
+        for bad in [
+            r"~\\Windows\System32",
+            r"~\D:\secret.txt",
+            r"~/D:\secret.txt",
+            r"~\C:foo",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
     }
 }

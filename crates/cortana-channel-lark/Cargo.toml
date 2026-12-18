@@ -18,3 +18,7 @@ url = "2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+cortana-platform.workspace = true

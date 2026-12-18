@@ -1,7 +1,5 @@
 use std::{
-    fmt,
-    fs::{self, OpenOptions},
-    io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -92,18 +90,32 @@ impl LarkArchive {
                             "archive files must be regular files",
                         )));
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        #[cfg(windows)]
+                        if name == "archive.db" {
+                            match cortana_platform::create_private(&candidate) {
+                                Ok(file) => drop(file),
+                                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                                    private_mode(&candidate, 0o600).map_err(archive_error)?;
+                                }
+                                Err(error) => return Err(archive_error(error)),
+                            }
+                        }
+                    }
                     Err(error) => return Err(archive_error(error)),
                 }
             }
-            let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(false);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(&path)
+                    .map_err(archive_error)?;
             }
-            options.open(&path).map_err(archive_error)?;
             let connection = Connection::open(path).map_err(archive_error)?;
             connection
                 .busy_timeout(BUSY_TIMEOUT)

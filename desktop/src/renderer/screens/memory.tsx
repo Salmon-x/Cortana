@@ -1,3 +1,4 @@
+import { revealLabel } from '../platform';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
 import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useMinWidth, useResource, type Notify } from '../components';
@@ -106,7 +107,7 @@ export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: b
       <label className="search-input"><Icon name="search" /><input aria-label="搜索记忆"
         placeholder="搜索笔记名称或内容" value={draft} onChange={(event) => setDraft(event.target.value)} /></label>
       <button className="button" onClick={() => void api.reveal({ kind: 'memory', path })
-        .catch((error) => notify(errorText(error), true))}><Icon name="folder" />在访达中显示</button>
+        .catch((error) => notify(errorText(error), true))}><Icon name="folder" />{revealLabel}</button>
     </div>
     <ErrorLine>{sleep.error}</ErrorLine>
     {sleep.summary !== null && <details className="surface sleep-summary" open>

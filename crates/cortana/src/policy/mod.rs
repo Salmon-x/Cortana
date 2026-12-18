@@ -19,6 +19,8 @@ pub(crate) use claude_code::{
 pub(crate) use judge::{
     AutoJudge, BROWSER_REVIEW_FAILED, JUDGE_CHOICES, decide_browser as review_browser_action,
 };
+#[cfg(windows)]
+pub(crate) use paths::strip_root;
 pub(crate) use paths::{LocalPaths, hidden_path, hides_command_text, same, under};
 pub(crate) use rules::{FilePattern, FileRules, ShellRules};
 pub(crate) use secrets::{contains_secret, redact_secrets};
@@ -246,6 +248,48 @@ pub(crate) struct ShellPolicy {
 }
 
 impl ShellPolicy {
+    // Windows grants bind the complete command and its working directory.
+    // A zsh command prefix is not a PowerShell security boundary.
+    fn authorize_powershell(
+        &self,
+        cwd: &Path,
+        command: &str,
+        topic: impl FnOnce(&CommandLine<'_>) -> bool,
+    ) -> Verdict {
+        if hidden_path(cwd) || hides_command_text(command) {
+            return Verdict::ask("命令或目录包含无法原样显示的字符", true);
+        }
+        #[cfg(windows)]
+        let resolved_cwd = match cortana_platform::resolve_local_dir_no_network(cwd) {
+            Ok(path) => path,
+            #[cfg(test)]
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => paths::lexical(cwd),
+            Err(_) => return Verdict::ask("工作目录必须是本机目录", true),
+        };
+        #[cfg(unix)]
+        let resolved_cwd = cortana_files::resolve(cwd).unwrap_or_else(|_| paths::lexical(cwd));
+        if hidden_path(&resolved_cwd) {
+            return Verdict::ask("命令或目录包含无法原样显示的字符", true);
+        }
+        if self.local.paths.classify(cwd, &resolved_cwd) == PathClass::SensitiveCredential {
+            return Verdict::ask("访问敏感凭据或私密库", true);
+        }
+
+        let trimmed = command.trim();
+        let matches = |entries: &[String]| {
+            !trimmed.is_empty() && entries.iter().any(|entry| entry.trim() == trimmed)
+        };
+        if matches(&self.rules.ask) {
+            Verdict::ask("Windows PowerShell 命令需要单次确认", true)
+        } else if matches(&self.rules.allow) {
+            Verdict::Allow("allow_list")
+        } else if topic(&CommandLine::parse(command)) {
+            Verdict::Allow("owner_topic")
+        } else {
+            Verdict::ask("Windows PowerShell 命令需要确认", false)
+        }
+    }
+
     pub(crate) async fn authorize(
         &self,
         ctx: &ToolContext,
@@ -254,6 +298,12 @@ impl ShellPolicy {
     ) -> (Verdict, Option<&'static str>) {
         if self.mode == ApprovalMode::Allow {
             return (Verdict::Allow("allow_all"), None);
+        }
+        if cfg!(windows) {
+            return (
+                self.authorize_powershell(request.cwd, request.command, topic),
+                None,
+            );
         }
         let (cwd, command) = (request.cwd, request.command);
         let line = CommandLine::parse(command);

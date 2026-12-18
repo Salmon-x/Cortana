@@ -15,7 +15,7 @@ pub(super) async fn open(data_dir: &Path) -> Result<SqliteTapeStore, BoxError> {
     } else {
         data_dir
     };
-    fs::create_dir_all(data_dir)?;
+    cortana_platform::private_dir(data_dir)?;
     let database = data_dir.join("transcripts.db");
     let store = SqliteTapeStore::open(&database)
         .map_err(|error| format!("Could not open {} ({error})", database.display()))?;
@@ -50,7 +50,14 @@ pub(super) async fn open(data_dir: &Path) -> Result<SqliteTapeStore, BoxError> {
 async fn migration_lock(data_dir: &Path) -> io::Result<File> {
     let data_dir = data_dir.to_owned();
     tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
         let directory = File::open(data_dir)?;
+        #[cfg(windows)]
+        let directory = cortana_platform::private_options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(data_dir.join("transcripts.migration.lock"))?;
         directory.lock()?;
         Ok(directory)
     })

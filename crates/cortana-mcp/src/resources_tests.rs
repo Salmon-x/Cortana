@@ -100,6 +100,7 @@ async fn reads(harness: &Harness) -> Vec<Value> {
     events
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -188,6 +189,8 @@ fn file_names_keep_safe_characters_of_the_last_segment() {
     assert_eq!(file_name("notes://files/photo.png"), "photo.png");
     assert_eq!(file_name("notes://files/my photo?.png"), "my_photo_.png");
     assert_eq!(file_name("notes://files/"), "resource");
+    assert_eq!(file_name("notes://files/note..."), "note");
+    assert_eq!(file_name("notes://files/..."), "resource");
     assert_eq!(file_name("urn:x:y"), "urn_x_y");
     assert_eq!(file_name(&format!("x://{}", "a".repeat(300))).len(), 100);
 }
@@ -204,8 +207,11 @@ fn binary_files_are_private() {
     assert_eq!(rest, "photo.png");
     assert_eq!(prefix.len(), 12);
     assert!(prefix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    #[cfg(unix)]
     assert_eq!(mode(&path), 0o600);
+    #[cfg(unix)]
     assert_eq!(mode(&root.join("notes")), 0o700);
+    #[cfg(unix)]
     assert_eq!(mode(&root), 0o700);
 
     // The same bytes land in the same file.
