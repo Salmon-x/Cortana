@@ -33,6 +33,21 @@ fn minimal_config_uses_defaults() {
     let defaults = OpenAiConfig::default();
     assert_eq!(config.data_dir, Path::new(CONFIG_DIR));
     assert_eq!(config.persona, DEFAULT_PERSONA);
+    for clause in [
+        "carry out the necessary steps directly with your available tools",
+        "Do not ask the owner to repeat permission in chat",
+        "turn an executable task into advice or manual instructions",
+        "generic disclaimers, defensive caveats, or vague claims of internal limitations",
+        "key information is genuinely missing",
+        "real irreversible high risk",
+        "a tool or permission boundary blocks execution",
+        "a real platform constraint applies",
+    ] {
+        assert!(
+            config.persona.contains(clause),
+            "{clause:?} missing from DEFAULT_PERSONA"
+        );
+    }
     assert_eq!(config.max_steps, None);
     assert_eq!(config.live.idle, Duration::from_secs(30 * 60));
     assert_eq!(config.live.offset.to_string(), "+00:00");
