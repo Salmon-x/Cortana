@@ -164,7 +164,7 @@ async fn seed(
 }
 
 #[tokio::test]
-async fn fast_path_silences_policy_and_quota_without_a_model_and_preserves_owner_resolution() {
+async fn fast_path_silences_policy_and_quota_without_a_model_and_allows_owner_followup() {
     let temp = Temp::new();
     let fixture = LarkFixture::new(&temp);
     let model = Arc::new(Script::default());
@@ -214,7 +214,7 @@ async fn fast_path_silences_policy_and_quota_without_a_model_and_preserves_owner
         );
     }
     let client = LarkClient::open(defaults).await.unwrap();
-    let item = seed(&client, &fixture, "owner_replied", "版本号").await;
+    let item = seed(&client, &fixture, "owner_followup", "版本号").await;
     let owner = client.identify().await.unwrap();
     let chat = Chat {
         chat_id: item.message.chat_id.clone(),
@@ -231,19 +231,32 @@ async fn fast_path_silences_policy_and_quota_without_a_model_and_preserves_owner
         .unwrap()
         .messages;
     client.archive().ingest(chat, messages, None).await.unwrap();
-    handler.handle_actionable(item, &client).await.unwrap();
     assert_eq!(
         client
             .archive()
-            .action("owner_replied")
+            .action("owner_followup")
             .await
             .unwrap()
             .unwrap()
             .status,
-        ActionStatus::Done
+        ActionStatus::Pending
     );
-    assert!(model.requests.lock().unwrap().is_empty());
-    assert_eq!(fixture.calls("reply"), 0);
+    model.set([
+        Ok(answer(triage().to_string())),
+        Ok(answer(draft().to_string())),
+    ]);
+    handler.handle_actionable(item, &client).await.unwrap();
+    assert_eq!(
+        client
+            .archive()
+            .action("owner_followup")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ActionStatus::Replied
+    );
+    assert_eq!(fixture.calls("reply"), 1);
 }
 
 #[tokio::test]
@@ -491,10 +504,7 @@ async fn handler_rechecks_owner_and_peer_between_draft_and_send() {
     let model = Arc::new(Script::default());
     let handler = LarkHandler(build_app(&temp, model.clone()));
     let client = LarkClient::open(config(&temp, &fixture)).await.unwrap();
-    for (id, sender, reason) in [
-        ("abort_owner", "ou_owner", "owner_replied"),
-        ("abort_peer", "ou_peer", "peer_superseded"),
-    ] {
+    for (id, sender) in [("abort_peer", "ou_peer"), ("allow_owner", "ou_owner")] {
         let item = seed(&client, &fixture, id, "版本情况").await;
         fixture.messages(
             &item.message.chat_id,
@@ -507,14 +517,21 @@ async fn handler_rechecks_owner_and_peer_between_draft_and_send() {
             Ok(answer(triage().to_string())),
             Ok(answer(draft().to_string())),
         ]);
+        let replies_before = fixture.calls("reply");
         handler.handle_actionable(item, &client).await.unwrap();
         let action = client.archive().action(id).await.unwrap().unwrap();
-        assert_eq!(
-            (action.status, action.assessment.reason.as_str()),
-            (ActionStatus::Done, reason)
-        );
+        if sender == "ou_peer" {
+            assert_eq!(
+                (action.status, action.assessment.reason.as_str()),
+                (ActionStatus::Done, "peer_superseded")
+            );
+            assert_eq!(fixture.calls("reply"), replies_before);
+        } else {
+            assert_eq!(action.status, ActionStatus::Replied);
+            assert_eq!(action.sent_message_id.as_deref(), Some("om_sent"));
+            assert_eq!(fixture.calls("reply"), replies_before + 1);
+        }
     }
-    assert_eq!(fixture.calls("reply"), 0);
 }
 
 #[tokio::test]

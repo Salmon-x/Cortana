@@ -113,8 +113,6 @@ pub enum PollStatus {
 pub enum PreSendDecision {
     /// The action is still eligible to send.
     Proceed,
-    /// The real owner already spoke after the target.
-    OwnerAlreadyReplied,
     /// A peer sent another relevant message.
     PeerSentNewMessage,
     /// The target is already resolved or has a recorded reply.
@@ -129,7 +127,6 @@ impl fmt::Display for PreSendDecision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Proceed => "可以发送。",
-            Self::OwnerAlreadyReplied => "主人已经在该会话发言。",
             Self::PeerSentNewMessage => "对方又发了消息，请重新查看会话。",
             Self::AlreadyHandled => "该消息已经处理。",
             Self::QuotaExceeded => "该会话已达到六小时自动代答次数上限。",
@@ -742,12 +739,6 @@ impl LarkClient {
             }
             check.refreshed_at = Some(Instant::now());
             check.start = start;
-        }
-        if archive
-            .owner_spoke_after(&message.chat_id, &message.message_id)
-            .await?
-        {
-            return Ok(PreSendDecision::OwnerAlreadyReplied);
         }
         if archive
             .action(&message.message_id)

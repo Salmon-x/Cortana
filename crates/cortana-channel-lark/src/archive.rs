@@ -192,7 +192,7 @@ impl LarkArchive {
         .await
     }
 
-    /// Insert new messages, update the chat watermark, and resolve actions after owner replies.
+    /// Insert new messages and update the chat watermark.
     ///
     /// A watermark is supplied only by regular polling. A pre-send refresh leaves it unchanged.
     pub async fn ingest(
@@ -247,20 +247,6 @@ impl LarkArchive {
                     )?;
                 }
                 inserted.push(item);
-            }
-            if !inserted.is_empty() {
-                // This also resolves an old peer message that was discovered after the owner's reply.
-                tx.execute(
-                    "UPDATE actions AS a SET status='done', reason='owner_replied', updated_at=?2
-                     FROM messages AS target
-                     WHERE a.chat_id=?1 AND a.status IN ('pending','silent','failed')
-                       AND a.message_id=target.message_id AND EXISTS (
-                        SELECT 1 FROM messages AS owner
-                        WHERE owner.chat_id=a.chat_id AND owner.is_me=1 AND owner.is_bot=0
-                          AND (owner.create_ts,owner.id) > (target.create_ts,target.id)
-                     )",
-                    params![chat.chat_id, inserted_at],
-                )?;
             }
             tx.commit()?;
             Ok(inserted)
@@ -344,12 +330,6 @@ impl LarkArchive {
             tx.commit()?;
             Ok(Some(ActionableMessage { message: target, context }))
         }).await
-    }
-
-    /// Whether the owner spoke after the target in the same chat, excluding Cortana replies.
-    pub async fn owner_spoke_after(&self, chat_id: &str, target_message_id: &str) -> Result<bool> {
-        self.spoke_after(chat_id, target_message_id, "m.is_me=1 AND m.is_bot=0")
-            .await
     }
 
     /// Whether a relevant human peer spoke after the target in the same chat.

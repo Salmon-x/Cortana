@@ -43,10 +43,6 @@ impl Handler for LarkHandler {
         let id = &message.message_id;
         let archive = client.archive();
         let config = client.config();
-        if archive.owner_spoke_after(&message.chat_id, id).await? {
-            archive.mark_done(id, "owner_replied").await?;
-            return Ok(());
-        }
         if archive.action(id).await?.is_some_and(|action| {
             matches!(
                 action.status,
@@ -108,9 +104,6 @@ impl Handler for LarkHandler {
         // The client serializes the final policy/quota check, refresh, and send per chat.
         match client.send_auto_reply(&item, text, assessment).await? {
             ReplyOutcome::Sent(_) | ReplyOutcome::Blocked(PreSendDecision::AlreadyHandled) => (),
-            ReplyOutcome::Blocked(PreSendDecision::OwnerAlreadyReplied) => {
-                archive.mark_done(id, "owner_replied").await?;
-            }
             ReplyOutcome::Blocked(PreSendDecision::PeerSentNewMessage) => {
                 archive.mark_done(id, "peer_superseded").await?;
             }

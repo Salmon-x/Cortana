@@ -584,23 +584,11 @@ async fn archive_orders_minutes_and_late_messages_and_searches_fts_and_cjk() {
         )
         .await
         .unwrap();
-    assert!(
-        !archive
-            .owner_spoke_after(&c.chat_id, "om_latest")
-            .await
-            .unwrap()
-    );
     let bot = Message {
         is_bot: true,
         ..message(&c, "om_prefixed", "ou_owner", timestamp, "prefix")
     };
     archive.ingest(c.clone(), vec![bot], None).await.unwrap();
-    assert!(
-        !archive
-            .owner_spoke_after(&c.chat_id, "om_latest")
-            .await
-            .unwrap()
-    );
     archive
         .ingest(
             c.clone(),
@@ -609,12 +597,6 @@ async fn archive_orders_minutes_and_late_messages_and_searches_fts_and_cjk() {
         )
         .await
         .unwrap();
-    assert!(
-        archive
-            .owner_spoke_after(&c.chat_id, "om_latest")
-            .await
-            .unwrap()
-    );
     let view = archive
         .show_context("om_latest", 1, 2)
         .await
@@ -623,9 +605,22 @@ async fn archive_orders_minutes_and_late_messages_and_searches_fts_and_cjk() {
     assert_eq!(view.before[0].message_id, "om_first");
     assert_eq!(view.after[1].message_id, "om_owner");
     let action = view.action.unwrap();
+    assert_eq!(action.status, ActionStatus::Silent);
     assert_eq!(
-        (action.status, action.assessment.reason.as_str()),
-        (ActionStatus::Done, "owner_replied")
+        archive
+            .list_pending(20)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(message, _)| message.message_id)
+            .collect::<Vec<_>>(),
+        ["om_latest"]
+    );
+    assert!(
+        archive
+            .mark_done("om_latest", "manual resolution")
+            .await
+            .unwrap()
     );
     assert!(archive.list_pending(20).await.unwrap().is_empty());
     assert!(!archive.mark_done("om_latest", "second mark").await.unwrap());
@@ -1095,7 +1090,7 @@ async fn document_prefetch_retries_transient_refresh_failure_on_overlap() {
 }
 
 #[tokio::test]
-async fn pre_send_detects_same_minute_owner_and_new_peer_and_reuses_successful_refresh() {
+async fn pre_send_rechecks_peer_and_allows_owner_followup_for_automatic_and_manual_replies() {
     let fake = Fake::new();
     let client = LarkClient::open(fake.config()).await.unwrap();
     let c = chat("oc", "p2p");
@@ -1134,15 +1129,80 @@ async fn pre_send_detects_same_minute_owner_and_new_peer_and_reuses_successful_r
         json!({"messages":[raw("om_owner","ou_owner","owner replied")]}),
     );
     assert_eq!(
-        client.pre_send_check(&next, false).await.unwrap(),
-        PreSendDecision::OwnerAlreadyReplied
+        client.pre_send_check(&next, true).await.unwrap(),
+        PreSendDecision::Proceed
     );
-    let action = client.archive().action("om_new").await.unwrap().unwrap();
     assert_eq!(
-        (action.status, action.assessment.reason.as_str()),
-        (ActionStatus::Done, "owner_replied")
+        client
+            .archive()
+            .action("om_new")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ActionStatus::Pending
     );
-    assert!(!fake.calls().contains(&"reply".into()));
+    assert!(matches!(
+        client
+            .send_auto_reply(&next, "自动回复", Assessment::default())
+            .await
+            .unwrap(),
+        ReplyOutcome::Sent(_)
+    ));
+    assert_eq!(
+        client
+            .archive()
+            .action("om_new")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ActionStatus::Replied
+    );
+
+    let manual_message = message(
+        &c,
+        "om_manual_target",
+        "ou_peer",
+        next.message.create_ts,
+        "manual",
+    );
+    let manual = client
+        .archive()
+        .ingest(c.clone(), vec![manual_message], None)
+        .await
+        .unwrap()
+        .pop()
+        .map(|message| ActionableMessage {
+            message,
+            context: Vec::new(),
+        })
+        .unwrap();
+    fake.output(
+        "messages-oc",
+        json!({"messages":[
+            raw("om_owner", "ou_owner", "owner replied"),
+            raw("om_owner_manual", "ou_owner", "owner replied again")
+        ]}),
+    );
+    assert_eq!(
+        client.pre_send_check(&manual, false).await.unwrap(),
+        PreSendDecision::Proceed
+    );
+    assert!(matches!(
+        client.send_manual_reply(&manual, "手动回复").await.unwrap(),
+        ReplyOutcome::Sent(_)
+    ));
+    assert_eq!(
+        client
+            .archive()
+            .action("om_manual_target")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ActionStatus::Replied
+    );
 }
 
 #[tokio::test]
@@ -1191,13 +1251,6 @@ async fn send_uses_exact_prefix_and_idempotency_accounts_for_bot_and_enforces_qu
         )
         .await
         .unwrap();
-    assert!(
-        !client
-            .archive()
-            .owner_spoke_after("oc", "om_one")
-            .await
-            .unwrap()
-    );
     assert!(
         client
             .archive()
