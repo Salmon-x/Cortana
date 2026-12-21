@@ -16,7 +16,7 @@ use cortana_core::{Tool, tool};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{INDEX, Memory, ROOT, SHORT_TERM, learn};
+use crate::{INDEX, KNOWLEDGE_PREFIX, Memory, PROCEDURES_PREFIX, ROOT, SHORT_TERM, learn};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteScope {
@@ -49,10 +49,10 @@ impl Memory {
                     "View notes or directories under /memories. Use view to open linked pages."
                 }
                 WriteScope::ShortTerm => {
-                    "View short-term and long-term notes under /memories (use `view` to open pages linked from MEMORY.md or inspect directories). Outside sleep, write only to /memories/SHORT-TERM.md. Keep entries brief, selective, and labeled by entity/topic (preferences, people, project decisions/why, reusable tool tips, open items). Prefer insert or str_replace when updating SHORT-TERM.md to preserve additions from other topics, and use create only when it does not exist."
+                    "View short-term and long-term notes under /memories (use `view` to open pages linked from MEMORY.md or inspect directories). In conversation mode, record temporary fixed-procedure drafts and owner process corrections in SHORT-TERM.md. Outside sleep, write only to /memories/SHORT-TERM.md. Keep entries brief, selective, and labeled by entity/topic (preferences, people, project decisions/why, reusable tool tips, open items). For a procedure draft, include trigger, entity/task/tool keywords, steps and tool priority, verification, failure fallback, and things not to do. Prefer insert or str_replace when updating SHORT-TERM.md to preserve additions from other topics, and use create only when it does not exist."
                 }
                 WriteScope::LongTerm => {
-                    "View notes and edit long-term notes under /memories. During sleep, do not edit /memories/SHORT-TERM.md. Use str_replace or insert for targeted edits, rename to reorganize pages cleanly, or create to add a file or rewrite a cluttered page cleanly."
+                    "View notes and edit long-term notes under /memories. During dreaming, organize verified fixed procedures into procedures/<slug>.md when warranted, and do not edit /memories/SHORT-TERM.md. Keep procedures separate from general tools/workflows skills. Use str_replace or insert for targeted edits, rename to reorganize pages cleanly, or create to add a file or rewrite a cluttered page cleanly."
                 }
             },
             note_schema(scope == WriteScope::ReadOnly),
@@ -73,7 +73,7 @@ impl Memory {
         let memory = self.clone();
         tool(
             "memory_search",
-            "Search short-term and long-term notes for files containing all whitespace-separated terms, ignoring case. Prefer 1-3 distinct keywords (names, aliases, project slugs, tool names, or error terms) rather than full sentences. Returns paths and up to three matching lines per note.",
+            "Search memory notes by path and body for files containing all query terms, ignoring case. Split terms on whitespace and common list punctuation. Prefer 1-3 distinct keywords (names, aliases, project slugs, tool names, CLI names, MCP names, or error terms) rather than full sentences. Use category to filter all, procedures, short_term, or knowledge. Returns prioritized paths and up to three matching lines per note.",
             search_schema(),
             move |_, args| {
                 let memory = memory.clone();
@@ -86,10 +86,22 @@ impl Memory {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SearchCategory {
+    #[default]
+    All,
+    Procedures,
+    ShortTerm,
+    Knowledge,
+}
+
 #[derive(Deserialize)]
 pub(super) struct Search {
     query: String,
     limit: Option<usize>,
+    #[serde(default)]
+    category: SearchCategory,
 }
 
 impl Search {
@@ -115,40 +127,229 @@ impl Search {
         notes: impl Iterator<Item = io::Result<(P, T)>>,
     ) -> io::Result<String> {
         const NO_MATCHES: &str = "No matching memory notes.";
-        let query = self.query.to_lowercase();
-        let terms: Vec<_> = query.split_whitespace().collect();
-        let mut remaining = self.limit.unwrap_or(10);
-        if terms.is_empty() || remaining == 0 {
+        let terms = split_terms(&self.query);
+        let limit = self.limit.unwrap_or(10);
+        if terms.is_empty() || limit == 0 {
             return Ok(NO_MATCHES.into());
         }
 
-        let mut output = String::new();
+        let mut candidates = Vec::new();
         for item in notes {
             let (path, text) = item?;
-            let text = text.as_ref();
-            let lowercase = text.to_lowercase();
-            if !terms.iter().all(|term| lowercase.contains(term)) {
+            let path = path.as_ref().to_owned();
+            if !self.category.includes(&path) {
                 continue;
             }
-            let _ = writeln!(output, "{ROOT}/{}", path.as_ref());
-            let lines = text.lines().enumerate().filter(|(_, line)| {
-                let lowercase = line.to_lowercase();
-                terms.iter().any(|term| lowercase.contains(term))
-            });
-            for (i, line) in lines.take(3) {
-                let _ = writeln!(output, "  {}\t{line}", i + 1);
+            let text = text.as_ref().to_owned();
+            candidates.push(Candidate::new(path, text, &terms));
+        }
+
+        let mut exact: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| candidate.matched_terms == terms.len())
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            exact.sort_by(Candidate::sort_exact);
+            return Ok(render_candidates(&exact, &terms, limit, ""));
+        }
+
+        let can_fallback = terms.len() >= 2;
+        let minimum_terms = match self.category {
+            SearchCategory::Procedures if can_fallback => 1,
+            SearchCategory::All if can_fallback => 2,
+            SearchCategory::ShortTerm | SearchCategory::Knowledge | SearchCategory::Procedures => {
+                usize::MAX
             }
-            remaining -= 1;
-            if remaining == 0 {
-                break;
+            SearchCategory::All => usize::MAX,
+        };
+        let mut closest = Vec::new();
+        if minimum_terms != usize::MAX {
+            for candidate in candidates {
+                let path = candidate.path.clone();
+                if !path.starts_with(PROCEDURES_PREFIX) {
+                    continue;
+                }
+                if candidate.matched_terms >= minimum_terms {
+                    closest.push(candidate);
+                }
             }
         }
-        Ok(if output.is_empty() {
-            NO_MATCHES.into()
-        } else {
-            output
-        })
+        if closest.is_empty() {
+            return Ok(NO_MATCHES.into());
+        }
+        closest.sort_by(Candidate::sort_closest);
+        Ok(render_candidates(
+            &closest,
+            &terms,
+            limit,
+            "[No exact all-term match; closest procedural matches:]\n",
+        ))
     }
+}
+
+fn split_terms(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|character: char| {
+            character.is_whitespace() || matches!(character, ',' | '，' | '、' | ';' | '；')
+        })
+        .filter(|term| !term.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+impl SearchCategory {
+    fn includes(self, path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Procedures => path.starts_with(PROCEDURES_PREFIX),
+            Self::ShortTerm => path == SHORT_TERM,
+            Self::Knowledge => path.starts_with(KNOWLEDGE_PREFIX),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Candidate {
+    path: String,
+    text: String,
+    tier: u8,
+    matched_terms: usize,
+    score: i32,
+}
+
+impl Candidate {
+    fn new(path: String, text: String, terms: &[String]) -> Self {
+        let lowercase_path = path.to_lowercase();
+        let lines = text
+            .lines()
+            .map(|line| (line, line.to_lowercase()))
+            .collect::<Vec<_>>();
+        let mut matched_terms = 0;
+        let mut score = 0;
+        for term in terms {
+            let path_hit = lowercase_path.contains(term);
+            let body_hit = lines.iter().any(|(_, line)| line.contains(term));
+            if path_hit || body_hit {
+                matched_terms += 1;
+            }
+            if path_hit {
+                score += 4;
+            }
+            for (_, line) in lines.iter().filter(|(_, line)| line.contains(term)) {
+                score += if structural_line(line) { 3 } else { 1 };
+            }
+        }
+        for (_, line) in &lines {
+            let line_terms = terms.iter().filter(|term| line.contains(*term)).count();
+            if line_terms > 1 {
+                score += 2;
+            }
+        }
+        let tier = search_tier(&path);
+        Self {
+            path,
+            text,
+            tier,
+            matched_terms,
+            score,
+        }
+    }
+
+    fn sort_exact(left: &Self, right: &Self) -> std::cmp::Ordering {
+        left.tier
+            .cmp(&right.tier)
+            .then_with(|| right.score.cmp(&left.score))
+            .then_with(|| left.path.cmp(&right.path))
+    }
+
+    fn sort_closest(left: &Self, right: &Self) -> std::cmp::Ordering {
+        left.tier
+            .cmp(&right.tier)
+            .then_with(|| right.matched_terms.cmp(&left.matched_terms))
+            .then_with(|| right.score.cmp(&left.score))
+            .then_with(|| left.path.cmp(&right.path))
+    }
+}
+
+fn search_tier(path: &str) -> u8 {
+    if path == format!("{PROCEDURES_PREFIX}INDEX.md") {
+        1
+    } else if path.starts_with(PROCEDURES_PREFIX) {
+        0
+    } else if path == SHORT_TERM || (!path.starts_with(KNOWLEDGE_PREFIX) && path != INDEX) {
+        2
+    } else if path == INDEX {
+        3
+    } else {
+        4
+    }
+}
+
+fn structural_line(line: &str) -> bool {
+    let line = line.trim_start().to_lowercase();
+    line.starts_with('#')
+        || [
+            "trigger",
+            "触发条件",
+            "keywords",
+            "关键词",
+            "entities",
+            "实体",
+            "task",
+            "任务",
+            "goal",
+            "目标",
+            "steps",
+            "步骤",
+            "tools",
+            "工具",
+            "tool priority",
+            "工具优先级",
+            "verification",
+            "验证",
+            "fallback",
+            "失败兜底",
+            "do not",
+            "禁止事项",
+        ]
+        .iter()
+        .any(|field| line.contains(field))
+}
+
+fn render_candidates(
+    candidates: &[Candidate],
+    terms: &[String],
+    limit: usize,
+    prefix: &str,
+) -> String {
+    let mut output = String::from(prefix);
+    for candidate in candidates.iter().take(limit) {
+        let _ = writeln!(output, "{ROOT}/{}", candidate.path);
+        let lines = candidate.text.lines().enumerate().filter(|(_, line)| {
+            let lowercase = line.to_lowercase();
+            terms.iter().any(|term| lowercase.contains(term))
+        });
+        let mut emitted = 0;
+        for (line_number, line) in lines {
+            if emitted == 3 {
+                break;
+            }
+            let _ = writeln!(output, "  {}\t{line}", line_number + 1);
+            emitted += 1;
+        }
+        if emitted == 0
+            && let Some((line_number, line)) = candidate
+                .text
+                .lines()
+                .enumerate()
+                .find(|(_, line)| !line.trim().is_empty())
+        {
+            let _ = writeln!(output, "  {}\t{line}", line_number + 1);
+        }
+    }
+    output
 }
 
 #[derive(Deserialize)]
@@ -604,8 +805,9 @@ pub(super) fn note_schema(read_only: bool) -> serde_json::Value {
 pub(super) fn search_schema() -> serde_json::Value {
     json!({
         "type": "object", "required": ["query"], "properties": {
-            "query": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 0, "default": 10}
+            "query": {"type": "string", "description": "1-3 distinct entity, task, tool, CLI, MCP, alias, project, or error keywords. Terms may be separated by whitespace, comma, Chinese comma, enumeration comma, semicolon, or Chinese semicolon. Matching checks both note paths and note bodies."},
+            "limit": {"type": "integer", "minimum": 0, "default": 10},
+            "category": {"type": "string", "enum": ["all", "procedures", "short_term", "knowledge"], "default": "all", "description": "Filter notes by category. Procedures are verified fixed-process manuals, short_term is the unverified conversation scratchpad, and knowledge is external factual reference."}
         }
     })
 }

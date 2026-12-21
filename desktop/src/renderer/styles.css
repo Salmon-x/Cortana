@@ -696,6 +696,38 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 .progress-errors { flex: none; }
 .progress-duration, .step-duration { color: var(--muted); white-space: nowrap; }
 .progress-duration { margin-inline-start: auto; }
+.progress-recall-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent-wash) 72%, var(--field));
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.progress-recall-badge .icon { width: 12px; height: 12px; flex: 0 0 12px; }
+.progress-recall-badge[data-recall-state="empty"] { color: var(--muted); background: var(--wash); }
+.progress-recall-badge[data-recall-state="error"] { color: var(--danger); background: var(--danger-wash); }
+.progress-recall-badge[data-recall-state="interrupted"] { color: var(--faint); background: var(--wash); }
+.progress-live-recall { color: var(--accent); background: color-mix(in srgb, var(--accent-wash) 42%, var(--surface)); }
+.progress-live-recall .icon { width: 14px; height: 14px; flex: 0 0 14px; }
+.progress-live-recall .recall-badge {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 9px;
+  background: var(--accent-wash);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+}
+.progress-live-recall .progress-live-recall-state { flex: none; color: var(--muted); font-size: 10.5px; }
+.progress-live-recall[data-recall-state="empty"] { color: var(--muted); }
+.progress-live-recall[data-recall-state="error"] { color: var(--danger); }
+.progress-live-recall[data-recall-state="interrupted"] { color: var(--faint); }
 
 .progress-live {
   display: grid;
@@ -855,6 +887,10 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 }
 .step-chip.step-target { max-inline-size: min(100%, 38ch); }
 .step-chip:is(.reasoning, .compacted) { background: var(--accent-wash); color: var(--accent); }
+.step-chip.recall { background: color-mix(in srgb, var(--accent-wash) 75%, var(--wash)); color: var(--accent); }
+.step-chip.recall[data-recall-state="empty"] { color: var(--muted); }
+.step-chip.recall[data-recall-state="error"] { color: var(--danger); background: var(--danger-wash); }
+.step-chip.recall[data-recall-state="interrupted"] { color: var(--faint); }
 .step-facts, .step-section, .step-tool, .step-error {
   min-width: 0;
   margin: 5px var(--step-inset) 8px calc(var(--step-inset) + var(--step-index-width) + 7px);
@@ -903,6 +939,12 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 }
 .step-tool-head code { max-inline-size: 45%; color: var(--text); font-weight: 600; }
 .step-tool-summary { flex: 1 1 auto; color: var(--secondary); font-size: 11.5px; }
+.step-tool[data-kind="memory"] { --tool-tone: var(--accent); background: color-mix(in srgb, var(--accent-wash) 28%, var(--surface)); }
+.step-tool[data-kind="memory"][data-recall-state="empty"] { --tool-tone: var(--muted); }
+.step-tool[data-kind="memory"][data-recall-state="error"] { --tool-tone: var(--danger); background: var(--danger-wash); }
+.step-tool[data-kind="memory"][data-recall-state="interrupted"] { --tool-tone: var(--faint); }
+.step-tool-kind { flex: none; color: var(--tool-tone); font-size: 10.5px; font-weight: 600; }
+.step-tool-head > .icon { width: 14px; height: 14px; flex: 0 0 14px; color: var(--tool-tone); }
 .step-tool-status {
   margin-inline-start: auto;
   flex: none;

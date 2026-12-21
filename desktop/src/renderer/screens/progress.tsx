@@ -4,6 +4,7 @@ import type { StepToolTrace, StepTrace, TaskActiveRun, TaskTrace, ToolActivity, 
 import { api } from '../api';
 import { CopyButton, ErrorLine, Icon, LocalFileContext, useClock } from '../components';
 import { errorText, formatDuration, formatJsonDisplay, formatTokens, localClockTime } from '../format';
+import { isRecallTool, recallInfo, summarizeRecall } from './recall';
 
 const toolStatus = { running: '运行中', done: '完成', error: '出错', interrupted: '已中断' };
 const activityStatus: Record<string, string> = {
@@ -63,7 +64,9 @@ function contextLabel(tokens: number) {
 export function runningLabel(step: StepTrace | undefined, waiting: boolean, replying: boolean, delivering = false) {
   const activeStep = step?.status === 'running' ? step : undefined;
   const runningTools = activeStep?.tools.filter(({ status }) => status === 'running') ?? [];
+  const recalling = runningTools.length > 0 && runningTools.every(isRecallTool);
   const label = waiting ? '等待确认'
+    : recalling ? (runningTools.length > 1 ? `正在回忆（${runningTools.length} 项）` : '正在回忆')
     : runningTools.length > 1 ? `正在运行 ${runningTools[0].name} 等 ${runningTools.length} 项工具`
     : runningTools.length === 1 ? `正在运行 ${runningTools[0].name}`
     : delivering ? '正在投递结果'
@@ -88,6 +91,7 @@ export function taskActivityLine(run: TaskActiveRun | undefined): string | null 
 
 function stepLabel(step: StepTrace) {
   if (step.status === 'interrupted') return '已中断';
+  if (step.tools.length && step.tools.every(isRecallTool)) return step.reasoning?.trim() ? '思考与回忆' : '回忆记忆';
   if (step.tools.length) return step.reasoning?.trim() ? '思考与工具调用' : '工具调用';
   if (step.status === 'error') return '执行失败';
   if (step.reasoning) return '思考与回复';
@@ -169,6 +173,7 @@ function ToolActivities({ tool }: { tool: StepToolTrace }) {
 
 function StepTool({ tool }: { tool: StepToolTrace }) {
   const onLocalFile = useContext(LocalFileContext);
+  const recall = recallInfo(tool);
   const { summary, argument } = toolFiles(tool);
   const file = summary ?? argument;
   const link = file && onLocalFile && <button type="button" className="step-tool-summary local-file-link"
@@ -176,19 +181,22 @@ function StepTool({ tool }: { tool: StepToolTrace }) {
     onClick={() => onLocalFile(file.path, file.fragment)}>{tool.summary || <code>{tool.name}</code>}</button>;
   const duration = formatDuration(tool.duration_ms);
   const hasActivities = (tool.activities?.length ?? 0) > 0 || tool.context_tokens !== undefined;
-  return <article className="step-tool" data-status={tool.status}>
+  return <article className="step-tool" data-status={tool.status} data-kind={recall ? 'memory' : 'tool'}
+    data-recall-state={recall?.state}>
     <header className="step-tool-head">
       <span className="step-tool-dot" aria-hidden="true" />
+      {recall && <><Icon name="memory" /><span className="step-tool-kind">回忆</span></>}
       {(!link || tool.summary) && <code title={tool.name}>{tool.name}</code>}
       {link || (tool.summary && <span className="step-tool-summary" title={tool.summary}>{tool.summary}</span>)}
-      <span className="step-tool-status">{toolStatus[tool.status]}</span>
+      <span className="step-tool-status">{recall?.label ?? toolStatus[tool.status]}</span>
       {duration && <span className="step-tool-duration">{duration}</span>}
     </header>
     {hasActivities && <ToolActivities tool={tool} />}
     {tool.arguments !== undefined && <ToolIo label="参数" text={tool.arguments} truncated={tool.arguments_truncated} />}
     {tool.output !== undefined && <ToolIo label={tool.is_error ? '错误输出' : '输出'} text={tool.output} truncated={tool.output_truncated} />}
-    {tool.status === 'running' && tool.output === undefined && !hasActivities && <p className="step-tool-hint">等待工具返回结果…</p>}
-    {tool.status !== 'running' && tool.summary === undefined && tool.arguments === undefined && tool.output === undefined && !hasActivities &&
+    {recall?.hint && <p className="step-tool-hint">{recall.hint}</p>}
+    {!recall && tool.status === 'running' && tool.output === undefined && !hasActivities && <p className="step-tool-hint">等待工具返回结果…</p>}
+    {!recall && tool.status !== 'running' && tool.summary === undefined && tool.arguments === undefined && tool.output === undefined && !hasActivities &&
       <p className="step-tool-hint">历史记录仅保存了调用状态，未包含参数与输出详情。</p>}
   </article>;
 }
@@ -223,9 +231,15 @@ function LivePreview({ detail, completed, onOpen }: {
       <span className="progress-live-text"><span>{detail.preview}</span></span>
     </>}
     {detail?.kind === 'tool' &&
-      <span className="progress-live-tool" data-status={detail.tool.status}>
+      <span className={`progress-live-tool${recallInfo(detail.tool) ? ' progress-live-recall' : ''}`}
+        data-kind={recallInfo(detail.tool) ? 'memory' : 'tool'} data-status={detail.tool.status}
+        data-recall-state={recallInfo(detail.tool)?.state}>
+        {recallInfo(detail.tool) && <><Icon name="memory" /><span className="recall-badge">回忆</span></>}
         <code title={detail.tool.name}>{detail.tool.name}</code>
         {detail.tool.summary && <span className="progress-live-target" title={detail.tool.summary}>{detail.tool.summary}</span>}
+        {recallInfo(detail.tool) && <span className="progress-live-recall-state">
+          {recallInfo(detail.tool)!.hint ?? recallInfo(detail.tool)!.label}
+        </span>}
       </span>}
     {completed > 0 && <span className="progress-live-completed">已完成 {completed} 步</span>}
   </button>;
@@ -258,6 +272,7 @@ export function TurnProgress({
   const isExpanded = (step: number) => expanded?.has(step) ?? step === autoStep;
   const allExpanded = steps.length > 0 && steps.every(({ step }) => isExpanded(step));
   const toolCount = steps.reduce((count, step) => count + step.tools.length, 0);
+  const recall = summarizeRecall(steps.flatMap(({ tools }) => tools));
   const toolErrors = steps.reduce((count, step) => count + step.tools.filter((tool) => tool.status === 'error').length, 0);
   const errors = steps.reduce((count, step) => count + Number(step.status === 'error'), toolErrors);
   const badgeErrors = status === 'ok' ? errors : toolErrors;
@@ -283,6 +298,13 @@ export function TurnProgress({
     <button className="progress-toggle" type="button" aria-expanded={open} disabled={!steps.length} onClick={toggleOpen}>
       <span className="progress-mark" aria-hidden="true">{status === 'ok' && errors === 0 && <Icon name="check" />}</span>
       <span className="progress-summary" aria-live={running ? 'polite' : undefined}>{summary}</span>
+      {recall && <span className="progress-recall-badge" data-recall-state={recall.state}>
+        <Icon name="memory" />{recall.state === 'running' ? '回忆中'
+          : recall.state === 'found' ? `已回忆${recall.procedural ? ' · 程序性记忆' : ''}`
+          : recall.state === 'error' ? '回忆失败'
+          : recall.state === 'empty' ? '未找到记忆'
+          : recall.state === 'interrupted' ? '回忆中断' : '已回忆'}
+      </span>}
       {extraSummary && <span className="progress-detail">· {extraSummary}</span>}
       {running && !awaiting && pendingApprovals > 0 && <span className="progress-detail">· {pendingApprovals} 项待确认</span>}
       {badgeErrors > 0 && <span className="progress-errors">· {badgeErrors} 项出错</span>}
@@ -324,9 +346,14 @@ export function TurnProgress({
               {reasoningLength > 0 && <span className="step-chip reasoning">思考 · {reasoningLength.toLocaleString('zh-CN')} 字</span>}
               {step.note?.trim() && <span className="step-chip">说明</span>}
               {step.compacted && <span className="step-chip compacted">已压缩</span>}
-              {tools.slice(0, 3).map(({ call_id, name, summary }, index) => {
+              {tools.slice(0, 3).map((tool, index) => {
+                const { call_id, name, summary } = tool;
+                const recall = recallInfo(tool);
                 const target = summary ? `${name} · ${summary}` : name;
-                return <code key={`${call_id}:${index}`} className="step-chip step-target" title={target}>{tools.length <= 2 ? target : name}</code>;
+                return <code key={`${call_id}:${index}`} className={`step-chip step-target${recall ? ' recall' : ''}`}
+                  data-kind={recall ? 'memory' : 'tool'} data-recall-state={recall?.state} title={target}>
+                  {tools.length <= 2 ? target : name}
+                </code>;
               })}
               {tools.length > 3 && <span className="step-chip">+{tools.length - 3}</span>}
             </span>

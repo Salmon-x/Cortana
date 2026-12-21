@@ -7,6 +7,10 @@ import { errorText, noteLink, type NoteLocation } from '../format';
 type Note = { path: string; bytes: number };
 type TreeItem = { name: string; path: string; children?: TreeItem[] };
 
+function isProcedure(path: string) {
+  return path.startsWith('procedures/');
+}
+
 function fileTree(notes: Note[]) {
   const root: TreeItem[] = [];
   for (const { path } of notes) {
@@ -39,6 +43,7 @@ function treeRows(items: TreeItem[], selected: string | undefined, onSelect: (pa
       <button className="file-link" style={style} aria-current={selected === item.path ? 'true' : undefined}
         title={item.path} onClick={() => onSelect(item.path)}><Icon name="file" /><span>{item.name}</span>
         {item.path === 'SHORT-TERM.md' && <Badge tone="warning">未核实</Badge>}
+        {isProcedure(item.path) && <Badge>程序性记忆</Badge>}
       </button>
     </li>;
   });
@@ -123,14 +128,15 @@ export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: b
           ? <select aria-label="选择记忆笔记" value={selectedInList ? path : ''} onChange={(event) => select(event.target.value)}>
             {!selectedInList && <option value="" disabled>选择笔记</option>}
             {list.data.map((note) => <option key={note.path} value={note.path}>
-              {note.path}{note.path === 'SHORT-TERM.md' && ' · 未核实'}
+              {note.path}{note.path === 'SHORT-TERM.md' && ' · 未核实'}{isProcedure(note.path) && ' · 程序性记忆'}
             </option>)}
           </select>
           : <ul className="file-tree">{treeRows(fileTree(list.data), path, select)}</ul>)}
       </aside>
       <section className="split-reader note-reader" ref={reader} aria-label="笔记内容">
         {path && !(compact && selectedInList) && <header className="reader-title"><span className="path" title={path}>{path}</span>
-          {path === 'SHORT-TERM.md' && <Badge tone="warning">未核实</Badge>}</header>}
+          {path === 'SHORT-TERM.md' && <Badge tone="warning">未核实</Badge>}
+          {path && isProcedure(path) && <Badge>程序性记忆</Badge>}</header>}
         <ErrorLine>{note.error || linkError}</ErrorLine>
         {note.loading && note.data === null && <Empty>载入内容…</Empty>}
         {note.data != null && <Markdown text={note.data} onRelative={openLink} fragment={location?.fragment} />}

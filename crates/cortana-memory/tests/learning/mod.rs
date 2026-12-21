@@ -147,6 +147,51 @@ async fn tools_isolate_short_term_and_reject_all_out_of_scope_mutations() {
 }
 
 #[tokio::test]
+async fn learning_overlay_rejects_procedural_writes_but_searches_procedures_first() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note("procedures/deploy.md", "# Deploy\nKeywords: deploy shell");
+    temp.note("owner.md", "deploy shell owner note");
+    temp.note("MEMORY.md", "deploy shell index");
+    let model = Script::new([
+        answer("dossier"),
+        tool_reply(
+            "procedure",
+            "memory",
+            json!({"command":"create","path":"procedures/new.md","file_text":"unsafe"}),
+        ),
+        tool_reply("search", "memory_search", json!({"query":"deploy shell"})),
+        edit_note(PAGE, "entry"),
+        finish(),
+        answer("done"),
+    ]);
+    memory
+        .learn(model.clone(), "graph", options())
+        .await
+        .unwrap();
+    assert!(!temp.dir().join("procedures/new.md").exists());
+    let requests = model.requests.lock().unwrap();
+    let search = requests
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .find_map(|message| match message {
+            Message::Tool(result) if result.call_id == "search" => Some(result),
+            _ => None,
+        })
+        .expect("search result");
+    assert!(search.content.starts_with("/memories/procedures/deploy.md"));
+    let rejected = requests
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .find_map(|message| match message {
+            Message::Tool(result) if result.call_id == "procedure" => Some(result),
+            _ => None,
+        })
+        .expect("procedure result");
+    assert!(rejected.is_error);
+}
+
+#[tokio::test]
 async fn index_merge_preserves_both_sides_drops_deleted_pages_and_filters_trusted_preview() {
     let temp = Temp::new();
     let memory = temp.memory();

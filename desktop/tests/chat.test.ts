@@ -228,7 +228,7 @@ it('links concurrent replies and queued messages to the timeline and to their in
   expect([...rail.querySelectorAll('.activity-reply .activity-summary')].map((node) => node.textContent))
     .toEqual(['核对备份', '进行中的回复']);
   expect([...rail.querySelectorAll('.activity-state')].map((node) => node.textContent))
-    .toEqual(['第 1 步 · 正在运行 memory_search', '正在回复']);
+    .toEqual(['第 1 步 · 正在回忆', '正在回复']);
   expect(rail.querySelector('.activity-duration')?.textContent).toMatch(/\d+s$/);
   expect(rail.querySelector('.activity-queued')?.textContent).toBe('排队摘要排队中');
   const turn = document.getElementById(`turn:${first}`)!;

@@ -191,12 +191,20 @@ pub(crate) fn summarize_turn_tool(name: &str, args: &Value) -> Option<String> {
                 },
             )
         }
-        "memory_search" | "transcript_search" | "lark_search" => text("query")
-            .or_else(|| text("conversation").and_then(logical_tape))
-            .or_else(tape)
-            .or_else(|| text("chat_name"))
-            .or_else(|| text("chat_id"))
-            .map(str::to_owned),
+        "memory_search" | "transcript_search" | "lark_search" => {
+            let target = text("query")
+                .or_else(|| text("conversation").and_then(logical_tape))
+                .or_else(tape)
+                .or_else(|| text("chat_name"))
+                .or_else(|| text("chat_id"))?;
+            if name == "memory_search"
+                && text("category").is_some_and(|category| !category.eq_ignore_ascii_case("all"))
+            {
+                Some(format!("{} · {target}", text("category").unwrap()))
+            } else {
+                Some(target.to_owned())
+            }
+        }
         "transcript_read" => {
             let mut target = tape()?.to_owned();
             if let Some(id) = number("from_id").or_else(|| number("from")) {
@@ -1527,6 +1535,16 @@ mod tests {
                 "memory_search",
                 json!({"query":"备份  归档"}),
                 Some("备份 归档"),
+            ),
+            (
+                "memory_search",
+                json!({"query":"deploy shell", "category":"procedures"}),
+                Some("procedures · deploy shell"),
+            ),
+            (
+                "memory_search",
+                json!({"query":"deploy shell", "category":"all"}),
+                Some("deploy shell"),
             ),
             (
                 "transcript_search",

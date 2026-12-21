@@ -1367,6 +1367,10 @@ async fn tool_guidance_follows_the_catalogs_and_is_omitted_during_dreaming() {
     for clause in [
         "Always pick the most specific tool for the job.",
         "Use dedicated tools first.",
+        "For fixed or repeated behavior requests, first use `memory` / `memory_search` to check procedural memory.",
+        "follow its steps and tool priority directly",
+        "replace only that blocked step",
+        "without restarting the whole task exploration",
         "`mcp_search`, `mcp_call`, and `mcp_read` for external services",
         "Never use file tools to read or edit data managed by these tools.",
         "Use code mode with `shell`",

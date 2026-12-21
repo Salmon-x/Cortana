@@ -96,8 +96,13 @@ export class MemoryNotes {
       }
     };
     await walk(this.root);
-    const rank = (path: string) => path === 'MEMORY.md' ? 0 : path === 'SHORT-TERM.md' ? 1 : 2;
-    return files.sort((a, b) => rank(a.path) - rank(b.path) || a.path.localeCompare(b.path, 'zh-CN'));
+    const rank = (path: string) => path === 'MEMORY.md' ? 0
+      : path === 'SHORT-TERM.md' ? 1
+      : path.startsWith('procedures/') ? 2
+      : path.startsWith('knowledge/') ? 4 : 3;
+    return files.sort((a, b) => rank(a.path) - rank(b.path)
+      || Number(b.path === 'procedures/INDEX.md') - Number(a.path === 'procedures/INDEX.md')
+      || a.path.localeCompare(b.path, 'zh-CN'));
   }
 
   async #target(path: string) {

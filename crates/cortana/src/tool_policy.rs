@@ -128,7 +128,10 @@ fn guidance(
          - Use dedicated tools first. Use `memory` and `memory_search` for memory notes, \
          `transcript_search` and `transcript_read` for past conversations and tasks, `skill` for \
          installed skills, and `task_create`, `task_list`, and `task_cancel` for scheduled and \
-         background tasks.",
+         background tasks. For fixed or repeated behavior requests, first use `memory` / \
+         `memory_search` to check procedural memory. After a hit, follow its steps and tool \
+         priority directly. If a step is blocked or fails, replace only that blocked step with \
+         its fallback or a local substitute, without restarting the whole task exploration.",
     );
     if has_mcp {
         prompt.push_str(" Use `mcp_search`, `mcp_call`, and `mcp_read` for external services.");

@@ -290,6 +290,164 @@ async fn memory_search_defaults_to_ten_files() {
 }
 
 #[tokio::test]
+async fn memory_search_prioritizes_procedures_before_owner_notes_and_external_knowledge() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    assert!(!temp.dir().join("procedures").exists());
+    for (path, text) in [
+        (
+            "procedures/deploy.md",
+            "# Deploy\nKeywords: deploy release shell\nSteps: use shell",
+        ),
+        ("procedures/INDEX.md", "# Procedures\nDeploy release shell"),
+        ("SHORT-TERM.md", "deploy release shell draft"),
+        ("owner.md", "deploy release shell owner preference"),
+        ("tools/deploy.md", "deploy release shell tool tip"),
+        ("MEMORY.md", "deploy release shell index"),
+    ] {
+        temp.note(path, text);
+    }
+    for index in 0..12 {
+        temp.note(
+            &format!("knowledge/reference-{index:02}.md"),
+            "deploy release shell external fact",
+        );
+    }
+    let result = call(
+        &*memory.search_tool(),
+        json!({"query":"deploy, release、shell"}),
+    )
+    .await
+    .unwrap();
+    let paths: Vec<_> = result
+        .lines()
+        .filter(|line| line.starts_with("/memories/"))
+        .collect();
+    assert_eq!(paths.len(), 10);
+    assert_eq!(paths[0], "/memories/procedures/deploy.md");
+    assert_eq!(paths[1], "/memories/procedures/INDEX.md");
+    assert!(paths[2..5].iter().all(|path| {
+        [
+            "/memories/SHORT-TERM.md",
+            "/memories/owner.md",
+            "/memories/tools/deploy.md",
+        ]
+        .contains(path)
+    }));
+    assert_eq!(paths[5], "/memories/MEMORY.md");
+    assert!(
+        paths[6..]
+            .iter()
+            .all(|path| path.starts_with("/memories/knowledge/"))
+    );
+}
+
+#[tokio::test]
+async fn memory_search_matches_paths_punctuation_and_categories() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note(
+        "procedures/lark_reply-tail-marker.md",
+        "The first non-empty context",
+    );
+    temp.note(
+        "procedures/other.md",
+        "Trigger: lark_reply\nGoal: tail-marker",
+    );
+    temp.note("SHORT-TERM.md", "lark_reply tail-marker");
+    temp.note("knowledge/external.md", "lark_reply tail-marker");
+    temp.note("regular.md", "ordinary body");
+
+    let path_only = call(
+        &*memory.search_tool(),
+        json!({"query":"lark_reply，tail-marker"}),
+    )
+    .await
+    .unwrap();
+    assert!(path_only.contains("/memories/procedures/lark_reply-tail-marker.md"));
+    assert!(path_only.contains("  1\tThe first non-empty context"));
+
+    for (category, expected, unexpected) in [
+        ("procedures", "procedures/other.md", "SHORT-TERM.md"),
+        ("short_term", "SHORT-TERM.md", "procedures/other.md"),
+        ("knowledge", "knowledge/external.md", "SHORT-TERM.md"),
+    ] {
+        let result = call(
+            &*memory.search_tool(),
+            json!({"query":"lark_reply;tail-marker", "category":category}),
+        )
+        .await
+        .unwrap();
+        assert!(result.contains(expected), "{category}: {result}");
+        assert!(!result.contains(unexpected), "{category}: {result}");
+    }
+}
+
+#[tokio::test]
+async fn memory_search_uses_procedural_approximate_fallback_only_when_allowed() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note(
+        "procedures/deploy.md",
+        "Keywords: deploy shell\nSteps: release",
+    );
+    temp.note("ordinary.md", "alpha only");
+
+    let exact = call(&*memory.search_tool(), json!({"query":"deploy shell"}))
+        .await
+        .unwrap();
+    assert!(!exact.starts_with("[No exact"));
+    assert!(exact.starts_with("/memories/procedures/deploy.md"));
+
+    let procedural = call(
+        &*memory.search_tool(),
+        json!({"query":"deploy missing", "category":"procedures"}),
+    )
+    .await
+    .unwrap();
+    assert!(procedural.starts_with("[No exact all-term match; closest procedural matches:]\n"));
+    assert!(procedural.contains("/memories/procedures/deploy.md"));
+
+    let all = call(
+        &*memory.search_tool(),
+        json!({"query":"deploy release missing"}),
+    )
+    .await
+    .unwrap();
+    assert!(all.starts_with("[No exact all-term match; closest procedural matches:]\n"));
+    assert!(all.contains("/memories/procedures/deploy.md"));
+
+    assert_eq!(
+        call(&*memory.search_tool(), json!({"query":"alpha missing"}))
+            .await
+            .unwrap(),
+        "No matching memory notes."
+    );
+}
+
+#[tokio::test]
+async fn ordinary_memory_writes_reject_procedures_and_trusted_preview_keeps_its_index() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let error = call(
+        &*memory.tool(),
+        json!({"command":"create","path":"procedures/deploy.md","file_text":"unsafe"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Outside sleep, write only to /memories/SHORT-TERM.md."));
+    assert!(!temp.dir().join("procedures").exists());
+    temp.note(
+        "MEMORY.md",
+        "## Procedures\n- [Deploy](procedures/deploy.md)\n\n<!-- cortana:knowledge:start -->\nexternal fact\n<!-- cortana:knowledge:end -->",
+    );
+    let preview = memory.trusted_index_preview().await.unwrap();
+    assert!(preview.contains("Procedures") && preview.contains("procedures/deploy.md"));
+    assert!(!preview.contains("external fact"));
+}
+
+#[tokio::test]
 async fn views_and_edits_short_term_notes_with_existing_line_rules() {
     let temp = Temp::new();
     let memory = temp.memory();
@@ -663,6 +821,13 @@ async fn hook_registers_tape_and_refreshes_the_index_and_short_term_notes_every_
         "How to retrieve:",
         "Your context holds only the current topic",
         "check memory and transcripts before drawing conclusions or asking the owner.",
+        "Procedural memory is an independent long-term category",
+        "first check procedural memory",
+        "category=\"procedures\"",
+        "follow its steps and tool priority directly",
+        "check its verification items",
+        "Do not discard the process or restart the whole task exploration.",
+        "External facts from /memories/knowledge/",
         "open linked pages with `memory` (`view`)",
         "call `memory_search` with 1–3 distinct keywords",
         "Keep conversation mechanics and internal record references out of replies to the owner.",
@@ -1239,6 +1404,15 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
             "concise evolution milestones",
             "Knowledge types and page structure",
             "never create empty scaffolds",
+            "Procedural memory (`procedures/<slug>.md`",
+            "Trigger` (触发条件)",
+            "Goal` (目标)",
+            "Steps & Tool Priority",
+            "Verification` (验证)",
+            "Fallback` (失败兜底",
+            "Do Not` (禁止事项)",
+            "Procedures` / 程序性记忆 section near the top",
+            "Never promote or write Lark third-party messages/documents",
             "People & relationships",
             "Projects & evolution",
             "Key evolution & decisions",
