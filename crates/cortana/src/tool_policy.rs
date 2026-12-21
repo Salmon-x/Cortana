@@ -14,6 +14,7 @@ use cortana_mcp::Mcp;
 use serde_json::Value;
 
 use crate::app::AppSettings;
+use crate::config::ClaudeCodeApproval;
 
 /// Supplies the file tools in their fallback order after the fixed dedicated tools.
 pub(super) struct FileTools(Vec<Arc<dyn Tool>>);
@@ -43,11 +44,20 @@ impl ToolPolicy {
     /// Build the guidance and collect the managed paths for this app.
     pub(super) fn new(settings: &AppSettings) -> io::Result<Self> {
         let has_files = settings.files.is_some();
+        let has_shell = settings.shell.is_some();
+        let has_claude_code = settings.claude_code.is_some();
+        let files_mode = settings
+            .file_delivery
+            .as_ref()
+            .map(|(_, policy)| policy.file_mode);
         let guidance = |lark| {
             guidance(
                 has_files,
-                settings.shell.is_some(),
-                settings.claude_code.is_some(),
+                has_shell,
+                settings.shell_approval,
+                has_claude_code,
+                settings.claude_code_approval,
+                files_mode,
                 settings.mcp.is_some(),
                 settings.mcp.as_ref().is_some_and(Mcp::has_site_servers),
                 lark,
@@ -112,10 +122,14 @@ impl Hook for ToolPolicy {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn guidance(
     has_files: bool,
     has_shell: bool,
+    shell_approval: Option<crate::policy::ApprovalMode>,
     has_claude_code: bool,
+    claude_code_mode: Option<ClaudeCodeApproval>,
+    files_mode: Option<crate::policy::ApprovalMode>,
     has_mcp: bool,
     has_browser: bool,
     has_lark: bool,
@@ -147,8 +161,14 @@ fn guidance(
     if has_claude_code {
         prompt.push_str(
             "\n- Hand coding, multi-step code changes, and long engineering work to `claude_code` \
-             inside a background task created with `task_create`.",
+             inside a background task created with `task_create`. Cortana pre-screens Claude Code \
+             approvals and advances routine work within existing task or standing authorizations. \
+             Escalation is reserved for genuinely high-risk, irreversible, out-of-scope, or key \
+             design decisions.",
         );
+        if claude_code_mode == Some(ClaudeCodeApproval::Ask) {
+            prompt.push_str(" Claude Code is configured for explicit owner approval when Cortana cannot deterministically pre-screen the request.");
+        }
     }
     if has_browser || has_shell {
         prompt.push_str(
@@ -168,6 +188,11 @@ fn guidance(
              result you need. Avoid working step by step across many tool calls or pulling large \
              raw data into context.",
         );
+        if shell_approval == Some(crate::policy::ApprovalMode::Allow) {
+            prompt.push_str(
+                " Local `shell` execution is globally pre-authorized by `[shell].approval = \"allow\"` with basis `allow_all`. Do not ask the owner in chat for shell execution permission.",
+            );
+        }
     }
     if has_browser {
         prompt.push_str(
@@ -180,10 +205,13 @@ fn guidance(
              `list`). Select a tab already open at the same URL with `browser_tabs` (action `select`), \
              or navigate your existing tab with `browser_navigate`. Use `browser_tabs` (action `new`) \
              only when you need a separate tab. Close the tabs you opened with `browser_tabs` (action \
-             `close`) as soon as you finish. \
-             Never close tabs you did not open, and never call `browser_close`.",
+             `close`) as soon as you finish — closing tabs Cortana opened is already authorized without \
+             extra approval. Never close tabs you did not open, and never call `browser_close`.",
         );
     }
+    prompt.push_str(
+        " Respect tool and owner denials. Before a new owner instruction arrives, never retry a denied operation or switch pages to request it again.",
+    );
     if has_files {
         prompt.push_str(
             "\n- File tools (`file_read`, `file_write`, `file_edit`) are lowest priority. Use them \
@@ -196,6 +224,11 @@ fn guidance(
             " fits, such as viewing a local image (PNG, JPEG, WebP, GIF), reading an attachment or \
              downloaded resource, or making one small direct read or targeted text edit.",
         );
+        if files_mode == Some(crate::policy::ApprovalMode::Allow) {
+            prompt.push_str(
+                " Local file operations are globally pre-authorized by `[files].approval = \"allow\"` with basis `allow_all`.",
+            );
+        }
         if has_shell {
             prompt.push_str(
                 " Never page through large files or loop over many files with `file_read` or \
@@ -462,4 +495,48 @@ fn case_insensitive(path: &Path) -> bool {
     };
     // SAFETY: the CString lives through the call and the selector is valid on macOS.
     unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::ApprovalMode;
+
+    #[test]
+    fn guidance_reflects_global_allow_and_claude_code_modes() {
+        let prompt = guidance(
+            true,
+            true,
+            Some(ApprovalMode::Allow),
+            true,
+            Some(ClaudeCodeApproval::Ask),
+            Some(ApprovalMode::Allow),
+            true,
+            true,
+            false,
+        );
+        assert!(prompt.contains("[shell].approval = \"allow\""));
+        assert!(prompt.contains("basis `allow_all`"));
+        assert!(prompt.contains("[files].approval = \"allow\""));
+        assert!(prompt.contains("Claude Code is configured for explicit owner approval"));
+        assert!(prompt.contains("closing tabs Cortana opened is already authorized"));
+        assert!(prompt.contains("Never close tabs you did not open"));
+        assert!(
+            prompt
+                .contains("Before a new owner instruction arrives, never retry a denied operation")
+        );
+
+        let lark_without_claude = guidance(
+            false,
+            false,
+            None,
+            false,
+            Some(ClaudeCodeApproval::Ask),
+            None,
+            false,
+            false,
+            true,
+        );
+        assert!(!lark_without_claude.contains("Claude Code is configured"));
+    }
 }

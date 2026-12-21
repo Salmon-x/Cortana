@@ -224,6 +224,8 @@ function LivePreview({ detail, completed, onOpen }: {
   detail: ReturnType<typeof turnLiveDetail>; completed: number; onOpen: () => void;
 }) {
   if (!detail && !completed) return null;
+  const recall = detail?.kind === 'tool' ? recallInfo(detail.tool) : undefined;
+  const recallText = recall ? (recall.hint ?? recall.label) : undefined;
   return <button className="progress-live" type="button" onClick={onOpen} aria-expanded={false}>
     {detail?.kind === 'reasoning' && <>
       <span className="progress-live-caption"><span className="progress-thinking">思考中</span>
@@ -231,14 +233,14 @@ function LivePreview({ detail, completed, onOpen }: {
       <span className="progress-live-text"><span>{detail.preview}</span></span>
     </>}
     {detail?.kind === 'tool' &&
-      <span className={`progress-live-tool${recallInfo(detail.tool) ? ' progress-live-recall' : ''}`}
-        data-kind={recallInfo(detail.tool) ? 'memory' : 'tool'} data-status={detail.tool.status}
-        data-recall-state={recallInfo(detail.tool)?.state}>
-        {recallInfo(detail.tool) && <><Icon name="memory" /><span className="recall-badge">回忆</span></>}
+      <span className={`progress-live-tool${recall ? ' progress-live-recall' : ''}`}
+        data-kind={recall ? 'memory' : 'tool'} data-status={detail.tool.status}
+        data-recall-state={recall?.state}>
+        {recall && <><Icon name="memory" /><span className="recall-badge">回忆</span></>}
         <code title={detail.tool.name}>{detail.tool.name}</code>
         {detail.tool.summary && <span className="progress-live-target" title={detail.tool.summary}>{detail.tool.summary}</span>}
-        {recallInfo(detail.tool) && <span className="progress-live-recall-state">
-          {recallInfo(detail.tool)!.hint ?? recallInfo(detail.tool)!.label}
+        {recallText && <span className="progress-live-recall-state" title={recallText}>
+          {recallText}
         </span>}
       </span>}
     {completed > 0 && <span className="progress-live-completed">已完成 {completed} 步</span>}
@@ -291,25 +293,34 @@ export function TurnProgress({
     output_tokens: (total?.output_tokens ?? 0) + usage.output_tokens,
   } : total, undefined)) : undefined;
 
+  const recallBadge = recall ? (
+    recall.state === 'running' ? '回忆中'
+      : recall.state === 'found' ? `已回忆${recall.procedural ? ' · 程序性记忆' : ''}`
+      : recall.state === 'error' ? '回忆失败'
+      : recall.state === 'empty' ? '未找到记忆'
+      : recall.state === 'interrupted' ? '回忆中断' : '已回忆'
+  ) : undefined;
+  const hasTrailing = Boolean(duration) || steps.length > 0;
+
   return <section className="progress" data-open={open} data-status={status}
     data-compact={compact ? 'true' : undefined}
     data-waiting={awaiting ? 'true' : undefined}
     data-has-errors={errors > 0 ? 'true' : undefined} aria-label={ariaLabel}>
     <button className="progress-toggle" type="button" aria-expanded={open} disabled={!steps.length} onClick={toggleOpen}>
       <span className="progress-mark" aria-hidden="true">{status === 'ok' && errors === 0 && <Icon name="check" />}</span>
-      <span className="progress-summary" aria-live={running ? 'polite' : undefined}>{summary}</span>
-      {recall && <span className="progress-recall-badge" data-recall-state={recall.state}>
-        <Icon name="memory" />{recall.state === 'running' ? '回忆中'
-          : recall.state === 'found' ? `已回忆${recall.procedural ? ' · 程序性记忆' : ''}`
-          : recall.state === 'error' ? '回忆失败'
-          : recall.state === 'empty' ? '未找到记忆'
-          : recall.state === 'interrupted' ? '回忆中断' : '已回忆'}
+      <span className="progress-main">
+        <span className="progress-summary" aria-live={running ? 'polite' : undefined} title={summary}>{summary}</span>
+        {recall && recallBadge && <span className="progress-recall-badge" data-recall-state={recall.state} title={recallBadge}>
+          <Icon name="memory" /><span className="progress-recall-label">{recallBadge}</span>
+        </span>}
+        {extraSummary && <span className="progress-detail">· {extraSummary}</span>}
+        {running && !awaiting && pendingApprovals > 0 && <span className="progress-detail">· {pendingApprovals} 项待确认</span>}
+        {badgeErrors > 0 && <span className="progress-errors">· {badgeErrors} 项出错</span>}
+      </span>
+      {hasTrailing && <span className="progress-trailing">
+        {duration && <span className="progress-duration">{duration}</span>}
+        {steps.length > 0 && <Icon name="down" />}
       </span>}
-      {extraSummary && <span className="progress-detail">· {extraSummary}</span>}
-      {running && !awaiting && pendingApprovals > 0 && <span className="progress-detail">· {pendingApprovals} 项待确认</span>}
-      {badgeErrors > 0 && <span className="progress-errors">· {badgeErrors} 项出错</span>}
-      {duration && <span className="progress-duration">{duration}</span>}
-      {steps.length > 0 && <Icon name="down" />}
     </button>
     {running && !open && !compact && <LivePreview onOpen={toggleOpen}
       detail={turnLiveDetail(activeStep, replying, delivering)}
@@ -422,8 +433,10 @@ export function TaskTraceLoader({
     <section className="progress" data-open="false" data-status="ok" aria-label={`任务 #${taskId} 执行步骤`}>
       <button className="progress-toggle" type="button" disabled={state.phase === 'loading'} onClick={() => void load()}>
         <span className="progress-mark" aria-hidden="true"><Icon name="records" /></span>
-        <span className="progress-summary">{state.phase === 'loading' ? '载入执行步骤…' : label}</span>
-        <Icon name="down" />
+        <span className="progress-main">
+          <span className="progress-summary">{state.phase === 'loading' ? '载入执行步骤…' : label}</span>
+        </span>
+        <span className="progress-trailing"><Icon name="down" /></span>
       </button>
     </section>
     {state.phase === 'error' && <ErrorLine>{state.error}</ErrorLine>}

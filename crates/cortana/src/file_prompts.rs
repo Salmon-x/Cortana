@@ -9,7 +9,7 @@ use cortana_files::{
 };
 use cortana_live::is_task;
 
-use crate::policy::{ApprovalMode, LocalPolicy, Verdict, hidden_path};
+use crate::policy::{ApprovalMode, LocalPolicy, Verdict, authorization, hidden_path};
 
 use crate::approvals::{Card, FileTopicScope, Key, Pending, TopicScope, topic_options};
 use crate::claude_prompts::{
@@ -35,6 +35,16 @@ impl Approver for FileAuthorizer {
             return Authorization::Deny(Some(
                 "Telegram access is no longer authorized for this conversation.".into(),
             ));
+        }
+        if self.policy.file_mode == ApprovalMode::Allow {
+            return Authorization::Allow {
+                basis: "allow_all",
+                snapshot: None,
+            };
+        }
+        let denial_key = authorization::file_key(request);
+        if let Some(reason) = owners.active_denial(run, &denial_key).await {
+            return Authorization::Deny(Some(reason));
         }
         let decision = self
             .policy
@@ -82,6 +92,7 @@ impl Owners {
         deferred: bool,
         snapshot: Option<FileSnapshot>,
     ) -> Authorization {
+        let denial_key = authorization::file_key(request);
         let Some((channel, destination)) = self.resolve_destination_with_channel(run).await else {
             return Authorization::Deny(Some(unavailable(run)));
         };
@@ -143,29 +154,41 @@ impl Owners {
             Destination::Html(surface) => {
                 let context = self.prompt_context(run).await;
                 let _wait = self.blocking_approval_guard(run);
-                html_approval_with(
-                    self,
-                    run,
-                    surface,
-                    &body,
-                    TELEGRAM_HINT,
-                    options,
-                    &context,
-                    |choice| {
-                        self.record_topic_choice(run, &channel, choice, topic_scope);
-                    },
-                )
+                self.dedup_blocking(run, denial_key.clone(), || async {
+                    html_approval_with(
+                        self,
+                        run,
+                        surface,
+                        &body,
+                        TELEGRAM_HINT,
+                        options,
+                        &context,
+                        |choice| {
+                            self.record_topic_choice(run, &channel, choice, topic_scope);
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                })
                 .await
             }
             Destination::Terminal(terminal) => {
                 let _wait = self.blocking_approval_guard(run);
-                let decision = terminal_approval(terminal, body, TERMINAL_HINT, options).await;
-                if let Ok(choice) = &decision {
-                    self.record_topic_choice(run, &channel, choice, topic_scope);
-                }
-                decision
+                self.dedup_blocking(run, denial_key.clone(), || async {
+                    let decision = terminal_approval(terminal, body, TERMINAL_HINT, options)
+                        .await
+                        .map_err(|error| error.to_string());
+                    if let Ok(choice) = &decision {
+                        self.record_topic_choice(run, &channel, choice, topic_scope);
+                    }
+                    decision
+                })
+                .await
             }
         };
+        if let Ok(ApprovalChoice::Deny(note)) = &decision {
+            self.record_denial(run, denial_key, note.as_deref()).await;
+        }
         match decision {
             Ok(decision) => approval(decision, snapshot),
             Err(error) => Authorization::Deny(Some(format!(

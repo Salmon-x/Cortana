@@ -196,3 +196,47 @@ fn shell_topic_cards_describe_the_grant_before_the_full_command() {
     ));
     assert!(options.reply(Reply::Button("always".into())).is_none());
 }
+
+#[tokio::test]
+async fn shell_allow_mode_returns_allow_all_without_opening_any_prompt() {
+    use cortana_core::{InMemoryTapeStore, RunContext, Tape, ToolCall, ToolContext};
+    use cortana_shell::Approver;
+    use serde_json::json;
+
+    let temp = crate::test_support::Temp::new();
+    let authorizer = ShellAuthorizer {
+        owners: Arc::new(Owners::default()),
+        policy: crate::policy::ShellPolicy {
+            local: crate::test_support::local_policy(&temp.0),
+            mode: ApprovalMode::Allow,
+            rules: Default::default(),
+            judge: None,
+            rg_configured: false,
+        },
+    };
+    let ctx = ToolContext {
+        run: RunContext {
+            tape: Tape::new("desktop", Arc::new(InMemoryTapeStore::default())),
+            run_id: "run-1".into(),
+            state: Arc::default(),
+            step: 1,
+        },
+        call: ToolCall {
+            id: "call-1".into(),
+            name: "shell".into(),
+            arguments: json!({"command": "echo hi"}),
+        },
+    };
+    let request = ApprovalRequest {
+        cwd: &temp.0,
+        command: "rm -rf /tmp/nonexistent-fixture && echo hi",
+        timeout: Duration::from_secs(30),
+    };
+    assert!(matches!(
+        authorizer.authorize(&ctx, &request).await,
+        Authorization::Allow {
+            basis: "allow_all",
+            auto: None,
+        }
+    ));
+}

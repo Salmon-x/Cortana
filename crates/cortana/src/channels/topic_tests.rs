@@ -279,6 +279,8 @@ impl Bot {
                         retry: TaskRetryPolicy::default(),
                     },
                     claude_code: None,
+                    shell_approval: None,
+                    claude_code_approval: None,
                     file_delivery: Some((
                         owners.clone(),
                         crate::policy::LocalPolicy {

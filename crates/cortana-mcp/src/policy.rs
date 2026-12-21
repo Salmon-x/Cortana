@@ -261,6 +261,16 @@ pub struct ApprovalRequest<'a> {
 /// Reaches the owner of a run's origin conversation.
 #[async_trait]
 pub trait Owner: Send + Sync {
+    /// Return the logical conversation thread used to share assistant-created tabs.
+    fn tab_thread(&self, _run: &RunContext) -> Option<String> {
+        None
+    }
+
+    /// Logical topic thread key for sharing assistant-created browser tab ownership across same-topic continuations.
+    fn thread_key<'a>(&self, run: &'a RunContext) -> &'a str {
+        run.tape.name()
+    }
+
     /// Whether the run's topic or task holds an in-memory grant covering `site` on `server`.
     fn is_site_allowed(&self, _run: &RunContext, _server: &str, _site: &str) -> bool {
         false

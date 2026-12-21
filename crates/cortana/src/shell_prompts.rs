@@ -11,7 +11,7 @@ use crate::policy::{
     ApprovalMode, ShellPolicy, Verdict, hidden_path, hides_command_text, shell::CommandLine,
 };
 
-use crate::approvals::{Card, Key, Pending, ShellTopicScope, TopicScope, topic_options};
+use crate::approvals::{Card, DenialKey, Key, Pending, ShellTopicScope, TopicScope, topic_options};
 use crate::claude_prompts::{
     ApprovalChoice, Destination, Owners,
     format::{BODY_LIMIT, Body, Format},
@@ -35,6 +35,22 @@ impl Approver for ShellAuthorizer {
                 reason: Some(
                     "Telegram access is no longer authorized for this conversation.".into(),
                 ),
+                auto: None,
+            };
+        }
+        // Global shell authorization is the first applicable policy. In particular, an
+        // earlier topic denial must not turn an explicit `approval = "allow"` back into a
+        // prompt or a denial.
+        if self.policy.mode == ApprovalMode::Allow {
+            return Authorization::Allow {
+                basis: "allow_all",
+                auto: None,
+            };
+        }
+        let denial_key = DenialKey::shell(request.cwd, request.command);
+        if let Some(reason) = owners.active_denial(&ctx.run, &denial_key).await {
+            return Authorization::Deny {
+                reason: Some(reason),
                 auto: None,
             };
         }
@@ -97,6 +113,7 @@ impl Owners {
             reason: Some(reason),
             auto,
         };
+        let denial_key = DenialKey::shell(request.cwd, request.command);
         let Some((channel, destination)) = self.resolve_destination_with_channel(run).await else {
             return deny(unavailable(run));
         };
@@ -159,29 +176,41 @@ impl Owners {
             }
             Destination::Html(surface) => {
                 let _wait = self.blocking_approval_guard(run);
-                html_approval_with(
-                    self,
-                    run,
-                    surface,
-                    &body,
-                    TELEGRAM_HINT,
-                    options,
-                    &context,
-                    |choice| {
-                        self.record_topic_choice(run, &channel, choice, topic_scope);
-                    },
-                )
+                self.dedup_blocking(run, denial_key.clone(), || async {
+                    html_approval_with(
+                        self,
+                        run,
+                        surface,
+                        &body,
+                        TELEGRAM_HINT,
+                        options,
+                        &context,
+                        |choice| {
+                            self.record_topic_choice(run, &channel, choice, topic_scope);
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                })
                 .await
             }
             Destination::Terminal(terminal) => {
                 let _wait = self.blocking_approval_guard(run);
-                let decision = terminal_approval(terminal, body, TERMINAL_HINT, options).await;
-                if let Ok(choice) = &decision {
-                    self.record_topic_choice(run, &channel, choice, topic_scope);
-                }
-                decision
+                self.dedup_blocking(run, denial_key.clone(), || async {
+                    let decision = terminal_approval(terminal, body, TERMINAL_HINT, options)
+                        .await
+                        .map_err(|error| error.to_string());
+                    if let Ok(choice) = &decision {
+                        self.record_topic_choice(run, &channel, choice, topic_scope);
+                    }
+                    decision
+                })
+                .await
             }
         };
+        if let Ok(ApprovalChoice::Deny(note)) = &decision {
+            self.record_denial(run, denial_key, note.as_deref()).await;
+        }
         match decision {
             Ok(decision) => approval(decision, auto),
             Err(error) => deny(format!("Could not ask the owner for approval ({error}).")),

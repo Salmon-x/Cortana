@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     app::{Conversation, Conversations, run_space},
-    approvals::{Card, FileTopicScope, Key, Pending, TopicScope, topic_options},
+    approvals::{Card, DenialKey, FileTopicScope, Key, Pending, TopicScope, topic_options},
     attachments::{mime_for_name, open_regular},
     channels::chat_id,
     claude_prompts::{
@@ -355,6 +355,13 @@ impl Delivery {
         reason: &str,
         mut scope: Option<FileTopicScope>,
     ) -> Result<Approval, BoxError> {
+        let denial_key = DenialKey::SendFile {
+            resolved_path: operation.file.path.resolved.clone(),
+            as_document: operation.args.as_document,
+        };
+        if let Some(reason) = self.owners.active_denial(run, &denial_key).await {
+            return Err(reason.into());
+        }
         let Some((channel, Destination::Html(surface))) =
             self.owners.resolve_destination_with_channel(run).await
         else {
@@ -425,21 +432,33 @@ impl Delivery {
             });
         }
         let _wait = self.owners.blocking_approval_guard(run);
-        match html_approval_with(
-            &self.owners,
-            run,
-            surface,
-            &body.text,
-            APPROVAL_HINT,
-            options,
-            &context,
-            |choice| {
-                self.owners
-                    .record_topic_choice(run, &channel, choice, topic_scope);
-            },
-        )
-        .await?
-        {
+        let decision = self
+            .owners
+            .dedup_blocking(run, denial_key.clone(), || async {
+                html_approval_with(
+                    &self.owners,
+                    run,
+                    surface,
+                    &body.text,
+                    APPROVAL_HINT,
+                    options,
+                    &context,
+                    |choice| {
+                        self.owners
+                            .record_topic_choice(run, &channel, choice, topic_scope);
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(BoxError::from)?;
+        if let ApprovalChoice::Deny(note) = &decision {
+            self.owners
+                .record_denial(run, denial_key, note.as_deref())
+                .await;
+        }
+        match decision {
             ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Ok(Approval::Allow),
             ApprovalChoice::Deny(Some(guidance)) => {
                 Err(format!("File send denied by owner. {guidance}").into())

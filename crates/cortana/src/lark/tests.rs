@@ -113,6 +113,8 @@ fn build_app(temp: &Temp, model: Arc<Script>) -> Arc<App> {
                     retry: TaskRetryPolicy::default(),
                 },
                 claude_code: None,
+                shell_approval: None,
+                claude_code_approval: None,
                 files: None,
                 file_delivery: None,
                 shell: None,

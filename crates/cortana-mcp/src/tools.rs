@@ -789,15 +789,36 @@ async fn run(
     let serial = server.serialize_tool_call().await;
     let mut place = locate(server, &tool.name, &arguments).await;
     let tape = ctx.run.tape.name();
-    let mut safe_tab_call = server.is_safe_tab_call(&tool.name, &arguments, tape);
-    if safe_tab_call
-        && matches!(
-            tabs::Call::new(&tool.name, &arguments),
-            tabs::Call::Close(_)
-        )
-    {
-        // The ownership check only applies to the connection that observed the tab.
-        place.tab_conn = server.ready_with_owned_tabs(Some(tape)).await;
+    let tab_owner = tabs::TabOwner::new(tape, inner.owner.tab_thread(&ctx.run));
+    let tab_call = tabs::Call::new(&tool.name, &arguments);
+    let mut safe_tab_call = if matches!(tab_call, tabs::Call::Close(_)) {
+        server.is_safe_tab_call_for_owner(&tool.name, &arguments, &tab_owner)
+    } else {
+        server.is_safe_tab_call(&tool.name, &arguments, tape)
+    };
+    if matches!(tab_call, tabs::Call::Close(_)) && !safe_tab_call {
+        // A close of the current tab may arrive after a response omitted its tab list. Refresh
+        // only an already-ready connection that has an assistant-owned tab. This call is an
+        // internal read-only list and never enters the approval policy.
+        if let Some(connection) = server.ready_with_owner_tabs(&tab_owner).await {
+            let state = connection.tabs();
+            let missing_current = matches!(tab_call, tabs::Call::Close(tabs::CloseTarget::Current))
+                && state.current_index().is_none();
+            if missing_current || !state.last_reported() {
+                let _ = server
+                    .call_tool(
+                        tabs::BROWSER_TABS,
+                        Map::from_iter([("action".into(), Value::from("list"))]),
+                        Some(connection),
+                        Some(&tab_owner),
+                    )
+                    .await;
+            }
+            safe_tab_call = server.is_safe_tab_call_for_owner(&tool.name, &arguments, &tab_owner);
+        }
+    }
+    if safe_tab_call && matches!(tab_call, tabs::Call::Close(_)) {
+        place.tab_conn = server.ready_with_owner_tabs(&tab_owner).await;
         safe_tab_call = place.tab_conn.is_some();
     }
     let shown = Value::Object(arguments.clone());
@@ -1099,7 +1120,15 @@ impl Invocation {
             .or(place.tab_conn);
         let started = Instant::now();
         let response = server
-            .call_tool(&tool.name, arguments, connection, Some(ctx.run.tape.name()))
+            .call_tool(
+                &tool.name,
+                arguments,
+                connection,
+                Some(&tabs::TabOwner::new(
+                    ctx.run.tape.name(),
+                    inner.owner.tab_thread(&ctx.run),
+                )),
+            )
             .await;
         let duration = started.elapsed();
         drop(serial);

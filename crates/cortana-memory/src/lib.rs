@@ -41,6 +41,9 @@ const INDEX_BYTES: usize = 25_000;
 const SHORT_TERM: &str = "SHORT-TERM.md";
 const SHORT_TERM_LINES: usize = 100;
 const SHORT_TERM_BYTES: usize = 10_000;
+const STANDING_NOTE_BYTES: usize = 2_048;
+const STANDING_TOTAL_BYTES: usize = 8_192;
+const STANDING_NOTE_COUNT: usize = 6;
 const DREAM_TAPE: &str = "cortana:dream";
 const STATE_FILE: &str = ".state.json";
 const ACCESS_LOCK: &str = ".access.lock";
@@ -102,6 +105,16 @@ impl Memory {
     /// Preview the owner index and short-term notes without external learned entries.
     pub async fn trusted_index_preview(&self) -> io::Result<String> {
         self.access(|dir| memory_preview(dir, true)).await
+    }
+
+    /// Read trusted owner standing authorizations and a bounded set of linked owner notes.
+    ///
+    /// The external `/memories/knowledge/` section is removed before links are collected. Every
+    /// linked note is opened without following symlinks and is required to be a regular file with
+    /// one link, so a malformed index cannot turn this context into an escape from the memory
+    /// directory.
+    pub async fn trusted_standing_context(&self) -> io::Result<String> {
+        self.access(trusted_standing_context).await
     }
 
     /// Read entry-granular previews of `MEMORY.md` and `SHORT-TERM.md` for routing evidence.
@@ -242,6 +255,90 @@ fn memory_preview(dir: &Dir, trusted: bool) -> io::Result<String> {
         );
     }
     Ok(context)
+}
+
+fn trusted_standing_context(dir: &Dir) -> io::Result<String> {
+    let index = note_preview(dir, INDEX, INDEX_LINES, INDEX_BYTES)?.unwrap_or_default();
+    let trusted = strip_knowledge_section(&index);
+    let trusted = trusted
+        .lines()
+        .filter(|line| !line.contains("knowledge/") && !line.contains("/memories/knowledge/"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let short_term = note_preview(dir, SHORT_TERM, SHORT_TERM_LINES, SHORT_TERM_BYTES)?
+        .map(|text| strip_knowledge_section(&text))
+        .filter(|text| !text.trim().is_empty());
+    if trusted.trim().is_empty() && short_term.is_none() {
+        return Ok(String::new());
+    }
+    let mut output = String::new();
+    if !trusted.trim().is_empty() {
+        let _ = write!(output, "\n\n### {INDEX}\n{trusted}");
+    }
+    if let Some(short_term) = short_term {
+        let _ = write!(output, "\n\n### {SHORT_TERM}\n{short_term}");
+    }
+    let mut total = 0;
+    let mut count = 0;
+    let mut seen = BTreeSet::new();
+    for path in linked_note_paths(&trusted) {
+        if count >= STANDING_NOTE_COUNT
+            || total >= STANDING_TOTAL_BYTES
+            || !seen.insert(path.clone())
+        {
+            continue;
+        }
+        let Ok(relative) = notes::safe_path(&path) else {
+            continue;
+        };
+        if relative
+            .components()
+            .next()
+            .is_some_and(|component| component.as_os_str() == "knowledge")
+        {
+            continue;
+        }
+        let Ok((parent, file)) = notes::location(dir, relative, false) else {
+            continue;
+        };
+        let Ok(handle) = notes::open_file(&parent, file) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        handle
+            .take((STANDING_NOTE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let truncated = bytes.len() > STANDING_NOTE_BYTES;
+        let end = bytes.len().min(STANDING_NOTE_BYTES);
+        let end = match std::str::from_utf8(&bytes[..end]) {
+            Ok(text) => text.len(),
+            Err(error) if truncated && error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => 0,
+        };
+        if end == 0 || total + end > STANDING_TOTAL_BYTES {
+            continue;
+        }
+        let text = std::str::from_utf8(&bytes[..end]).expect("validated UTF-8 note prefix");
+        let _ = write!(output, "\n\n### {path}\n{text}");
+        total += end;
+        count += 1;
+    }
+    Ok(output)
+}
+
+fn linked_note_paths(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split('(').filter_map(|part| {
+        let target = part.split_once(')')?.0.trim();
+        let target = target
+            .strip_prefix('<')
+            .and_then(|path| path.strip_suffix('>'))
+            .unwrap_or(target);
+        if target.is_empty() || target.starts_with('#') || target.contains([' ', '\t', '\n']) {
+            return None;
+        }
+        let target = target.strip_prefix("/memories/").unwrap_or(target);
+        Some(target.to_owned())
+    })
 }
 
 fn note_preview(

@@ -24,6 +24,8 @@ pub(super) struct OwnerContext {
     owner_directives: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     owner_messages: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    later_owner_messages: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     owner_messages_truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -60,33 +62,30 @@ async fn collect(ctx: &ToolContext, task_origin: Option<&Tape>) -> Result<OwnerC
         ..Default::default()
     };
     let source;
-    let request = if let (Some(id), Some(origin)) = (cortana_live::task_id(&ctx.run), task_origin) {
-        source = origin.entries().await?;
-        task_request(&source, id).unwrap_or_default()
-    } else {
-        &[]
-    };
-    enrich(&mut context, &entries, &ctx.call.id, request);
+    let (request, later_request) =
+        if let (Some(id), Some(origin)) = (cortana_live::task_id(&ctx.run), task_origin) {
+            source = origin.entries().await?;
+            task_request(&source, id).unwrap_or_default()
+        } else {
+            (&[][..], &[][..])
+        };
+    enrich(&mut context, &entries, &ctx.call.id, request, later_request);
     Ok(context)
 }
 
 // Only the ID in the scheduler's receipt links a task to its creator. Never forward
 // receipt text, the model's task prompt or instructions from a different turn.
-fn task_request(entries: &[TapeEntry], id: u64) -> Option<&[TapeEntry]> {
+fn task_request(entries: &[TapeEntry], id: u64) -> Option<(&[TapeEntry], &[TapeEntry])> {
     let end = entries.iter().rposition(|entry| {
         matches!(&entry.kind, EntryKind::Message(Message::Tool(result))
             if result.name == "task_create" && !result.is_error
                 && serde_json::from_str::<Value>(&result.content).is_ok_and(|data| data["id"] == id))
     })?;
-    // A newer request could have narrowed or withdrawn the original delegation.
-    if owner_messages(&entries[end + 1..], false).next().is_some() {
-        return None;
-    }
     let run = entries[end].meta["run_id"].as_str()?;
     let start = entries[..end]
         .iter()
         .position(|entry| entry.meta["run_id"] == run)?;
-    Some(&entries[start..end])
+    Some((&entries[start..end], &entries[end + 1..]))
 }
 
 pub(super) async fn payload(
@@ -207,6 +206,7 @@ fn enrich(
     entries: &[TapeEntry],
     current_call_id: &str,
     task_request: &[TapeEntry],
+    later_request: &[TapeEntry],
 ) {
     let replay = replay_window(context, entries);
     // Providers can reuse call IDs in later steps. The current call is in the latest batch.
@@ -215,6 +215,18 @@ fn enrich(
             if message.tool_calls.iter().any(|call| call.id == current_call_id))
     });
     let history = &replay[..current_batch.unwrap_or(replay.len())];
+    let mut recent_later = VecDeque::new();
+    for text in owner_messages(later_request, false) {
+        let (text, truncated) = bounded_excerpt(text, 600);
+        if !text.is_empty() {
+            let chars = text.chars().count();
+            push_recent(&mut recent_later, (text, truncated), chars, 8);
+        }
+    }
+    for ((text, truncated), _) in recent_later {
+        context.later_owner_messages.push(text);
+        context.owner_messages_truncated |= truncated;
+    }
     let messages = owner_messages(task_request, false).chain(owner_messages(
         history,
         context.is_background_task.is_some(),

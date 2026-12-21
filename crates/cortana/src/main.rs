@@ -235,6 +235,8 @@ async fn run_command(
     let terminal = (command == Command::Chat).then(Terminal::default);
     let owners = Arc::new(Owners::new(desktop.clone(), terminal.clone()));
     let outbox = Arc::new(RouterOutbox(owners.clone()));
+    let configured_shell_mode = config.shell.as_ref().map(|shell| shell.approval.mode());
+    let configured_claude_code = config.claude_code.is_some();
     if config.claude_code.is_some() {
         let mut local = config.local_policy.clone();
         if let Some(home) = config
@@ -252,6 +254,7 @@ async fn run_command(
                 .as_ref()
                 .map(|shell| shell.rules.clone())
                 .unwrap_or_default(),
+            shell_mode: configured_shell_mode.unwrap_or(crate::policy::ApprovalMode::Auto),
             approval: config.claude_code_approval,
             judge: fast.map(|fast| AutoJudge::TwoStage {
                 fast: Arc::new(fast),
@@ -327,6 +330,9 @@ async fn run_command(
                     persona: config.persona,
                     live: config.live,
                     claude_code: claude_code.clone(),
+                    shell_approval: configured_shell_mode,
+                    claude_code_approval: configured_claude_code
+                        .then_some(config.claude_code_approval),
                     files,
                     file_delivery: Some((owners.clone(), local_policy)),
                     shell,

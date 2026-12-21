@@ -1864,6 +1864,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"screening-test"}'
             local: crate::test_support::local_policy(&temp.0),
             shell_rules: Default::default(),
             approval,
+            shell_mode: crate::policy::ApprovalMode::Auto,
             judge: Some(AutoJudge::TwoStage { fast, review }),
         });
     for (id, text) in [
@@ -2018,11 +2019,14 @@ async fn claude_auto_task_handles_permissions_plans_and_questions_without_cards_
         if data["question"].is_object() {
             let memory = data["owner_memory"].as_str().unwrap();
             assert!(memory.contains("偏好离线和中文") && memory.contains("当前只处理模型文件"));
+            assert!(data.get("standing_authorizations").is_none());
             assert_eq!(
                 data["question"]["options"][0]["description"],
                 "只用本地资源"
             );
         } else {
+            let standing = data["standing_authorizations"].as_str().unwrap();
+            assert!(standing.contains("偏好离线和中文") && standing.contains("当前只处理模型文件"));
             assert!(data.get("owner_memory").is_none());
         }
     }
@@ -2153,6 +2157,7 @@ async fn claude_questions_isolate_memory_and_discard_revoked_answers() {
         local: crate::test_support::local_policy(&temp.0),
         shell_rules: Default::default(),
         approval: crate::config::ClaudeCodeApproval::Auto,
+        shell_mode: crate::policy::ApprovalMode::Auto,
         judge: Some(AutoJudge::Single(review.clone())),
     });
     let session = SessionInfo {
@@ -2197,6 +2202,7 @@ async fn claude_questions_isolate_memory_and_discard_revoked_answers() {
         if i >= 3 {
             assert!(data.get("owner_memory").is_none());
         }
+        assert!(data.get("standing_authorizations").is_none());
     }
     let ctx = context("telegram:123");
     let ask = || async {
@@ -2233,6 +2239,7 @@ async fn claude_review_revoked_channel_discards_allow_and_rejects_subsequent_req
         local: crate::test_support::local_policy(&temp.0),
         shell_rules: Default::default(),
         approval: crate::config::ClaudeCodeApproval::Auto,
+        shell_mode: crate::policy::ApprovalMode::Auto,
         judge: Some(AutoJudge::TwoStage {
             fast: fast.clone(),
             review: Script::new([]),

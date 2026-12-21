@@ -107,6 +107,10 @@ pub(super) struct Targets {
     pub(super) system_write: bool,
     /// A verified local read with no dynamic operations.
     pub(super) routine: bool,
+    /// A verified, non-destructive local development command under Shell allow mode.
+    pub(super) routine_dev: bool,
+    /// A verified local write covered by the file authorization configuration.
+    pub(super) routine_write: bool,
 }
 
 impl Targets {
@@ -167,6 +171,9 @@ impl Targets {
         let mut hard = None;
         let mut read_only = category == Category::ReadLocal;
         self.routine = read_only;
+        let mut dev_command = false;
+        let mut operands_complete = true;
+        let mut shell_redlines = None;
         // Cwd (index 0), blocked_path and file targets always resolve strictly.
         let strict_targets = candidates.len();
         let mut masked = None;
@@ -177,6 +184,7 @@ impl Targets {
                 .ok_or("无法核实命令")?;
             let line = CommandLine::parse(command);
             let redlines = line.check_redlines(paths, cwd);
+            shell_redlines = Some(redlines);
             hard = redlines.err();
             if policy.shell_rules.asks(command, &line) {
                 hard.get_or_insert("命中 shell.ask 规则");
@@ -193,7 +201,10 @@ impl Targets {
                 && redlines == Ok(true)
                 && !command.contains(['$', '{', '}'])
                 && command.len() <= 16 * 1024;
-            self.routine &= operands(&line, cwd, paths, &mut candidates);
+            operands_complete = operands(&line, cwd, paths, &mut candidates);
+            self.routine &= operands_complete;
+            dev_command = policy.shell_mode == crate::policy::ApprovalMode::Allow
+                && static_dev_command(&line, command);
             // Inspect original operands locally. Only retain paths that are
             // still present after masking (e.g. curl -u splits off a secret).
             let clean = input::redact(command);
@@ -243,7 +254,238 @@ impl Targets {
                 }
             }
         }
+        let all_local = self
+            .items
+            .iter()
+            .all(|target| !target.outside_cwd && !target.unresolved);
+        self.routine_dev = category == Category::Shell
+            && dev_command
+            && operands_complete
+            && shell_redlines == Some(Ok(true))
+            && hard.is_none()
+            && !self.system_write
+            && all_local
+            && request.input["command"]
+                .as_str()
+                .is_some_and(|command| command.len() <= 16 * 1024);
+        self.routine_write = category == Category::WriteLocal
+            && hard.is_none()
+            && !self.system_write
+            && !self.items.is_empty()
+            && all_local
+            && (policy.local.file_mode == crate::policy::ApprovalMode::Allow
+                || self.items.iter().all(|target| {
+                    policy
+                        .local
+                        .file_rules
+                        .allow
+                        .iter()
+                        .any(|rule| rule.allows(&target.resolved_path))
+                }));
         hard.map_or(Ok(()), Err)
+    }
+}
+
+fn static_dev_command(line: &CommandLine<'_>, command: &str) -> bool {
+    if line.is_advanced()
+        || !line.single_simple()
+        || command.contains(['$', '{', '}', '`'])
+        || command.contains("<(")
+        || command.contains(">(")
+        || line
+            .segments
+            .iter()
+            .any(|segment| !segment.redirects.is_empty())
+    {
+        return false;
+    }
+    let Some(segment) = line.segments.first() else {
+        return false;
+    };
+    let words = segment.executable_words();
+    let Some(program) = words.first().map(|word| shell::basename(word)) else {
+        return false;
+    };
+    let args = &words[1..];
+    let lower = args
+        .iter()
+        .map(|arg| arg.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "-c")
+        || lower.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "install"
+                    | "publish"
+                    | "deploy"
+                    | "push"
+                    | "reset"
+                    | "clean"
+                    | "rebase"
+                    | "restore"
+                    | "checkout"
+                    | "drop"
+                    | "clear"
+                    | "-f"
+                    | "--force"
+                    | "-g"
+                    | "--global"
+                    | "--eval"
+                    | "-e"
+                    | "--script"
+                    | "--unsafe"
+            )
+        })
+    {
+        return false;
+    }
+    match program {
+        "cargo" => {
+            let subcommand = lower
+                .iter()
+                .find(|arg| !arg.starts_with('+') && !arg.starts_with('-'));
+            subcommand.is_some_and(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "test"
+                        | "check"
+                        | "build"
+                        | "clippy"
+                        | "fmt"
+                        | "doc"
+                        | "bench"
+                        | "metadata"
+                        | "tree"
+                        | "nextest"
+                )
+            })
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let safe = ["test", "build", "lint", "typecheck", "check", "format"];
+            if lower.iter().any(|arg| arg == "exec" || arg == "dlx") {
+                return false;
+            }
+            match lower.first().map(String::as_str) {
+                Some(first) if safe.contains(&first) => true,
+                Some("run") => lower
+                    .get(1)
+                    .map(String::as_str)
+                    .is_some_and(|script| safe.contains(&script)),
+                _ => false,
+            }
+        }
+        "pytest" | "mypy" | "ruff" | "flake8" | "black" | "tsc" | "eslint" | "vitest" | "jest" => {
+            true
+        }
+        "go" => lower
+            .first()
+            .is_some_and(|arg| matches!(arg.as_str(), "test" | "build" | "vet")),
+        "ctest" => true,
+        "make" | "just" => {
+            let targets: Vec<&str> = lower
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| !arg.starts_with('-') && !arg.contains('='))
+                .collect();
+            targets.is_empty()
+                || targets.iter().all(|target| {
+                    matches!(
+                        *target,
+                        "test" | "build" | "check" | "lint" | "fmt" | "format" | "all"
+                    )
+                })
+        }
+        "mvn" => {
+            let goals: Vec<&str> = lower
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| !arg.starts_with('-'))
+                .collect();
+            !goals.is_empty()
+                && goals
+                    .iter()
+                    .all(|goal| matches!(*goal, "test" | "compile" | "test-compile" | "verify"))
+        }
+        "gradle" | "gradlew" => {
+            let tasks: Vec<&str> = lower
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| !arg.starts_with('-'))
+                .collect();
+            !tasks.is_empty()
+                && tasks
+                    .iter()
+                    .all(|task| matches!(*task, "test" | "build" | "check" | "classes"))
+        }
+        "git" => static_git(args),
+        _ => false,
+    }
+}
+
+fn static_git(args: &[String]) -> bool {
+    let mut subcommand = None;
+    let mut rest: &[String] = &[];
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-C" {
+            if index + 1 >= args.len() {
+                return false;
+            }
+            index += 2;
+            continue;
+        }
+        if matches!(arg.as_str(), "--no-pager" | "-P" | "--literal-pathspecs") {
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return false;
+        }
+        subcommand = Some(arg.to_ascii_lowercase());
+        rest = &args[index + 1..];
+        break;
+    }
+    let Some(subcommand) = subcommand else {
+        return false;
+    };
+    let rest_lower = rest
+        .iter()
+        .map(|arg| arg.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    if rest_lower.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--force" | "--amend" | "--no-verify" | "--delete"
+        )
+    }) {
+        return false;
+    }
+    match subcommand.as_str() {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame" => true,
+        "branch" => {
+            !rest.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "-d" | "-D"
+                        | "-f"
+                        | "-m"
+                        | "-M"
+                        | "-c"
+                        | "-C"
+                        | "--move"
+                        | "--copy"
+                        | "--set-upstream-to"
+                        | "--unset-upstream"
+                        | "--edit-description"
+                ) || arg.starts_with("--set-upstream-to=")
+            }) && rest.iter().all(|arg| arg.starts_with('-'))
+        }
+        "stash" => rest_lower
+            .iter()
+            .find(|arg| !arg.starts_with('-'))
+            .is_some_and(|arg| matches!(arg.as_str(), "list" | "show")),
+        _ => false,
     }
 }
 

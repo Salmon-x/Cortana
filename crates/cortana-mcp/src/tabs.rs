@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    ops::Deref,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -25,11 +26,34 @@ pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const SHUTDOWN_TAB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabOwner {
+    pub(crate) tape: String,
+    pub(crate) thread: Option<String>,
+}
+
+impl TabOwner {
+    pub(crate) fn new(tape: &str, thread: Option<String>) -> Self {
+        Self {
+            tape: tape.to_owned(),
+            thread,
+        }
+    }
+}
+
+impl Deref for TabOwner {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tape
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TrackedTab {
     url: String,
     /// The normalized destination last requested for this URL, which may have redirected.
     pub(crate) requested_url: Option<String>,
-    owner: Option<String>,
+    owner: Option<TabOwner>,
     list_blank: bool,
 }
 
@@ -49,9 +73,11 @@ impl TrackedTab {
                 || self.requested_url.as_deref() == Some(target))
     }
 
-    fn available_startup_blank(&self, owner: Option<&str>) -> bool {
+    fn available_startup_blank(&self, owner: Option<&TabOwner>) -> bool {
         self.url == BLANK
-            && (self.owner.is_none() || self.owner.as_deref() == owner || self.list_blank)
+            && (self.owner.is_none()
+                || owner_matches(self.owner.as_ref(), owner)
+                || self.list_blank)
     }
 
     fn claimable_blank(&self) -> bool {
@@ -318,6 +344,7 @@ fn reconcile(
     let live_sites: Vec<_> = live.iter().map(|tab| sites::from_url(tab.url)).collect();
     let (mut from_i, mut from_j) = (0, 0);
     let same_count = prev.len() == live.len();
+    let mut matched_live = vec![None; live.len()];
     for (i, j) in exact.into_iter().chain([(prev.len(), live.len())]) {
         let unique_gap = live.len() >= prev.len() && i - from_i == 1 && j - from_j == 1;
         for (a, b) in matches(&prev[from_i..i], &live[from_j..j], |a, b| {
@@ -328,12 +355,24 @@ fn reconcile(
                 || (active == Some((a, b)) && (same_slot || unique_gap))
         }) {
             tabs[from_j + b].owner.clone_from(&prev[from_i + a].owner);
+            matched_live[from_j + b] = Some(from_i + a);
         }
         if i < prev.len() {
             tabs[j].owner.clone_from(&prev[i].owner);
             tabs[j].requested_url.clone_from(&prev[i].requested_url);
             tabs[j].list_blank = prev[i].url == BLANK && prev[i].list_blank;
+            matched_live[j] = Some(i);
             (from_i, from_j) = (i + 1, j + 1);
+        }
+    }
+    if same_count && active.is_some_and(|(previous, current)| previous == current) {
+        for index in 0..prev.len() {
+            if matched_live[index].is_none() && prev[index].owner.is_some() {
+                tabs[index].owner.clone_from(&prev[index].owner);
+                tabs[index]
+                    .requested_url
+                    .clone_from(&prev[index].requested_url);
+            }
         }
     }
     tabs
@@ -399,22 +438,55 @@ fn matches(
 }
 
 fn tracked(url: &str, owner: Option<&str>) -> TrackedTab {
+    tracked_with_owner(url, owner.map(|tape| TabOwner::new(tape, None)))
+}
+
+fn tracked_with_owner(url: &str, owner: Option<TabOwner>) -> TrackedTab {
     TrackedTab {
         url: url.to_owned(),
         requested_url: None,
-        owner: owner.map(str::to_owned),
+        owner,
         list_blank: false,
     }
 }
 
+fn owner_matches(owner: Option<&TabOwner>, requested: Option<&TabOwner>) -> bool {
+    let (Some(owner), Some(requested)) = (owner, requested) else {
+        return false;
+    };
+    owner.tape == requested.tape || owner.thread.is_some() && owner.thread == requested.thread
+}
+
 impl TabState {
     /// Returns the updated approval page and whether a tab list was reported.
+    #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
         tool: &str,
         call: Call,
         result: &CallToolResult,
         owner: Option<&str>,
+        requested_url: Option<&str>,
+        previous_page: Option<String>,
+    ) -> (Option<String>, bool) {
+        let owner = owner.map(|tape| TabOwner::new(tape, None));
+        self.observe_with_owner(
+            tool,
+            call,
+            result,
+            owner.as_ref(),
+            requested_url,
+            previous_page,
+        )
+    }
+
+    /// Updates ownership with a structured tape and logical thread.
+    pub(crate) fn observe_with_owner(
+        &mut self,
+        tool: &str,
+        call: Call,
+        result: &CallToolResult,
+        owner: Option<&TabOwner>,
         requested_url: Option<&str>,
         previous_page: Option<String>,
     ) -> (Option<String>, bool) {
@@ -427,7 +499,7 @@ impl TabState {
             && tab.claimable_blank()
         {
             // Navigation may have used the startup tab even when it returns an error.
-            tab.owner = Some(owner.to_owned());
+            tab.owner = Some(owner.clone());
             tab.list_blank = false;
         }
         let page = sites::page_url(&result.content);
@@ -487,7 +559,7 @@ impl TabState {
         call: Call,
         ok: bool,
         url: &str,
-        owner: Option<&str>,
+        owner: Option<&TabOwner>,
         requested_url: Option<&str>,
     ) {
         if let Some(tabs) = self.tabs.as_mut().filter(|tabs| !tabs.is_empty()) {
@@ -510,7 +582,7 @@ impl TabState {
             }
             if ok && matches!(call, Call::New) {
                 self.current_index = Some(tabs.len());
-                tabs.push(tracked(url, owner));
+                tabs.push(tracked_with_owner(url, owner.cloned()));
             } else if ok
                 && matches!(call, Call::Navigate)
                 && let [tab] = tabs.as_mut_slice()
@@ -518,7 +590,7 @@ impl TabState {
             {
                 self.current_index = Some(0);
                 if tab.claimable_blank() {
-                    *tab = tracked(url, owner);
+                    *tab = tracked_with_owner(url, owner.cloned());
                 } else {
                     tab.set_url(url);
                 }
@@ -533,7 +605,10 @@ impl TabState {
         } else {
             let opened = self.tabs.is_some()
                 || ok && (matches!(call, Call::New | Call::Navigate) || url == BLANK);
-            self.tabs = Some(vec![tracked(url, owner.filter(|_| opened))]);
+            self.tabs = Some(vec![tracked_with_owner(
+                url,
+                owner.filter(|_| opened).cloned(),
+            )]);
             self.current_index = Some(0);
         }
         if let Some(requested_url) = requested_url
@@ -550,7 +625,7 @@ impl TabState {
         call: Call,
         ok: bool,
         live: &[TabInfo<'_>],
-        owner: Option<&str>,
+        owner: Option<&TabOwner>,
         requested_url: Option<&str>,
     ) {
         let current = live.iter().position(|tab| tab.current);
@@ -570,7 +645,7 @@ impl TabState {
                 let mut others = live.to_vec();
                 let new = others.remove(index);
                 let mut tabs = reconcile(prev, &others, None);
-                let mut tab = tracked(new.url, owner);
+                let mut tab = tracked_with_owner(new.url, owner.cloned());
                 tab.requested_url = requested_url.map(str::to_owned);
                 tabs.insert(index, tab);
                 tabs
@@ -594,6 +669,32 @@ impl TabState {
                     reconcile(prev, live, None)
                 }
             }
+            Call::Other
+                if ok
+                    && live.len() == prev.len() + 1
+                    && self
+                        .current_index
+                        .and_then(|index| prev.get(index))
+                        .is_some_and(|tab| owner_matches(tab.owner.as_ref(), owner)) =>
+            {
+                let pairs = matches(prev, live, |a, b| {
+                    prev[a].url == live[b].url
+                        || (sites::from_url(&prev[a].url).is_some()
+                            && sites::from_url(&prev[a].url) == sites::from_url(live[b].url))
+                });
+                if pairs.len() != prev.len() {
+                    reconcile(prev, live, active)
+                } else {
+                    let mut tabs = reconcile(prev, live, active);
+                    if let Some(new_index) = (0..live.len())
+                        .find(|index| !pairs.iter().any(|(_, live_index)| live_index == index))
+                        && current == Some(new_index)
+                    {
+                        tabs[new_index].owner = owner.cloned();
+                    }
+                    tabs
+                }
+            }
             Call::List | Call::Navigate if ok && live.len() == 1 => {
                 let opened = matches!(self.tabs.as_deref(), Some([]))
                     || match call {
@@ -602,15 +703,16 @@ impl TabState {
                                 && (self.tabs.is_none()
                                     || owner.is_some()
                                         && !prev.is_empty()
-                                        && prev
-                                            .iter()
-                                            .all(|tab| owned_by(tab, owner) && tab.url != BLANK))
+                                        && prev.iter().all(|tab| {
+                                            owner_matches(tab.owner.as_ref(), owner)
+                                                && tab.url != BLANK
+                                        }))
                         }
                         Call::Navigate => matches!(prev, [tab] if tab.claimable_blank()),
                         _ => false,
                     };
                 if opened {
-                    let mut tab = tracked(live[0].url, owner);
+                    let mut tab = tracked_with_owner(live[0].url, owner.cloned());
                     tab.list_blank = matches!(call, Call::List) && tab.url == BLANK;
                     vec![tab]
                 } else {
@@ -646,6 +748,11 @@ impl TabState {
         self.current_index
     }
 
+    /// Whether the last browser response included a complete tab list.
+    pub(crate) fn last_reported(&self) -> bool {
+        self.tabs.is_some()
+    }
+
     /// The reported URL of a tab at this index, if known.
     pub(crate) fn url_at(&self, index: usize) -> Option<&str> {
         self.tabs.as_ref()?.get(index).map(|tab| tab.url.as_str())
@@ -653,14 +760,26 @@ impl TabState {
 
     /// Picks a tab matching the requested URL, preferring this tape's tabs and then the
     /// current tab within that ownership class.
+    #[cfg(test)]
     pub(crate) fn reusable_tab(&self, target_argument: &str, owner: Option<&str>) -> Option<usize> {
+        let owner = owner.map(|tape| TabOwner::new(tape, None));
+        self.reusable_tab_for_owner(target_argument, owner.as_ref())
+    }
+
+    /// Picks a tab using tape or logical-thread ownership.
+    pub(crate) fn reusable_tab_for_owner(
+        &self,
+        target_argument: &str,
+        owner: Option<&TabOwner>,
+    ) -> Option<usize> {
         let target = sites::normalize_argument_url(target_argument)?;
         self.tabs
             .as_ref()?
             .iter()
             .enumerate()
             .filter(|(_, tab)| {
-                (tab.owner.is_none() || tab.owner.as_deref() == owner) && tab.matches_url(&target)
+                (tab.owner.is_none() || owner_matches(tab.owner.as_ref(), owner))
+                    && tab.matches_url(&target)
             })
             .min_by_key(|(index, tab)| {
                 (
@@ -672,12 +791,12 @@ impl TabState {
             .map(|(index, _)| index)
     }
 
-    /// Whether the tab at `index` still matches `target_argument` and can be reused by `owner`.
-    pub(crate) fn is_reusable_at(
+    /// Checks a tab using tape or logical-thread ownership.
+    pub(crate) fn is_reusable_at_for_owner(
         &self,
         index: usize,
         target_argument: &str,
-        owner: Option<&str>,
+        owner: Option<&TabOwner>,
     ) -> bool {
         let Some(target) = sites::normalize_argument_url(target_argument) else {
             return false;
@@ -686,29 +805,44 @@ impl TabState {
             .as_ref()
             .and_then(|tabs| tabs.get(index))
             .is_some_and(|tab| {
-                (tab.owner.is_none() || tab.owner.as_deref() == owner) && tab.matches_url(&target)
+                (tab.owner.is_none() || owner_matches(tab.owner.as_ref(), owner))
+                    && tab.matches_url(&target)
             })
     }
 
     /// Whether the tape can use the browser's lone startup blank.
+    #[cfg(test)]
     pub(crate) fn lone_reusable_blank(&self, owner: Option<&str>) -> bool {
+        let owner = owner.map(|tape| TabOwner::new(tape, None));
+        self.lone_reusable_blank_for_owner(owner.as_ref())
+    }
+
+    /// Whether the browser's startup blank can be used by a structured owner.
+    pub(crate) fn lone_reusable_blank_for_owner(&self, owner: Option<&TabOwner>) -> bool {
         owner.is_some()
             && matches!(self.tabs.as_deref(), Some([tab]) if tab.available_startup_blank(owner))
     }
 
-    /// Records that the tape took the startup tab for its own use.
-    pub(crate) fn claim_lone_blank(&mut self, owner: Option<&str>) -> bool {
-        if !self.lone_reusable_blank(owner) {
+    /// Claims the startup blank for a structured owner.
+    pub(crate) fn claim_lone_blank_for_owner(&mut self, owner: Option<&TabOwner>) -> bool {
+        if !self.lone_reusable_blank_for_owner(owner) {
             return false;
         }
         let tab = &mut self.tabs.as_mut().unwrap()[0];
-        tab.owner = owner.map(str::to_owned);
+        tab.owner = owner.cloned();
         tab.list_blank = false;
         true
     }
 
     /// Whether opening a new tab could leave a lone startup tab behind.
+    #[cfg(test)]
     pub(crate) fn can_prune_startup_blank(&self, owner: Option<&str>) -> bool {
+        let owner = owner.map(|tape| TabOwner::new(tape, None));
+        self.can_prune_startup_blank_for_owner(owner.as_ref())
+    }
+
+    /// Whether a structured owner can prune a startup blank.
+    pub(crate) fn can_prune_startup_blank_for_owner(&self, owner: Option<&TabOwner>) -> bool {
         owner.is_some()
             && match self.tabs.as_deref() {
                 None => true,
@@ -718,13 +852,23 @@ impl TabState {
     }
 
     /// Identifies the startup tab when it precedes the new active tab owned by this tape.
+    #[cfg(test)]
     pub(crate) fn startup_blank_to_close(&self, owner: Option<&str>) -> Option<usize> {
+        let owner = owner.map(|tape| TabOwner::new(tape, None));
+        self.startup_blank_to_close_for_owner(owner.as_ref())
+    }
+
+    /// Finds a startup blank for a structured owner.
+    pub(crate) fn startup_blank_to_close_for_owner(
+        &self,
+        owner: Option<&TabOwner>,
+    ) -> Option<usize> {
         match self.tabs.as_deref() {
             Some([first, second])
                 if owner.is_some()
                     && self.current_index == Some(1)
                     && first.available_startup_blank(owner)
-                    && second.owner.as_deref() == owner =>
+                    && owner_matches(second.owner.as_ref(), owner) =>
             {
                 Some(0)
             }
@@ -733,11 +877,26 @@ impl TabState {
     }
 
     /// Whether the close target is tracked as belonging to this tape.
-    pub(crate) fn owns(&self, target: CloseTarget, tape: &str) -> bool {
+    pub(crate) fn owns_for_close(
+        &self,
+        target: CloseTarget,
+        tape: &str,
+        thread: Option<&str>,
+    ) -> bool {
         target
             .resolve(self.current_index)
             .and_then(|index| self.tabs.as_ref()?.get(index))
-            .is_some_and(|tab| owned_by(tab, Some(tape)))
+            .is_some_and(|tab| {
+                tab.owner.as_ref().is_some_and(|owner| {
+                    owner.tape == tape || thread.is_some() && owner.thread.as_deref() == thread
+                })
+            })
+    }
+
+    /// Whether a close target belongs to the exact tape.
+    #[cfg(test)]
+    pub(crate) fn owns(&self, target: CloseTarget, tape: &str) -> bool {
+        self.owns_for_close(target, tape, None)
     }
 
     /// Whether the connection has any tabs belonging to the cleanup target.
@@ -745,11 +904,22 @@ impl TabState {
         self.tabs.iter().flatten().any(|tab| owned_by(tab, target))
     }
 
+    /// Whether any tab belongs to the supplied logical conversation thread.
+    pub(crate) fn has_owned_thread(&self, thread: Option<&str>) -> bool {
+        thread.is_some_and(|thread| {
+            self.tabs.iter().flatten().any(|tab| {
+                tab.owner.as_ref().and_then(|owner| owner.thread.as_deref()) == Some(thread)
+            })
+        })
+    }
+
     /// Moves ownership of the source tape's tabs to its follow-up tape.
     pub(crate) fn transfer(&mut self, from: &str, to: &str) {
         for tab in self.tabs.iter_mut().flatten() {
-            if owned_by(tab, Some(from)) {
-                tab.owner = Some(to.to_owned());
+            if owned_by(tab, Some(from))
+                && let Some(owner) = &mut tab.owner
+            {
+                owner.tape = to.to_owned();
             }
         }
     }
@@ -769,8 +939,8 @@ impl TabState {
 
 fn owned_by(tab: &TrackedTab, target: Option<&str>) -> bool {
     tab.owner
-        .as_deref()
-        .is_some_and(|owner| target.is_none_or(|tape| owner == tape))
+        .as_ref()
+        .is_some_and(|owner| target.is_none_or(|tape| owner.tape == tape))
 }
 
 /// Run and approval lifetimes, checked together before a tape's tabs can be closed.

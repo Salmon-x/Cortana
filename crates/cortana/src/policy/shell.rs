@@ -31,8 +31,15 @@ pub(super) const INTERPRETERS: &[&str] = &[
 
 pub(crate) struct CommandLine<'a> {
     pub(super) segments: Vec<Segment<'a>>,
-    advanced: bool,
+    pub(super) advanced: bool,
     pub(crate) original: &'a str,
+}
+
+impl CommandLine<'_> {
+    /// Whether parsing found shell syntax whose effect is not statically bounded.
+    pub(super) const fn is_advanced(&self) -> bool {
+        self.advanced
+    }
 }
 
 pub(super) struct Segment<'a> {

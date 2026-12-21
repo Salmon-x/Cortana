@@ -19,7 +19,7 @@ use crate::{
         format::{BODY_LIMIT, Body, Format},
         html_approval_with, terminal_approval, unavailable,
     },
-    policy::{BROWSER_REVIEW_FAILED, review_browser_action},
+    policy::{BROWSER_REVIEW_FAILED, authorization, review_browser_action},
     prompt_surface::PromptContext,
     terminal,
 };
@@ -31,6 +31,14 @@ const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒
 
 #[async_trait]
 impl Owner for Owners {
+    fn tab_thread(&self, run: &RunContext) -> Option<String> {
+        Some(cortana_live::thread(run).to_owned())
+    }
+
+    fn thread_key<'a>(&self, run: &'a RunContext) -> &'a str {
+        cortana_live::thread(run)
+    }
+
     fn is_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
         self.is_run_authorized_sync(run)
             && self
@@ -56,6 +64,11 @@ impl Owner for Owners {
     }
 
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+        let (initial_key, _) = approval_key(request);
+        let denial_key = initial_key.denial_key();
+        if let Some(reason) = authorization::active_denial(self, run, &denial_key).await {
+            return Approval::Deny(Some(reason));
+        }
         let (options, topic_scope) = approval_options(request);
         let context = self.prompt_context(run).await;
         let decision = match self.resolve_destination_with_channel(run).await {
@@ -88,33 +101,44 @@ impl Owner for Owners {
                     };
                 }
                 let _wait = self.blocking_approval_guard(run);
-                html_approval_with(
-                    self,
-                    run,
-                    surface,
-                    &body,
-                    TELEGRAM_HINT,
-                    options,
-                    &context,
-                    |choice| {
-                        self.record_topic_choice(run, &channel, choice, topic_scope);
-                    },
-                )
+                self.dedup_blocking(run, denial_key.clone(), || async {
+                    html_approval_with(
+                        self,
+                        run,
+                        surface,
+                        &body,
+                        TELEGRAM_HINT,
+                        options,
+                        &context,
+                        |choice| {
+                            self.record_topic_choice(run, &channel, choice, topic_scope);
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                })
                 .await
             }
             Some((channel, Destination::Terminal(terminal))) => {
                 let _wait = self.blocking_approval_guard(run);
-                terminal_approval(
-                    terminal,
-                    card(Format::Plain, request, topic_scope.as_ref()),
-                    TERMINAL_HINT,
-                    options,
-                )
+                self.dedup_blocking(run, denial_key.clone(), || async {
+                    terminal_approval(
+                        terminal,
+                        card(Format::Plain, request, topic_scope.as_ref()),
+                        TERMINAL_HINT,
+                        options,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                    .inspect(|choice| self.record_topic_choice(run, &channel, choice, topic_scope))
+                })
                 .await
-                .inspect(|choice| self.record_topic_choice(run, &channel, choice, topic_scope))
             }
             None => return Approval::Deny(Some(unavailable(run))),
         };
+        if let Ok(ApprovalChoice::Deny(note)) = &decision {
+            self.record_denial(run, denial_key, note.as_deref()).await;
+        }
         match decision {
             Ok(decision) => approval(decision),
             Err(error) => Approval::Deny(Some(format!(
@@ -241,7 +265,8 @@ fn approval_key(request: &ApprovalRequest<'_>) -> (Key, String) {
             tool,
             site: target.site.map(str::to_owned),
             page: target.page.map(str::to_owned),
-            args_hash: Sha256::digest(target.arguments.to_string()).into(),
+            args_hash: Sha256::digest(authorization::canonical_json(target.arguments).as_bytes())
+                .into(),
             can_remember: request.can_remember,
         };
         (key, summary)

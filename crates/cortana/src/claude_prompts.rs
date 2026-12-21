@@ -22,6 +22,7 @@ use crate::{
     desktop::{DESKTOP_TAPE, Desktop},
     hub::{Hub, TURN_STATE_KEY},
     owner_scope::TapeTopic,
+    policy::authorization,
     policy::{AutoJudge, ClaudeCodePolicy, ClaudeDecision, ClaudeRequest, DenialLedger, REVOKED},
     prompt_surface::{HtmlAsking, HtmlSurface, PromptContext, PromptSource},
     terminal::Terminal,
@@ -97,6 +98,40 @@ impl Owners {
 
     pub(super) fn app(&self) -> Option<Arc<App>> {
         self.app.get()?.upgrade()
+    }
+
+    pub(super) async fn active_denial(
+        &self,
+        run: &RunContext,
+        key: &crate::approvals::DenialKey,
+    ) -> Option<String> {
+        authorization::active_denial(self, run, key).await
+    }
+
+    pub(super) async fn record_denial(
+        &self,
+        run: &RunContext,
+        key: crate::approvals::DenialKey,
+        note: Option<&str>,
+    ) {
+        authorization::record_denial(self, run, key, note).await;
+    }
+
+    pub(super) async fn dedup_blocking<F, Fut>(
+        &self,
+        run: &RunContext,
+        key: crate::approvals::DenialKey,
+        ask: F,
+    ) -> Result<ApprovalChoice, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<ApprovalChoice, String>>,
+    {
+        if let Some(app) = self.app() {
+            app.approvals.dedup_blocking(thread(run), key, ask).await
+        } else {
+            ask().await
+        }
     }
 
     pub(super) fn topic_services(&self) -> Option<&(Topics, Hub)> {
@@ -420,60 +455,88 @@ impl Approver for Owners {
         }
         let policy = self.claude_code.get();
         let action = policy.map(|policy| ClaudeRequest::new(policy, session, request));
+        let denial_key = action.as_ref().map(ClaudeRequest::denial_key);
+        if let Some(key) = &denial_key
+            && let Some(reason) = self.active_denial(run, key).await
+        {
+            return Approval::Deny(Some(reason));
+        }
+        let mut screened_reason = None;
         if let Some(action) = &action
             && policy.is_some_and(|p| p.approval == ClaudeCodeApproval::Auto)
         {
-            return match action.screen(self, ctx).await {
-                ClaudeDecision::Revoked => Approval::Deny(Some(REVOKED.into())),
-                ClaudeDecision::Allow => Approval::Allow,
-                ClaudeDecision::Deny(reason) => Approval::Deny(Some(reason)),
-            };
+            match action.screen(self, ctx).await {
+                ClaudeDecision::Revoked => return Approval::Deny(Some(REVOKED.into())),
+                ClaudeDecision::Allow => return Approval::Allow,
+                ClaudeDecision::Deny(reason) => return Approval::Deny(Some(reason)),
+                ClaudeDecision::AskOwner(reason) => screened_reason = Some(reason),
+            }
+        }
+        if let Some(action) = &action
+            && policy.is_some_and(|p| p.approval == ClaudeCodeApproval::Ask)
+            && action.is_deterministically_authorized(self, ctx).await
+        {
+            return Approval::Allow;
         }
         let hard = action.as_ref().and_then(|action| action.hard);
-        let reason = hard.or_else(|| policy.map(|_| "当前设置为每次询问"));
+        let reason = hard
+            .or(screened_reason.as_deref())
+            .or_else(|| policy.map(|_| "当前设置为每次询问"));
         let Some(destination) = self.resolve_destination(run).await else {
             return Approval::Deny(Some(unavailable(run)));
         };
         wait.enter();
         let _wait = self.blocking_approval_guard(run);
-        let options = if hard.is_some() || !request.can_always {
+        let options = if hard.is_some() || screened_reason.is_some() || !request.can_always {
             ApprovalOptions::Once
         } else {
             ApprovalOptions::Always
         };
         let context = self.prompt_context(run).await;
-        let decision = match destination {
-            Destination::Html(surface) => {
-                let body = format::permission(Format::Html, session, request, &context, reason);
-                html_approval(
-                    self,
-                    run,
-                    surface,
-                    &body,
-                    "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
-                    options,
-                    &context,
-                )
-                .await
+        let prompt = || async {
+            match destination {
+                Destination::Html(surface) => {
+                    let body = format::permission(Format::Html, session, request, &context, reason);
+                    html_approval(
+                        self,
+                        run,
+                        surface,
+                        &body,
+                        "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
+                        options,
+                        &context,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                }
+                Destination::Terminal(terminal) => {
+                    let body =
+                        format::permission(Format::Plain, session, request, &context, reason);
+                    terminal_approval(
+                        terminal,
+                        body,
+                        "输入选项编号；或者输入文字，表示拒绝并告诉 Claude Code 应该怎么做。",
+                        options,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                }
             }
-            Destination::Terminal(terminal) => {
-                let body = format::permission(Format::Plain, session, request, &context, reason);
-                terminal_approval(
-                    terminal,
-                    body,
-                    "输入选项编号；或者输入文字，表示拒绝并告诉 Claude Code 应该怎么做。",
-                    options,
-                )
-                .await
-            }
+        };
+        let decision = if let Some(key) = denial_key.clone() {
+            self.dedup_blocking(run, key, prompt).await
+        } else {
+            prompt().await
         };
         match decision {
             Ok(ApprovalChoice::Allow | ApprovalChoice::AllowSite(_)) => Approval::Allow,
             Ok(ApprovalChoice::AllowAlways) => Approval::AllowAlways,
             Ok(ApprovalChoice::AllowTopic) => Approval::Deny(None),
             Ok(ApprovalChoice::Deny(note)) => {
-                if let Some(action) = action {
+                if let Some(action) = action.as_ref() {
                     action.owner_denied(self, ctx, note.as_deref()).await;
+                } else if let Some(key) = denial_key {
+                    self.record_denial(run, key, note.as_deref()).await;
                 }
                 Approval::Deny(note)
             }
@@ -568,7 +631,7 @@ pub(super) enum ApprovalOptions {
     Site(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ApprovalChoice {
     Allow,
     AllowTopic,

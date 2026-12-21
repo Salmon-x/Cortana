@@ -104,6 +104,10 @@ pub(super) struct AppSettings {
     pub persona: String,
     pub live: LiveConfig,
     pub claude_code: Option<ClaudeCode>,
+    /// The configured Shell approval mode, if Shell is enabled.
+    pub shell_approval: Option<crate::policy::ApprovalMode>,
+    /// The configured Claude Code approval mode, if Claude Code is enabled.
+    pub claude_code_approval: Option<crate::config::ClaudeCodeApproval>,
     pub files: Option<Files>,
     pub file_delivery: Option<(Arc<Owners>, crate::policy::LocalPolicy)>,
     pub shell: Option<Shell>,

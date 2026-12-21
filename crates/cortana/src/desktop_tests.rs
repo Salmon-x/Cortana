@@ -291,6 +291,8 @@ impl Gui {
                     persona: "Test persona".into(),
                     live: config.live,
                     claude_code: claude_code.clone(),
+                    shell_approval: None,
+                    claude_code_approval: None,
                     file_delivery: config
                         .lark
                         .as_ref()
@@ -2714,6 +2716,8 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
                 persona: "Offline CLI".into(),
                 live: config.live,
                 claude_code: None,
+                shell_approval: None,
+                claude_code_approval: None,
                 file_delivery: None,
                 files: None,
                 shell: None,

@@ -193,7 +193,7 @@ async fn structured_replay_keeps_owner_intent_and_actions_without_reasoning_or_t
         })
         .unwrap();
     anchor["coverage"]["tail_from_id"] = json!(stale);
-    enrich(&mut context, &entries, "current", &[]);
+    enrich(&mut context, &entries, "current", &[], &[]);
     let data = serde_json::to_value(context).unwrap();
     assert!(!data.to_string().contains("EXCLUDE_BEFORE_TOPIC"));
     assert_eq!(data["owner_messages"][0], "EXCLUDE_BEFORE_TAIL");
@@ -254,6 +254,7 @@ async fn browser_task_uses_only_the_owners_request_that_created_it() {
             .is_empty()
     );
 
+    user(&source, "进度怎么样", json!({"run_id":"progress"})).await;
     user(&source, "先别提交", json!({"run_id":"next"})).await;
     source
         .run
@@ -261,7 +262,15 @@ async fn browser_task_uses_only_the_owners_request_that_created_it() {
         .append(receipt(43), json!({"run_id":"next"}))
         .await
         .unwrap();
-    assert!(collect_task().await.unwrap().owner_messages.is_empty());
+    let updated = serde_json::to_value(collect_task().await.unwrap()).unwrap();
+    assert_eq!(
+        updated,
+        json!({
+            "is_background_task": true,
+            "owner_messages": [owner],
+            "later_owner_messages": ["进度怎么样", "先别提交"],
+        })
+    );
 }
 
 #[tokio::test]

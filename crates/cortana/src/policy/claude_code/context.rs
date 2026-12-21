@@ -17,9 +17,9 @@ pub(super) struct Context {
     task_origin_unlinked: bool,
     owner_messages_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    owner_goal: Option<String>,
+    pub(super) owner_goal: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    owner_directives: Vec<String>,
+    pub(super) owner_directives: Vec<String>,
     #[serde(skip)]
     last_owner: u64,
     later_owner_messages: Vec<String>,

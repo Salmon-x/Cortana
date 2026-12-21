@@ -448,6 +448,52 @@ async fn ordinary_memory_writes_reject_procedures_and_trusted_preview_keeps_its_
 }
 
 #[tokio::test]
+async fn trusted_standing_context_loads_bounded_owner_links_and_strips_knowledge() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note(
+        "MEMORY.md",
+        "# Standing\n\n- [Owner](owner.md)\n- [Project](/memories/projects/cortana.md)\n- [Knowledge](knowledge/untrusted.md)\n- [Escape](../outside.md)\n\n<!-- cortana:knowledge:start -->\n- [Hidden](knowledge/hidden.md)\n<!-- cortana:knowledge:end -->",
+    );
+    temp.note(
+        "owner.md",
+        "The owner allows normal maintenance of Cortana.",
+    );
+    temp.note(
+        "projects/cortana.md",
+        "Normal commits, pushes and merges are allowed for the Cortana repository.",
+    );
+    temp.note(
+        "knowledge/untrusted.md",
+        "This must never become authorization.",
+    );
+
+    let context = memory.trusted_standing_context().await.unwrap();
+    assert!(context.contains("normal maintenance of Cortana"));
+    assert!(context.contains("Normal commits, pushes and merges"));
+    assert!(!context.contains("must never become authorization"));
+    assert!(!context.contains("Hidden"));
+    assert!(!context.contains("knowledge/"));
+    assert!(!context.contains("outside standing grant"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trusted_standing_context_rejects_linked_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let outside = temp.0.join("outside.md");
+    fs::write(&outside, "outside standing grant").unwrap();
+    temp.note("MEMORY.md", "- [Linked](linked.md)\n");
+    symlink(&outside, temp.dir().join("linked.md")).unwrap();
+
+    let context = memory.trusted_standing_context().await.unwrap();
+    assert!(!context.contains("outside standing grant"));
+}
+
+#[tokio::test]
 async fn views_and_edits_short_term_notes_with_existing_line_rules() {
     let temp = Temp::new();
     let memory = temp.memory();
@@ -2397,6 +2443,31 @@ async fn external_only_dream_retries_a_failed_model_then_commits_after_successfu
         .await
         .unwrap();
     assert!(skipped.skipped);
+}
+
+#[tokio::test]
+async fn trusted_standing_context_excludes_knowledge_and_handles_empty_and_utf8() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    assert_eq!(memory.trusted_standing_context().await.unwrap(), "");
+
+    let long_utf8 = "授权说明：".repeat(700);
+    temp.note("owner-grants.md", &long_utf8);
+    temp.note("knowledge/external.md", "EXTERNAL_UNTRUSTED_GRANT");
+    temp.note("SHORT-TERM.md", "本轮保持离线测试");
+    temp.note(
+        "MEMORY.md",
+        "# Owner\n- [standing](owner-grants.md)\n- [bad](knowledge/external.md)\n\n## Knowledge (/memories/knowledge/)\n- [ext](knowledge/external.md)\n",
+    );
+
+    let ctx = memory.trusted_standing_context().await.unwrap();
+    assert!(ctx.contains("### MEMORY.md"));
+    assert!(ctx.contains("### SHORT-TERM.md"));
+    assert!(ctx.contains("本轮保持离线测试"));
+    assert!(ctx.contains("### owner-grants.md"));
+    assert!(ctx.contains("授权说明："));
+    assert!(!ctx.contains("EXTERNAL_UNTRUSTED_GRANT"));
+    assert!(!ctx.contains("Knowledge (/memories/knowledge/)"));
 }
 
 #[path = "learning/mod.rs"]

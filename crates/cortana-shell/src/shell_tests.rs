@@ -199,6 +199,28 @@ async fn approved_command_returns_stdout_and_records_its_audit() {
     );
 }
 
+#[tokio::test]
+async fn denied_audit_keeps_only_a_normalized_command_hash() {
+    let dir = Temp::new();
+    let tool = Shell::new(
+        dir.config(),
+        Arc::new(Owner {
+            denial: Some("不要执行".into()),
+            ..Default::default()
+        }),
+    )
+    .tool();
+    let ctx = context(json!({"command":"git   push --force origin main"}));
+    assert!(invoke(&*tool, &ctx).await.is_err());
+    let data = event(&ctx).await;
+    assert_eq!(data["basis"], "denied");
+    assert_eq!(
+        data["command_hash"],
+        normalized_command_hash("git push --force origin main")
+    );
+    assert!(data.get("command").is_none());
+}
+
 #[test]
 fn the_description_names_the_configured_shell_and_explains_code_mode() {
     let dir = Temp::new();
@@ -532,7 +554,11 @@ async fn denial_keeps_the_command_from_running_and_preserves_the_reason() {
     );
     assert_eq!(
         event(&ctx).await,
-        json!({"call_id": "test-call", "basis": "denied"})
+        json!({
+            "call_id": "test-call",
+            "basis": "denied",
+            "command_hash": normalized_command_hash(command),
+        })
     );
 }
 

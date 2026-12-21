@@ -39,6 +39,8 @@ pub(super) struct DenialRecord {
     #[serde(flatten)]
     /// Redacted evidence for the reviewer.
     pub(super) display: Summary,
+    #[serde(default)]
+    command_hash: Option<String>,
     paths: Vec<PathBuf>,
 }
 
@@ -70,6 +72,10 @@ impl DenialRecord {
                 by_owner,
                 newer_owner_message: false,
             },
+            command_hash: (action.category == Category::Shell)
+                .then(|| request.input["command"].as_str())
+                .flatten()
+                .map(cortana_shell::normalized_command_hash),
             paths: targets
                 .items
                 .iter()
@@ -124,6 +130,7 @@ impl DenialRecord {
                 by_owner: true,
                 newer_owner_message: false,
             },
+            command_hash: data["command_hash"].as_str().map(str::to_owned),
             paths,
         })
     }
@@ -133,6 +140,19 @@ impl DenialRecord {
     pub(super) fn overlaps(&self, action: &ClaudeRequest<'_>) -> bool {
         if action.request.tool == "ExitPlanMode" || self.display.tool == "ExitPlanMode" {
             return false;
+        }
+        if self.display.category == Category::Shell
+            && let Some(hash) = &self.command_hash
+        {
+            let current = action.request.input["command"]
+                .as_str()
+                .map(cortana_shell::normalized_command_hash);
+            if current.as_deref() == Some(hash) {
+                return true;
+            }
+            if self.paths.is_empty() {
+                return false;
+            }
         }
         if self.paths.is_empty() {
             return self.display.category == action.category

@@ -1,3 +1,4 @@
+pub(crate) mod authorization;
 mod claude_code;
 mod config_diff;
 mod judge;
@@ -76,7 +77,9 @@ impl Verdict {
         } else if allow() {
             Some(Self::Allow(allow_basis))
         } else {
-            topic().then_some(Self::Allow("owner_topic"))
+            topic().then_some(Self::Allow(
+                authorization::AuthSource::CurrentTaskScope.basis(),
+            ))
         }
     }
 }
@@ -127,7 +130,10 @@ impl LocalPolicy {
         topic: impl FnOnce() -> bool,
     ) -> Result<(Verdict, Option<FileSnapshot>), ToolError> {
         if self.file_mode == ApprovalMode::Allow {
-            return Ok((Verdict::Allow("allow_all"), None));
+            return Ok((
+                Verdict::Allow(authorization::AuthSource::GlobalConfig.basis()),
+                None,
+            ));
         }
 
         let (display, resolved) = (request.display_path, request.resolved_path);
@@ -177,7 +183,7 @@ impl LocalPolicy {
             ApprovalMode::Ask
         };
         if mode == ApprovalMode::Allow {
-            return Verdict::Allow("allow_all");
+            return Verdict::Allow(authorization::AuthSource::GlobalConfig.basis());
         }
         let class = self.paths.classify(display, resolved);
         let hard = path_redline(class, display, resolved)
@@ -297,7 +303,10 @@ impl ShellPolicy {
         topic: impl FnOnce(&CommandLine<'_>) -> bool,
     ) -> (Verdict, Option<&'static str>) {
         if self.mode == ApprovalMode::Allow {
-            return (Verdict::Allow("allow_all"), None);
+            return (
+                Verdict::Allow(authorization::AuthSource::GlobalConfig.basis()),
+                None,
+            );
         }
         if cfg!(windows) {
             return (

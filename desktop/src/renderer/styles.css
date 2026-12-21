@@ -628,6 +628,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   margin-block: 0 3px;
 }
 .message .progress:not([data-status="running"])[data-open="false"] .progress-toggle {
+  --progress-row-height: 20px;
   min-height: 26px;
   padding: 3px 5px 3px 0;
   font-size: 11.5px;
@@ -639,7 +640,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 .progress:has(> .progress-live) { width: min(100%, 540px); border-radius: 13px; }
 .progress[data-open="true"] { width: 100%; border-radius: 13px; background: var(--field); }
 .progress-toggle, .step-toggle {
-  align-items: center;
+  align-items: start;
   width: 100%;
   border: 0;
   border-radius: inherit;
@@ -647,7 +648,17 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   color: inherit;
   text-align: start;
 }
-.progress-toggle { display: flex; gap: 7px; min-height: 32px; padding: 5px 10px; }
+.progress-toggle {
+  --progress-row-height: 22px;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 7px;
+  min-height: 32px;
+  padding: 5px 10px;
+}
+.progress-toggle:has(> .progress-trailing) {
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+}
 .progress:is([data-open="true"], :has(> .progress-live)) > .progress-toggle {
   border-end-start-radius: 0;
   border-end-end-radius: 0;
@@ -660,7 +671,24 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   background: color-mix(in srgb, var(--accent-wash) 40%, var(--field));
 }
 .progress-toggle:disabled { opacity: 1; }
-.progress-toggle > .icon, .step-trailing > .icon {
+.progress-mark, .progress-main, .progress-trailing {
+  min-height: var(--progress-row-height);
+}
+.progress-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: 4px 7px;
+}
+.progress-trailing {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  flex: none;
+  gap: 7px;
+}
+.progress-trailing > .icon, .step-trailing > .icon {
   width: 14px;
   height: 14px;
   flex: 0 0 14px;
@@ -668,10 +696,10 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   rotate: -90deg;
   transition: rotate .16s ease;
 }
-.progress-toggle:not(:has(.progress-duration)) > .icon { margin-inline-start: auto; }
-.progress-toggle:disabled > .icon { visibility: hidden; }
-.progress-toggle[aria-expanded="true"] > .icon, .step-toggle[aria-expanded="true"] .step-trailing > .icon { rotate: 0deg; }
-.progress-mark { display: grid; place-items: center; flex: 0 0 14px; color: var(--accent); }
+.progress-toggle:disabled .progress-trailing > .icon { visibility: hidden; }
+.progress-toggle[aria-expanded="true"] .progress-trailing > .icon,
+.step-toggle[aria-expanded="true"] .step-trailing > .icon { rotate: 0deg; }
+.progress-mark { display: grid; place-items: center; color: var(--accent); }
 .progress-mark .icon { width: 14px; height: 14px; }
 .progress-mark:empty::before, .step-tool-dot {
   width: 6px;
@@ -690,16 +718,24 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 .progress[data-status="interrupted"] .progress-mark { color: var(--faint); }
 .progress[data-waiting="true"] .progress-mark { color: var(--warn); }
 .progress[data-waiting="true"] .progress-mark::before { box-shadow: 0 0 0 3px var(--warn-wash); }
-.progress-summary { min-width: 0; overflow-wrap: anywhere; font-weight: 550; }
+.progress-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+  font-weight: 550;
+}
 .progress-detail, .progress-errors { font-size: 11px; }
-.progress-detail { color: var(--muted); }
-.progress-errors { flex: none; }
+.progress-detail { color: var(--muted); min-width: 0; overflow-wrap: break-word; }
+.progress-errors { flex: none; white-space: nowrap; }
 .progress-duration, .step-duration { color: var(--muted); white-space: nowrap; }
-.progress-duration { margin-inline-start: auto; }
 .progress-recall-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
   padding: 2px 6px;
   border-radius: 10px;
@@ -707,13 +743,24 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   color: var(--accent);
   font-size: 10.5px;
   font-weight: 600;
+  line-height: 1.3;
   white-space: nowrap;
 }
 .progress-recall-badge .icon { width: 12px; height: 12px; flex: 0 0 12px; }
+.progress-recall-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .progress-recall-badge[data-recall-state="empty"] { color: var(--muted); background: var(--wash); }
 .progress-recall-badge[data-recall-state="error"] { color: var(--danger); background: var(--danger-wash); }
 .progress-recall-badge[data-recall-state="interrupted"] { color: var(--faint); background: var(--wash); }
-.progress-live-recall { color: var(--accent); background: color-mix(in srgb, var(--accent-wash) 42%, var(--surface)); }
+.progress-live-recall {
+  flex-wrap: wrap;
+  row-gap: 3px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent-wash) 42%, var(--surface));
+}
 .progress-live-recall .icon { width: 14px; height: 14px; flex: 0 0 14px; }
 .progress-live-recall .recall-badge {
   flex: none;
@@ -723,8 +770,18 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   color: var(--accent);
   font-size: 10px;
   font-weight: 600;
+  white-space: nowrap;
 }
-.progress-live-recall .progress-live-recall-state { flex: none; color: var(--muted); font-size: 10.5px; }
+.progress-live-recall .progress-live-recall-state {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 10.5px;
+}
 .progress-live-recall[data-recall-state="empty"] { color: var(--muted); }
 .progress-live-recall[data-recall-state="error"] { color: var(--danger); }
 .progress-live-recall[data-recall-state="interrupted"] { color: var(--faint); }
@@ -943,13 +1000,14 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 .step-tool[data-kind="memory"][data-recall-state="empty"] { --tool-tone: var(--muted); }
 .step-tool[data-kind="memory"][data-recall-state="error"] { --tool-tone: var(--danger); background: var(--danger-wash); }
 .step-tool[data-kind="memory"][data-recall-state="interrupted"] { --tool-tone: var(--faint); }
-.step-tool-kind { flex: none; color: var(--tool-tone); font-size: 10.5px; font-weight: 600; }
+.step-tool-kind { flex: none; color: var(--tool-tone); font-size: 10.5px; font-weight: 600; white-space: nowrap; }
 .step-tool-head > .icon { width: 14px; height: 14px; flex: 0 0 14px; color: var(--tool-tone); }
 .step-tool-status {
   margin-inline-start: auto;
   flex: none;
   color: var(--tool-tone);
   font-size: 11px;
+  white-space: nowrap;
 }
 .step-tool-duration { flex: none; color: var(--muted); white-space: nowrap; }
 .step-tool-hint { padding: 4px 9px 7px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
@@ -1048,7 +1106,9 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 }
 .tool-activity-duration { flex: none; color: var(--muted); white-space: nowrap; }
 
-.progress[data-compact="true"] .progress-toggle { padding: 4px 7px; font-size: 11.5px; }
+.progress[data-compact="true"] .progress-toggle { --progress-row-height: 20px; gap: 6px; min-height: 28px; padding: 4px 7px; font-size: 11.5px; }
+.progress[data-compact="true"] .progress-main { gap: 3px 6px; }
+.progress[data-compact="true"] .progress-trailing { gap: 5px; }
 .progress[data-compact="true"] .progress-toolbar { padding: 4px 7px; gap: 4px 8px; }
 .progress[data-compact="true"] .step { --step-inset: 5px; --step-index-width: 20px; margin-inline: 4px; }
 .progress[data-compact="true"] .step-toggle { gap: 5px; }
@@ -2071,7 +2131,7 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
   .header-actions .button { padding-inline: 8px; }
   .composer-field { column-gap: 9px; }
   .step { --step-inset: 3px; margin-inline: 5px; }
-  .step-tool-head, .progress-toggle { flex-wrap: wrap; }
+  .step-tool-head { flex-wrap: wrap; }
   .step-facts, .step-section, .step-tool, .step-error { margin-inline: 6px; }
   .tool-activity-item { flex-wrap: wrap; }
 }

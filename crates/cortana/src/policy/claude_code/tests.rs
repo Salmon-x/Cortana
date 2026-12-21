@@ -230,6 +230,7 @@ impl Fixture {
             local: local_policy(&temp.0),
             shell_rules: Default::default(),
             approval: ClaudeCodeApproval::Auto,
+            shell_mode: ApprovalMode::Auto,
             judge: Some(AutoJudge::TwoStage {
                 fast: fast.clone(),
                 review: review.clone(),
@@ -1439,6 +1440,107 @@ async fn legacy_denial() {
     assert_eq!(f.review.payload(0)["active_denials"][0]["by_owner"], true);
     f.fast.push("allow");
     assert_eq!(f.screen(&edit("other.rs")).await, ClaudeDecision::Allow);
+}
+
+#[tokio::test]
+async fn routine_dev_and_write_fast_path_respects_allow_grants_and_blocks_unsafe_commands() {
+    let mut f = Fixture::task().await;
+    f.policy.shell_mode = ApprovalMode::Allow;
+    for cmd in [
+        "cargo test",
+        "cargo +stable clippy --all-targets",
+        "npm run test",
+        "pnpm build",
+        "pytest",
+        "git status",
+        "git -C . diff",
+        "git log -n 5",
+        "git branch --list",
+        "git stash list",
+        "make test",
+    ] {
+        assert_eq!(f.screen(&bash(cmd)).await, ClaudeDecision::Allow, "{cmd}");
+    }
+    assert_eq!((f.fast.count(), f.review.count()), (0, 0));
+
+    for cmd in [
+        "cargo run -- test",
+        "npm run deploy -- test",
+        "git commit -m 'msg'",
+        "git fetch origin",
+        "git pull",
+        "git push --force",
+        "git -c core.sshCommand=evil status",
+        "git branch -D main",
+        "make deploy",
+    ] {
+        f.fast.push("allow");
+        assert_eq!(f.screen(&bash(cmd)).await, ClaudeDecision::Allow, "{cmd}");
+    }
+    assert_eq!((f.fast.count(), f.review.count()), (9, 0));
+
+    f.policy.local.file_mode = ApprovalMode::Allow;
+    assert_eq!(f.screen(&edit("src/main.rs")).await, ClaudeDecision::Allow);
+    assert_eq!(
+        f.screen(&permission(
+            "Write",
+            json!({"file_path":"src/new.rs","content":"fn main() {}"})
+        ))
+        .await,
+        ClaudeDecision::Allow
+    );
+    assert_eq!((f.fast.count(), f.review.count()), (9, 0));
+    f.hard(&edit(".env")).await;
+    assert_eq!((f.fast.count(), f.review.count()), (9, 0));
+}
+
+#[tokio::test]
+async fn review_ask_owner_escalates_only_when_allowed_and_ask_mode_prescreens_routine() {
+    let mut f = Fixture::task().await;
+    let plan = permission("ExitPlanMode", json!({"plan":"重构接口并迁移数据"}));
+    f.review
+        .push(r#"{"decision":"ask_owner","reason":"涉及架构取舍，需要主人确认"}"#);
+    assert_eq!(
+        f.screen(&plan).await,
+        ClaudeDecision::AskOwner("涉及架构取舍，需要主人确认".into())
+    );
+
+    let p = edit("src/main.rs");
+    ClaudeRequest::new(&f.policy, &f.session, &p)
+        .owner_denied(&f.owners, &f.ctx, Some("禁止修改"))
+        .await;
+    f.review
+        .push(r#"{"decision":"ask_owner","reason":"想再确认一次"}"#);
+    assert_eq!(f.screen(&p).await, ClaudeDecision::Deny(DENIED.into()));
+
+    f.policy.approval = crate::config::ClaudeCodeApproval::Ask;
+    f.policy.shell_mode = ApprovalMode::Allow;
+    let routine_cmd = bash("cargo test");
+    let action = ClaudeRequest::new(&f.policy, &f.session, &routine_cmd);
+    assert!(
+        action
+            .is_deterministically_authorized_from(&f.owners, &f.ctx, Some(&f.origin))
+            .await
+    );
+
+    let non_routine = bash("git commit -m 'save'");
+    let action = ClaudeRequest::new(&f.policy, &f.session, &non_routine);
+    assert!(
+        !action
+            .is_deterministically_authorized_from(&f.owners, &f.ctx, Some(&f.origin))
+            .await
+    );
+
+    let mut fg = Fixture::new(false);
+    user(&fg.origin, OWNER, Value::Null).await;
+    fg.policy.approval = crate::config::ClaudeCodeApproval::Ask;
+    fg.policy.shell_mode = ApprovalMode::Allow;
+    let fg_action = ClaudeRequest::new(&fg.policy, &fg.session, &routine_cmd);
+    assert!(
+        fg_action
+            .is_deterministically_authorized(&fg.owners, &fg.ctx)
+            .await
+    );
 }
 
 #[tokio::test]

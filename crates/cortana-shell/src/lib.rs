@@ -43,6 +43,17 @@ pub struct ApprovalRequest<'a> {
     pub timeout: Duration,
 }
 
+/// Return a non-reversible FNV-1a hash of a normalized command.
+pub fn normalized_command_hash(command: &str) -> String {
+    let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// The owner's response to a deferred request.
 #[derive(Debug)]
 pub enum Decision {
@@ -172,6 +183,7 @@ impl Inner {
             // A call cancelled before the owner responds leaves the command unapproved.
             data: Some(json!({"call_id": ctx.call.id, "basis": "denied"})),
             running: None,
+            command_hash: normalized_command_hash(request.command),
             runtime: Handle::current(),
         };
         let result = match self.approver.authorize(ctx, &request).await {
@@ -370,6 +382,7 @@ struct Audit {
     tape: Tape,
     data: Option<Value>,
     running: Option<Running>,
+    command_hash: String,
     runtime: Handle,
 }
 
@@ -397,6 +410,9 @@ impl Audit {
         }
         if let Some(running) = self.running.take() {
             running.audit(&mut data);
+        }
+        if data["basis"] == "denied" {
+            data["command_hash"] = json!(&self.command_hash);
         }
         let tape = self.tape.clone();
         // A dropped waiter must not retry or interrupt an append that is already in flight.

@@ -28,6 +28,7 @@ use crate::{
     hub::TURN_STATE_KEY,
     mcp_prompts::clip,
     owner_scope::OwnerScope,
+    policy::authorization,
     prompt_surface::{HtmlAsking, HtmlSurface, PromptContext},
 };
 
@@ -39,6 +40,8 @@ pub(super) use topic::{
 
 const MAX_PENDING_PER_CONVERSATION: usize = 8;
 pub(super) const SOURCE: &str = "approval";
+type BlockingApprovalKey = (String, DenialKey);
+type BlockingApprovalReceiver = watch::Receiver<Option<Result<ApprovalChoice, String>>>;
 
 #[derive(Clone, Default)]
 pub(super) struct PendingApprovals {
@@ -60,7 +63,62 @@ struct State {
     grant_sequence: u64,
     batches: Batches,
     on_task_change: Option<TaskChangeHook>,
+    denied: DeniedLedger,
+    in_flight_blocking: HashMap<BlockingApprovalKey, BlockingApprovalReceiver>,
 }
+
+/// A request identity whose owner denial must not be escalated again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum DenialKey {
+    Shell {
+        cwd: PathBuf,
+        command_hash: String,
+    },
+    File {
+        resolved_path: PathBuf,
+        action: &'static str,
+    },
+    SendFile {
+        resolved_path: PathBuf,
+        as_document: bool,
+    },
+    McpTool {
+        server: String,
+        tool: String,
+        args_hash: String,
+    },
+    McpResource {
+        server: String,
+        uri: String,
+    },
+    ClaudeCode {
+        tool: String,
+        target_fingerprint: String,
+    },
+}
+
+impl DenialKey {
+    /// Build a normalized shell denial key so whitespace tweaks match the same refusal.
+    pub(super) fn shell(cwd: &Path, command: &str) -> Self {
+        Self::Shell {
+            cwd: cwd.to_owned(),
+            command_hash: cortana_shell::normalized_command_hash(command),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DenialEntry {
+    watermark: u64,
+    note: Option<String>,
+}
+
+#[derive(Default)]
+struct DeniedLedger {
+    entries: HashMap<(String, DenialKey), DenialEntry>,
+}
+
+const MAX_DENIALS: usize = 256;
 
 impl State {
     fn task_open_count(&self, task_id: u64) -> usize {
@@ -120,7 +178,7 @@ struct OpenApproval {
     cancel: Option<oneshot::Sender<()>>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Key {
     Shell {
         cwd: PathBuf,
@@ -149,7 +207,7 @@ pub(super) enum Key {
     },
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum FileKey {
     Read {
         offset: usize,
@@ -194,6 +252,52 @@ impl Key {
             }
         )
     }
+
+    pub(super) fn denial_key(&self) -> DenialKey {
+        match self {
+            Self::Shell { cwd, command } => DenialKey::shell(cwd, command),
+            Self::File { resolved, action } => DenialKey::File {
+                resolved_path: resolved.clone(),
+                action: match action {
+                    FileKey::Read { .. } => "read",
+                    FileKey::Write(_) => "write",
+                    FileKey::Edit { .. } => "edit",
+                },
+            },
+            Self::McpTool {
+                server,
+                tool,
+                args_hash,
+                ..
+            } => DenialKey::McpTool {
+                server: server.clone(),
+                tool: tool.clone(),
+                args_hash: hex_digest(args_hash),
+            },
+            Self::McpResource { server, uri } => DenialKey::McpResource {
+                server: server.clone(),
+                uri: uri.clone(),
+            },
+            Self::SendFile {
+                resolved,
+                as_document,
+                ..
+            } => DenialKey::SendFile {
+                resolved_path: resolved.clone(),
+                as_document: *as_document,
+            },
+        }
+    }
+}
+
+fn hex_digest(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    output
 }
 
 pub(super) struct Card<'a> {
@@ -450,6 +554,123 @@ impl PendingApprovals {
         self.state.lock().unwrap().revoke_shared_telegram_grants();
     }
 
+    async fn denial_tape(&self, app: &App, run: &RunContext) -> Tape {
+        if is_task(run) {
+            app.agent.tape(thread(run))
+        } else {
+            run.tape.clone()
+        }
+    }
+
+    async fn owner_watermark(tape: &Tape) -> u64 {
+        tape.entries()
+            .await
+            .ok()
+            .map(|entries| {
+                // Only real owner conversation messages advance the watermark; approval receipts
+                // carry `meta["source"] == "approval"` and must never clear a denial just recorded.
+                crate::policy::owner_context::owner_entries(&entries, false)
+                    .filter(|(entry, _)| entry.meta["source"].is_null())
+                    .map(|(entry, _)| entry.id)
+                    .max()
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Deduplicate concurrent blocking approval prompts for the same `(thread, key)` so parallel
+    /// identical requests open only one owner card and share its outcome.
+    pub(super) async fn dedup_blocking<F, Fut>(
+        &self,
+        thread: &str,
+        key: DenialKey,
+        ask: F,
+    ) -> Result<ApprovalChoice, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<ApprovalChoice, String>>,
+    {
+        let map_key = (thread.to_owned(), key);
+        let role = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(rx) = state.in_flight_blocking.get(&map_key) {
+                Err(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                state.in_flight_blocking.insert(map_key.clone(), rx);
+                Ok(BlockingDedupGuard {
+                    state: self.state.clone(),
+                    key: Some(map_key),
+                    tx: Some(tx),
+                })
+            }
+        };
+        match role {
+            Ok(mut guard) => {
+                let result = ask().await;
+                guard.finish(result.clone());
+                result
+            }
+            Err(mut rx) => loop {
+                let result = rx.borrow().clone();
+                if let Some(result) = result {
+                    return result;
+                }
+                if rx.changed().await.is_err() {
+                    return Err("The matching approval request was cancelled.".into());
+                }
+            },
+        }
+    }
+
+    pub(super) async fn active_denial_async(
+        &self,
+        app: &App,
+        run: &RunContext,
+        key: &DenialKey,
+    ) -> Option<String> {
+        let tape = self.denial_tape(app, run).await;
+        let current = Self::owner_watermark(&tape).await;
+        let tape_name = tape.name().to_owned();
+        let mut state = self.state.lock().unwrap();
+        let entry = state
+            .denied
+            .entries
+            .get(&(tape_name.clone(), key.clone()))
+            .cloned()?;
+        if current > entry.watermark {
+            state.denied.entries.remove(&(tape_name, key.clone()));
+            return None;
+        }
+        Some(entry.note.clone().unwrap_or_default())
+    }
+
+    pub(super) async fn record_denial_for_app(
+        &self,
+        app: &App,
+        run: &RunContext,
+        key: DenialKey,
+        note: Option<&str>,
+    ) {
+        let tape = self.denial_tape(app, run).await;
+        let watermark = Self::owner_watermark(&tape).await;
+        let entry = DenialEntry {
+            watermark,
+            note: note
+                .map(str::trim)
+                .filter(|note| !note.is_empty())
+                .map(|note| note.chars().take(2_000).collect()),
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.denied.entries.len() >= MAX_DENIALS {
+            state.denied.entries.clear();
+        }
+        state
+            .denied
+            .entries
+            .insert((tape.name().to_owned(), key), entry);
+    }
+
     #[cfg(test)]
     pub(super) fn grant_topic_in_scope(&self, tape: &str, auth_scope: &str, scope: TopicScope) {
         self.state.lock().unwrap().grant(tape, auth_scope, scope);
@@ -584,6 +805,14 @@ impl PendingApprovals {
         let file_read = card.key.file_read();
         let mcp_tool = matches!(card.key, Key::McpTool { .. });
         let tape = run.tape.clone();
+        let denial_key = card.key.denial_key();
+        if let Some(reason) = self
+            .active_denial_async(app, run, &denial_key)
+            .await
+            .map(|note| authorization::denial_message(Some(&note)))
+        {
+            return Err(reason);
+        }
         let reserved = app
             .hub
             .with_approval_surface(
@@ -633,6 +862,9 @@ impl PendingApprovals {
         let id = entry.id.clone();
         let (decision_tx, decision) = oneshot::channel();
         let (result, result_rx) = oneshot::channel::<R>();
+        let approvals = self.clone();
+        let app_for_denial = app.clone();
+        let run_for_denial = run.clone();
         tokio::spawn(async move {
             let choice = tokio::select! {
                 biased;
@@ -670,6 +902,16 @@ impl PendingApprovals {
                 return;
             }
             let outcome = choice.outcome();
+            if let ApprovalChoice::Deny(note) = &choice {
+                approvals
+                    .record_denial_for_app(
+                        &app_for_denial,
+                        &run_for_denial,
+                        denial_key,
+                        note.as_deref(),
+                    )
+                    .await;
+            }
             let decision = match choice {
                 ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Decision::Allow,
                 ApprovalChoice::AllowAlways => Decision::AllowAlways,
@@ -740,7 +982,7 @@ impl PendingApprovals {
         if let Some((id, open)) = state
             .open
             .iter()
-            .find(|(_, open)| open.tape == tape.name() && open.key == key)
+            .find(|(_, open)| open.tape == tape.name() && same_key(&open.key, &key))
         {
             return Ok(Reserved::Existing {
                 id: id.clone(),
@@ -1184,6 +1426,51 @@ impl PendingApprovals {
     }
 }
 
+struct BlockingDedupGuard {
+    state: Arc<Mutex<State>>,
+    key: Option<(String, DenialKey)>,
+    tx: Option<watch::Sender<Option<Result<ApprovalChoice, String>>>>,
+}
+
+impl BlockingDedupGuard {
+    fn finish(&mut self, result: Result<ApprovalChoice, String>) {
+        if let Some(key) = self.key.take() {
+            self.state.lock().unwrap().in_flight_blocking.remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for BlockingDedupGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.state.lock().unwrap().in_flight_blocking.remove(&key);
+        }
+    }
+}
+
+fn same_key(left: &Key, right: &Key) -> bool {
+    match (left, right) {
+        (
+            Key::Shell {
+                cwd: left_cwd,
+                command: left_command,
+            },
+            Key::Shell {
+                cwd: right_cwd,
+                command: right_command,
+            },
+        ) => {
+            left_cwd == right_cwd
+                && cortana_shell::normalized_command_hash(left_command)
+                    == cortana_shell::normalized_command_hash(right_command)
+        }
+        _ => left == right,
+    }
+}
+
 impl State {
     fn ready_batch(&self, tape: &str) -> Option<Flush> {
         let batch = self.batches.entries.get(tape)?;
@@ -1522,5 +1809,109 @@ mod tests {
         assert!(approvals.shell_allowed(&interactive, &dir.0, &line));
         approvals.cancel_conversation("desktop");
         assert!(!approvals.shell_allowed(&interactive, &dir.0, &line));
+    }
+
+    #[tokio::test]
+    async fn denial_watermark_ignores_approval_receipts_and_dedup_blocking_shares_one_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let store = Arc::new(InMemoryTapeStore::default());
+        let tape = Tape::new("desktop", store);
+        tape.append(
+            EntryKind::Message(Message::User("帮我跑测试".into())),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+        let initial = PendingApprovals::owner_watermark(&tape).await;
+        assert!(initial > 0);
+        tape.append(
+            EntryKind::Message(Message::User("[Approval result]".into())),
+            json!({"source": "approval", "owner_note": "不要运行"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(PendingApprovals::owner_watermark(&tape).await, initial);
+        tape.append(
+            EntryKind::Message(Message::User("现在允许运行".into())),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+        assert!(PendingApprovals::owner_watermark(&tape).await > initial);
+
+        let dir = crate::test_support::Temp::new();
+        assert_eq!(
+            DenialKey::shell(&dir.0, "echo   hello\tworld"),
+            DenialKey::shell(&dir.0, "echo hello world")
+        );
+        let first_card = Key::McpTool {
+            server: "edge".into(),
+            tool: "browser_click".into(),
+            site: Some("example.test".into()),
+            page: Some("https://example.test/a".into()),
+            args_hash: [7; 32],
+            can_remember: false,
+        };
+        let second_card = Key::McpTool {
+            server: "edge".into(),
+            tool: "browser_click".into(),
+            site: Some("example.test".into()),
+            page: Some("https://example.test/b".into()),
+            args_hash: [7; 32],
+            can_remember: true,
+        };
+        assert!(!same_key(&first_card, &second_card));
+        assert_eq!(first_card.denial_key(), second_card.denial_key());
+
+        let approvals = PendingApprovals::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let key = DenialKey::shell(&dir.0, "cargo test");
+        let leader = {
+            let approvals = approvals.clone();
+            let calls = calls.clone();
+            let started = started.clone();
+            let release = release.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                approvals
+                    .dedup_blocking("desktop", key, || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(ApprovalChoice::Deny(Some("先停一下".into())))
+                    })
+                    .await
+            })
+        };
+        started.notified().await;
+        let follower = {
+            let approvals = approvals.clone();
+            let calls = calls.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                approvals
+                    .dedup_blocking("desktop", key, || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(ApprovalChoice::Allow)
+                    })
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        release.notify_one();
+        let (first, second) = tokio::join!(leader, follower);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            first.unwrap(),
+            Ok(ApprovalChoice::Deny(Some(ref note))) if note == "先停一下"
+        ));
+        assert!(matches!(
+            second.unwrap(),
+            Ok(ApprovalChoice::Deny(Some(ref note))) if note == "先停一下"
+        ));
     }
 }

@@ -1,11 +1,26 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { StepToolTrace, TurnTrace } from '../src/shared/protocol';
 import { isRecallTool, recallInfo } from '../src/renderer/screens/recall';
 import { TurnProgress } from '../src/renderer/screens/progress';
+
+const stylesCss = readFileSync(
+  resolve(dirname(fileURLToPath(import.meta.url)), '../src/renderer/styles.css'),
+  'utf8',
+);
+
+function cssRule(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = stylesCss.match(new RegExp(`^${escaped}\\s*\\{([^}]*)\\}`, 'm'));
+  if (!match) throw new Error(`Missing CSS rule for selector: ${selector}`);
+  return match[1];
+}
 
 const at = 1_700_000_000_000;
 
@@ -31,9 +46,9 @@ afterEach(async () => {
   container.remove();
 });
 
-async function render(traceValue: TurnTrace, defaultOpen = true) {
+async function render(traceValue: TurnTrace, defaultOpen = true, compact = false) {
   await act(async () => root.render(createElement(TurnProgress, {
-    trace: traceValue, timezone: '+00:00', defaultOpen, ariaLabel: '回忆测试',
+    trace: traceValue, timezone: '+00:00', defaultOpen, compact, ariaLabel: '回忆测试',
   })));
   return container.querySelector('.progress')!;
 }
@@ -147,5 +162,92 @@ describe('recall progress UI', () => {
     expect(progress.querySelector('.step-tool[data-kind="tool"] .step-tool-kind')).toBeNull();
     expect(progress.querySelector('.step-title')?.textContent).toBe('工具调用');
     expect(progress.querySelector('.step-chip[data-kind="memory"]')).not.toBeNull();
+  });
+
+  it('separates header main content and trailing metadata so recall badges do not squeeze the step summary', async () => {
+    const runningTrace: TurnTrace = {
+      status: 'running',
+      started_at: Date.now() - 754_000,
+      steps: [
+        {
+          step: 1,
+          status: 'done',
+          started_at: at,
+          tools: [tool('memory_search', { output: '/memories/procedures/deploy.md', duration_ms: 120 })],
+        },
+        {
+          step: 29,
+          status: 'running',
+          started_at: at + 1_000,
+          tools: [tool('claude_code', { status: 'running', summary: '修复样式', duration_ms: 60_000 })],
+        },
+      ],
+    };
+    const progress = await render(runningTrace, true, true);
+    const toggle = progress.querySelector('.progress-toggle')!;
+    const main = toggle.querySelector(':scope > .progress-main')!;
+    const trailing = toggle.querySelector(':scope > .progress-trailing')!;
+    const summary = main.querySelector('.progress-summary')!;
+    const badge = main.querySelector('.progress-recall-badge')!;
+    const badgeLabel = badge.querySelector('.progress-recall-label')!;
+
+    expect(toggle.querySelector(':scope > .progress-mark')).not.toBeNull();
+    expect(summary.textContent).toBe('第 29 步 · 正在运行 claude_code');
+    expect(summary.getAttribute('title')).toBe('第 29 步 · 正在运行 claude_code');
+    expect(badge.getAttribute('data-recall-state')).toBe('found');
+    expect(badge.getAttribute('title')).toBe('已回忆 · 程序性记忆');
+    expect(badgeLabel.textContent).toBe('已回忆 · 程序性记忆');
+    expect(trailing.querySelector('.progress-duration')?.textContent).toBeTruthy();
+    expect(trailing.querySelector(':scope > .icon')).not.toBeNull();
+
+    // Expanded ordinary tool keeps its ordinary kind and direct status/duration structure.
+    const ordinaryTool = progress.querySelector('.step-tool[data-kind="tool"]')!;
+    expect(ordinaryTool.querySelector('.step-tool-kind')).toBeNull();
+    expect(ordinaryTool.querySelector('.step-tool-head > .step-tool-status')?.textContent).toBe('运行中');
+    expect(ordinaryTool.querySelector('.step-tool-head > .step-tool-duration')?.textContent).toBeTruthy();
+
+    // Omitting both steps and duration omits the trailing column.
+    const emptyProgress = await render({ status: 'running', steps: [] }, false, true);
+    expect(emptyProgress.querySelector('.progress-toggle > .progress-trailing')).toBeNull();
+  });
+
+  it('keeps progress header CSS resilient against narrow-width vertical text collapse', () => {
+    const toggleRule = cssRule('.progress-toggle');
+    expect(toggleRule).toMatch(/display:\s*grid/);
+    expect(toggleRule).toMatch(/grid-template-columns:\s*14px\s+minmax\(0,\s*1fr\)/);
+
+    const trailingToggleRule = cssRule('.progress-toggle:has(> .progress-trailing)');
+    expect(trailingToggleRule).toMatch(/grid-template-columns:\s*14px\s+minmax\(0,\s*1fr\)\s+auto/);
+
+    const mainRule = cssRule('.progress-main');
+    expect(mainRule).toMatch(/display:\s*flex/);
+    expect(mainRule).toMatch(/flex-wrap:\s*wrap/);
+    expect(mainRule).toMatch(/min-width:\s*0/);
+
+    const summaryRule = cssRule('.progress-summary');
+    expect(summaryRule).toMatch(/flex:\s*0\s+1\s+auto/);
+    expect(summaryRule).toMatch(/min-width:\s*0/);
+    expect(summaryRule).toMatch(/max-width:\s*100%/);
+    expect(summaryRule).toMatch(/overflow-wrap:\s*break-word/);
+    expect(summaryRule).not.toMatch(/overflow-wrap:\s*anywhere/);
+
+    const badgeRule = cssRule('.progress-recall-badge');
+    expect(badgeRule).toMatch(/min-width:\s*0/);
+    expect(badgeRule).toMatch(/max-width:\s*100%/);
+
+    const badgeLabelRule = cssRule('.progress-recall-label');
+    expect(badgeLabelRule).toMatch(/min-width:\s*0/);
+    expect(badgeLabelRule).toMatch(/overflow:\s*hidden/);
+    expect(badgeLabelRule).toMatch(/text-overflow:\s*ellipsis/);
+
+    const liveRecallRule = cssRule('.progress-live-recall');
+    expect(liveRecallRule).toMatch(/flex-wrap:\s*wrap/);
+
+    const liveRecallStateRule = cssRule('.progress-live-recall .progress-live-recall-state');
+    expect(liveRecallStateRule).toMatch(/min-width:\s*0/);
+    expect(liveRecallStateRule).toMatch(/text-overflow:\s*ellipsis/);
+
+    expect(cssRule('.step-tool-kind')).toMatch(/white-space:\s*nowrap/);
+    expect(cssRule('.step-tool-status')).toMatch(/white-space:\s*nowrap/);
   });
 });

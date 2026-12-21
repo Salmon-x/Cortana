@@ -24,7 +24,7 @@ use crate::{
     config::{HttpAuth, ServerConfig, Transport},
     connect::{self, Changes, ConnectError, Connection, Connector, Fetched, PeerInfo},
     glob, sites, stdio,
-    tabs::{self, Call, CloseTarget, TabState},
+    tabs::{self, Call, CloseTarget, TabOwner, TabState},
     tools,
 };
 
@@ -125,7 +125,7 @@ impl Guard {
         tool: &str,
         call: Call,
         result: &CallToolResult,
-        owner: Option<&str>,
+        owner: Option<&TabOwner>,
         requested_url: Option<&str>,
         previous_page: Option<String>,
     ) -> bool {
@@ -133,7 +133,7 @@ impl Guard {
         let (page, reported_tabs) =
             usage
                 .tabs
-                .observe(tool, call, result, owner, requested_url, previous_page);
+                .observe_with_owner(tool, call, result, owner, requested_url, previous_page);
         usage.page = page;
         reported_tabs
     }
@@ -144,8 +144,12 @@ impl Guard {
     }
 
     /// Claims this connection's startup blank for the tape.
-    pub(crate) fn claim_lone_blank(&self, owner: Option<&str>) -> bool {
-        self.usage.lock().unwrap().tabs.claim_lone_blank(owner)
+    pub(crate) fn claim_lone_blank(&self, owner: Option<&TabOwner>) -> bool {
+        self.usage
+            .lock()
+            .unwrap()
+            .tabs
+            .claim_lone_blank_for_owner(owner)
     }
 
     /// Forgets failed cleanup targets on this connection.
@@ -500,12 +504,41 @@ impl Server {
             Call::Close(target) => {
                 let status = self.status.lock().unwrap();
                 status.state == "ready"
-                    && status
-                        .usage
-                        .as_ref()
-                        .is_some_and(|usage| usage.lock().unwrap().tabs.owns(target, tape))
+                    && status.usage.as_ref().is_some_and(|usage| {
+                        usage
+                            .lock()
+                            .unwrap()
+                            .tabs
+                            .owns_for_close(target, tape, None)
+                    })
             }
             _ => false,
+        }
+    }
+
+    /// Checks a tab housekeeping call for a tape or its logical conversation thread.
+    pub(crate) fn is_safe_tab_call_for_owner(
+        &self,
+        tool: &str,
+        args: &Map<String, Value>,
+        owner: &TabOwner,
+    ) -> bool {
+        if !self.config.sites || tool != tabs::BROWSER_TABS {
+            return false;
+        }
+        match Call::new(tool, args) {
+            Call::Close(target) => {
+                let status = self.status.lock().unwrap();
+                status.state == "ready"
+                    && status.usage.as_ref().is_some_and(|usage| {
+                        usage.lock().unwrap().tabs.owns_for_close(
+                            target,
+                            &owner.tape,
+                            owner.thread.as_deref(),
+                        )
+                    })
+            }
+            _ => self.is_safe_tab_call(tool, args, &owner.tape),
         }
     }
 
@@ -526,6 +559,27 @@ impl Server {
             return None;
         };
         let owned = ready.usage.lock().unwrap().tabs.has_owned(target);
+        owned.then(|| ready.housekeeping_guard())
+    }
+
+    /// Pins a ready connection with a tab owned by the tape or its logical thread.
+    pub(crate) async fn ready_with_owner_tabs(&self, owner: &TabOwner) -> Option<Guard> {
+        let state = self.state.lock().await;
+        let State::Ready(ready) = &*state else {
+            return None;
+        };
+        let owned = ready
+            .usage
+            .lock()
+            .unwrap()
+            .tabs
+            .has_owned(Some(&owner.tape))
+            || ready
+                .usage
+                .lock()
+                .unwrap()
+                .tabs
+                .has_owned_thread(owner.thread.as_deref());
         owned.then(|| ready.housekeeping_guard())
     }
 
@@ -564,7 +618,7 @@ impl Server {
         name: &str,
         arguments: Map<String, Value>,
         on_connection: Option<Guard>,
-        owner_tape: Option<&str>,
+        owner_tape: Option<&TabOwner>,
     ) -> Result<CallToolResponse, BoxError> {
         let conn = if let Some(conn) = on_connection {
             let open = matches!(&*self.state.lock().await, State::Ready(ready)
@@ -602,7 +656,7 @@ impl Server {
             let usage = conn.usage.lock().unwrap();
             (
                 usage.tabs.has_known_tabs(),
-                usage.tabs.can_prune_startup_blank(owner_tape),
+                usage.tabs.can_prune_startup_blank_for_owner(owner_tape),
             )
         });
         let (mut response, reported_tabs) = self
@@ -619,7 +673,7 @@ impl Server {
                 } else if prune_blank
                     && reported_tabs
                     && result.is_error != Some(true)
-                    && let Some(index) = conn.tabs().startup_blank_to_close(owner_tape)
+                    && let Some(index) = conn.tabs().startup_blank_to_close_for_owner(owner_tape)
                 {
                     self.prune_startup_blank(&conn, index, result).await;
                 }
@@ -639,7 +693,7 @@ impl Server {
         name: &str,
         arguments: Map<String, Value>,
         call: Call,
-        owner: Option<&str>,
+        owner: Option<&TabOwner>,
     ) -> Result<(CallToolResponse, bool), BoxError> {
         let requested_url = tabs::url_argument(&arguments)
             .filter(|_| matches!(call, Call::New | Call::Navigate))
@@ -675,7 +729,7 @@ impl Server {
         &self,
         conn: &Guard,
         target_url: Option<&str>,
-        owner: Option<&str>,
+        owner: Option<&TabOwner>,
     ) -> Result<Option<CallToolResponse>, BoxError> {
         let extension = self.uses_extension_window();
         let can_navigate_blank = extension && self.can_navigate_blank();
@@ -685,10 +739,10 @@ impl Server {
             extension && !cached.has_known_tabs()
                 || match target_url {
                     Some(url) => {
-                        cached.reusable_tab(url, owner).is_some()
-                            || can_navigate_blank && cached.lone_reusable_blank(owner)
+                        cached.reusable_tab_for_owner(url, owner).is_some()
+                            || can_navigate_blank && cached.lone_reusable_blank_for_owner(owner)
                     }
-                    None => cached.lone_reusable_blank(owner),
+                    None => cached.lone_reusable_blank_for_owner(owner),
                 }
         };
         if !probe_needed {
@@ -713,7 +767,7 @@ impl Server {
 
         let live = conn.tabs();
         let (index, mut note) = if let Some(url) = target_url {
-            if let Some(index) = live.reusable_tab(url, owner) {
+            if let Some(index) = live.reusable_tab_for_owner(url, owner) {
                 let reused_url = live.url_at(index).unwrap_or(url);
                 (
                     index,
@@ -721,7 +775,7 @@ impl Server {
                         "Reused existing tab {index} already open at {reused_url} instead of opening a duplicate tab."
                     ),
                 )
-            } else if can_navigate_blank && live.lone_reusable_blank(owner) {
+            } else if can_navigate_blank && live.lone_reusable_blank_for_owner(owner) {
                 let (response, _) = self
                     .call_browser_tool(
                         conn,
@@ -735,7 +789,7 @@ impl Server {
             } else {
                 return Ok(None);
             }
-        } else if live.lone_reusable_blank(owner) {
+        } else if live.lone_reusable_blank_for_owner(owner) {
             (
                 0,
                 "Reused existing blank tab 0 instead of opening another blank tab.".into(),
@@ -772,7 +826,7 @@ impl Server {
                 let after = conn.tabs();
                 let Some(selected_index) = after
                     .current_index()
-                    .filter(|&i| after.is_reusable_at(i, url, owner))
+                    .filter(|&i| after.is_reusable_at_for_owner(i, url, owner))
                 else {
                     return Ok(None);
                 };
@@ -792,7 +846,7 @@ impl Server {
         Ok(Some(CallToolResponse::Complete(result)))
     }
 
-    async fn probe_failed_new(&self, conn: &Guard, owner: &str) {
+    async fn probe_failed_new(&self, conn: &Guard, owner: &TabOwner) {
         // Playwright creates the tab before navigating, so a navigation error can omit it.
         let arguments = Map::from_iter([("action".into(), Value::from("list"))]);
         if let Ok(Ok(CallToolResponse::Complete(result))) = time::timeout(
