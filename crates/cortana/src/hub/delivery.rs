@@ -811,6 +811,12 @@ impl Conversation for TurnDelivery {
                 None
             } else {
                 let message = running.pending.pop_front()?;
+                if message.is_owner_message()
+                    && let Some(app) = self.app.upgrade()
+                    && let Some(mcp) = &app.mcp
+                {
+                    mcp.clear_detached_tabs(self.tape.name(), Some(self.tape.name()));
+                }
                 let interjection = Interjection {
                     id: Some(message.id.clone()),
                     text: message.text.clone(),

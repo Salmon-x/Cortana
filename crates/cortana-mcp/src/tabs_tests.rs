@@ -285,6 +285,7 @@ fn reusable_tabs_prefer_owner_then_current_then_lowest_index() {
             tracked(BLANK, Some("tape")),
         ]),
         current_index: None,
+        ..Default::default()
     };
     for (owner, current, expected) in [
         (Some("tape"), Some(3), 3),
@@ -343,6 +344,7 @@ fn failed_navigation_claims_a_startup_blank_even_with_no_page_report() {
         let mut state = TabState {
             tabs: Some(vec![blank]),
             current_index: Some(0),
+            ..Default::default()
         };
         let result =
             CallToolResult::error(vec![ContentBlock::text("### Error\nNavigation failed")]);
@@ -356,7 +358,7 @@ fn failed_navigation_claims_a_startup_blank_even_with_no_page_report() {
         );
         let tab = &state.tabs.as_ref().unwrap()[0];
         assert_eq!(tab.owner.as_deref(), Some(owner));
-        assert_eq!(tab.requested_url, None);
+        assert_eq!(tab.initial_requested_url, None);
         assert!(!tab.list_blank);
     }
 }
@@ -375,6 +377,7 @@ fn only_an_unknown_group_or_an_available_lone_blank_can_precede_a_prune() {
         let state = TabState {
             tabs,
             current_index: Some(0),
+            ..Default::default()
         };
         assert_eq!(state.can_prune_startup_blank(Some("tape")), expected);
         assert!(!state.can_prune_startup_blank(None));
@@ -416,6 +419,7 @@ fn pruning_requires_exactly_one_blank_before_the_new_owned_active_tab() {
         let state = TabState {
             tabs,
             current_index,
+            ..Default::default()
         };
         assert_eq!(state.startup_blank_to_close(Some("tape")), expected);
         assert_eq!(state.startup_blank_to_close(None), None);
@@ -476,6 +480,7 @@ fn an_error_can_report_a_new_tab_before_navigation_failed() {
         let mut state = TabState {
             tabs,
             current_index: None,
+            ..Default::default()
         };
         observed(
             &mut state,
@@ -494,6 +499,7 @@ fn a_failed_new_call_cannot_claim_an_already_known_current_tab() {
     let mut state = TabState {
         tabs: Some(vec![tracked(A, None), tracked(B, Some("other"))]),
         current_index: Some(0),
+        ..Default::default()
     };
     observed(
         &mut state,
@@ -510,7 +516,7 @@ fn list_claims_only_the_tab_created_by_ensure_tab() {
     for (previous, url, expected) in [
         (None, A, None),
         (None, BLANK, Some("tape")),
-        (Some(vec![]), A, Some("tape")),
+        (Some(vec![]), A, None),
         (Some(vec![tracked(BLANK, None)]), BLANK, None),
         (Some(vec![tracked(A, Some("tape"))]), B, None),
         (
@@ -532,6 +538,7 @@ fn list_claims_only_the_tab_created_by_ensure_tab() {
         let mut state = TabState {
             tabs: previous,
             current_index: None,
+            ..Default::default()
         };
         observed(
             &mut state,
@@ -572,6 +579,7 @@ fn a_single_page_preserves_ownership_and_does_not_claim_an_inspected_tab() {
         let mut state = TabState {
             tabs,
             current_index,
+            ..Default::default()
         };
         observed(
             &mut state,
@@ -598,6 +606,7 @@ fn navigation_claims_a_lone_unowned_blank_in_either_response_format() {
         let mut state = TabState {
             tabs: Some(vec![tracked(BLANK, None)]),
             current_index: None,
+            ..Default::default()
         };
         observed(
             &mut state,
@@ -731,6 +740,7 @@ fn active_tab_keeps_ownership_across_navigation_click_and_back_in_a_shared_group
     let mut state = TabState {
         tabs: Some(vec![tracked(A, None), tracked(B, Some("tape"))]),
         current_index: Some(1),
+        ..Default::default()
     };
     for (tool, args, url) in [
         ("browser_navigate", json!({"url":C}), C),
@@ -762,6 +772,7 @@ fn active_tab_between_exact_matches_keeps_ownership_after_a_tab_is_dragged_in() 
             tracked(C, Some("other")),
         ]),
         current_index: Some(1),
+        ..Default::default()
     };
     observed(
         &mut state,
@@ -826,6 +837,7 @@ fn list_and_select_do_not_inherit_ownership_of_a_cross_site_replacement() {
         let mut state = TabState {
             tabs: Some(vec![tracked(A, Some("tape")), tracked(B, None)]),
             current_index: Some(0),
+            ..Default::default()
         };
         observed(
             &mut state,
@@ -844,6 +856,7 @@ fn newly_appeared_tabs_remain_unowned_during_other_tools() {
     let mut state = TabState {
         tabs: Some(vec![tracked(A, Some("tape"))]),
         current_index: Some(0),
+        ..Default::default()
     };
     observed(
         &mut state,
@@ -898,6 +911,7 @@ fn page_only_replies_preserve_other_tabs_and_use_a_unique_match_when_needed() {
             tracked(C, Some("tape")),
         ]),
         current_index: None,
+        ..Default::default()
     };
     observed(
         &mut state,
@@ -946,6 +960,7 @@ fn page_only_replies_preserve_other_tabs_and_use_a_unique_match_when_needed() {
     let mut ambiguous = TabState {
         tabs: Some(vec![tracked(A, None), tracked(A, Some("other"))]),
         current_index: None,
+        ..Default::default()
     };
     observed(
         &mut ambiguous,
@@ -963,6 +978,7 @@ fn malformed_close_indices_do_not_resolve_to_a_tracked_current_tab() {
     let state = TabState {
         tabs: Some(vec![tracked(A, Some("tape"))]),
         current_index: Some(0),
+        ..Default::default()
     };
     for index in [json!(-1), json!(1.0), json!("0"), json!(true), json!([])] {
         let close = json!({"action":"close","index":index});
@@ -984,6 +1000,7 @@ fn page_only_close_removes_closed_tab_and_does_not_overwrite_remaining_owner() {
     let mut state = TabState {
         tabs: Some(vec![tracked(A, None), tracked(B, Some("tape"))]),
         current_index: Some(1),
+        ..Default::default()
     };
     observed(
         &mut state,
@@ -995,4 +1012,225 @@ fn page_only_close_removes_closed_tab_and_does_not_overwrite_remaining_owner() {
     assert_eq!(state.tabs.as_deref(), Some(&[tracked(A, None)][..]));
     assert_eq!(state.current_index, Some(0));
     assert!(!state.owns(CloseTarget::Current, "tape"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn detach_is_scoped_bounded_and_never_a_cleanup_candidate() {
+    let owner = TabOwner::new("topic", Some("thread".into()));
+    let continuation = TabOwner::new("later", Some("thread".into()));
+    let other = TabOwner::new("task", None);
+    let mut state = TabState::default();
+    let report = |s: &str| CallToolResult::success(vec![ContentBlock::text(s.to_owned())]);
+    state.observe_with_owner(
+        BROWSER_TABS,
+        Call::New,
+        &report(&format!("### Page\n- Page URL: {A}")),
+        Some(&owner),
+        Some(A),
+        None,
+    );
+    state.observe_with_owner(
+        "browser_snapshot",
+        Call::Other,
+        &report("### Snapshot\n```yaml\n### Events\nChrome may have detached the debugger\n```"),
+        Some(&owner),
+        None,
+        None,
+    );
+    assert!(!state.just_detached && state.has_owned(None));
+    let detach = report(&format!(
+        "### Events\n- Current tab was closed: {A}\n- Chrome may have detached the debugger\n### Open tabs\nNo open tabs."
+    ));
+    for _ in 0..18 {
+        state.observe_with_owner(
+            "browser_click",
+            Call::Other,
+            &detach,
+            Some(&owner),
+            None,
+            None,
+        );
+    }
+    assert_eq!(state.detached_tabs.len(), 16);
+    assert!(state.just_detached && !state.has_owned(None));
+    assert!(state.blocked("HTTPS://A.TEST:443", Some(&continuation)));
+    assert!(state.blocked("a.test/else", Some(&owner)));
+    assert!(!state.blocked(B, Some(&owner)));
+    assert!(!state.blocked(A, Some(&other)));
+    assert_eq!(state.same_site_tab(A, Some(&owner)), None);
+    time::advance(Duration::from_secs(601)).await;
+    assert!(!state.blocked(A, Some(&owner)));
+    state.observe_with_owner(
+        "browser_click",
+        Call::Other,
+        &detach,
+        Some(&owner),
+        None,
+        None,
+    );
+    state.observe_with_owner(
+        BROWSER_TABS,
+        Call::List,
+        &report(&format!("### Result\n- 0: (current) [Owner]({A})")),
+        Some(&owner),
+        None,
+        None,
+    );
+    assert!(state.detached_tabs.is_empty());
+    assert!(!state.has_owned(None));
+}
+
+#[test]
+fn initial_request_and_recent_index_survive_refresh_and_close() {
+    let mut state = TabState::default();
+    let owner = TabOwner::new("one", Some("thread".into()));
+    let follow = TabOwner::new("two", Some("thread".into()));
+    let mut observe = |call, text: &str, owner: &TabOwner, url| {
+        let result =
+            CallToolResult::success(vec![ContentBlock::text(format!("### Result\n{text}"))]);
+        state.observe_with_owner(BROWSER_TABS, call, &result, Some(owner), url, None);
+    };
+    observe(
+        Call::New,
+        "- 0: (current) [first](https://a.test/)",
+        &owner,
+        Some(A),
+    );
+    observe(
+        Call::List,
+        "- 0: (current) [first](https://a.test/?lang=en)",
+        &owner,
+        None,
+    );
+    observe(
+        Call::New,
+        "- 0: [first](https://a.test/?lang=en)\n- 1: (current) [other](https://b.test/)",
+        &TabOwner::new("other", None),
+        Some(B),
+    );
+    assert_eq!(state.reusable_tab_for_owner(A, Some(&follow)), Some(0));
+    assert_eq!(state.switch_back(&follow), Some(0));
+    assert_eq!(
+        state.same_site_tab("a.test/different", Some(&follow)),
+        Some(0)
+    );
+    assert_eq!(state.same_site_tab("b.test/different", Some(&follow)), None);
+    let closed = CallToolResult::success(vec![ContentBlock::text(
+        "### Result\n- 0: (current) [other](https://b.test/)",
+    )]);
+    state.observe_with_owner(
+        BROWSER_TABS,
+        Call::Close(CloseTarget::Index(0)),
+        &closed,
+        Some(&owner),
+        None,
+        None,
+    );
+    assert_eq!(state.switch_back(&owner), None);
+    assert_eq!(state.last_tab_by_owner.get("other"), Some(&0));
+}
+
+#[test]
+fn refresh_tracks_the_last_used_tab_even_when_other_owned_indices_shift() {
+    let owner = TabOwner::new("mine", None);
+    let mut state = TabState {
+        tabs: Some(vec![
+            tracked(A, Some("mine")),
+            tracked(B, Some("mine")),
+            tracked(C, Some("other")),
+        ]),
+        current_index: Some(1),
+        ..Default::default()
+    };
+    state.sync_last_tabs();
+    let mut tabs = live(&[D, A, B, C]);
+    tabs[3].current = true;
+    state.update(Call::List, true, &tabs, Some(&owner), None);
+    state.sync_last_tabs();
+    assert_eq!(state.switch_back(&owner), Some(2));
+    state.current_index = Some(0);
+    assert_eq!(state.switch_back(&owner), None);
+}
+
+#[test]
+fn a_focused_tab_discovered_by_snapshot_cannot_be_a_child_created_by_the_assistant() {
+    let mut state = TabState {
+        tabs: Some(vec![tracked(A, Some("tape"))]),
+        current_index: Some(0),
+        ..Default::default()
+    };
+    observed(
+        &mut state,
+        "browser_snapshot",
+        json!({}),
+        false,
+        "### Open tabs\n- 0: [Mine](https://a.test/)\n- 1: (current) [Owner](https://b.test/)",
+    );
+    assert_eq!(owners(&state), [Some("tape"), None]);
+    assert_eq!(state.switch_back(&TabOwner::new("tape", None)), None);
+}
+
+#[test]
+fn single_tab_detach_takes_the_warning_from_error_and_url_from_events() {
+    let owner = TabOwner::new("task", None);
+    let mut state = TabState {
+        tabs: Some(vec![tracked(B, Some("task"))]),
+        current_index: Some(0),
+        ..Default::default()
+    };
+    let error = |text: &str| CallToolResult::error(vec![ContentBlock::text(text.to_owned())]);
+    let spoof = error(
+        "### Error\n```yaml\nChrome may have detached the debugger\n```\n### Events\n```\ndetached the debugger\n```",
+    );
+    state.observe_with_owner(
+        "browser_snapshot",
+        Call::Other,
+        &spoof,
+        Some(&owner),
+        None,
+        Some(B.into()),
+    );
+    assert!(!state.just_detached);
+    let detached = error(
+        "### Error\nNo open tabs. The page was closed before a snapshot could be captured.\nChrome may have detached the debugger...\n### Open tabs\nNo open tabs.\n### Events\n- Current tab was closed: https://a.test/",
+    );
+    state.observe_with_owner(
+        "browser_snapshot",
+        Call::Other,
+        &detached,
+        Some(&owner),
+        None,
+        Some(B.into()),
+    );
+    assert!(state.just_detached && state.is_known_empty());
+    assert!(state.blocked(A, Some(&owner)));
+    assert!(state.blocked("https://a.test/profile", Some(&owner)));
+    assert!(!state.blocked(B, Some(&owner)));
+}
+
+#[test]
+fn detach_without_a_list_shifts_another_owners_last_tab() {
+    let mut state = TabState {
+        tabs: Some(vec![
+            tracked(A, Some("one")),
+            tracked(B, Some("two")),
+            tracked(C, Some("two")),
+        ]),
+        current_index: Some(0),
+        last_tab_by_owner: HashMap::from([("two".to_owned(), 2)]),
+        ..Default::default()
+    };
+    let result = CallToolResult::error(vec![ContentBlock::text(
+        "### Error\nChrome may have detached the debugger",
+    )]);
+    state.observe(
+        "browser_snapshot",
+        Call::Other,
+        &result,
+        Some("one"),
+        None,
+        None,
+    );
+    assert_eq!(state.last_tab_by_owner["two"], 1);
+    assert_eq!(state.url_at(1), Some(C));
 }

@@ -597,6 +597,7 @@ pub(crate) async fn read(
         arguments: &NO_ARGUMENTS,
         site: None,
         page: None,
+        page_context: None,
         read_only: true,
         destructive: false,
         open_world: listed.is_none(),
@@ -622,7 +623,7 @@ pub(crate) async fn read(
             .map_err(Into::into),
         Decision::Deny => Err(format!("Resources are turned off for MCP server '{name}'.").into()),
         Decision::Ask { can_remember } => {
-            match tools::ask(inner, ctx, config, target, can_remember, None).await {
+            match tools::ask(inner, ctx, config, target, can_remember, None, None).await {
                 Approval::AlreadyPending { id } => Ok(tools::pending_message(&id, READ, true)),
                 Approval::Pending(deferred) => {
                     let message = tools::pending_message(&deferred.id, READ, false);

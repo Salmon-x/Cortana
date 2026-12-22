@@ -19,6 +19,7 @@ fn target<'a>(name: &'a str, description: &'a str, arguments: &'a Value) -> Targ
         arguments,
         site: None,
         page: None,
+        page_context: None,
         read_only: false,
         destructive: true,
         open_world: true,
@@ -33,6 +34,7 @@ fn request<'a>(description: Option<&'a str>, target: Target<'a>) -> ApprovalRequ
         sites: false,
         can_remember: true,
         reason: None,
+        action_summary: None,
         target,
     }
 }
@@ -143,6 +145,7 @@ fn cards_escape_server_text_and_stay_within_one_message() {
         sites: false,
         can_remember: true,
         reason: None,
+        action_summary: None,
         target: target(&huge, &huge, &arguments),
     };
     let html = card(Format::Html, &request);
@@ -159,6 +162,7 @@ fn resource<'a>(uri: &'a str, template: Option<&'a str>, size: Option<u64>) -> T
         arguments: &NO_ARGUMENTS,
         site: None,
         page: None,
+        page_context: None,
         read_only: true,
         destructive: false,
         open_world: true,
@@ -179,6 +183,7 @@ fn resource_cards_show_the_uri_template_and_size() {
         sites: false,
         can_remember: true,
         reason: None,
+        action_summary: None,
         target,
     };
     let weekly = resource(
@@ -463,14 +468,22 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
 }
 
 fn assert_browser_card(html: &str) {
-    for generic in ["MCP 工具请求", "工具：", "⚠"] {
+    for generic in [
+        "MCP 工具请求",
+        "工具：",
+        "⚠",
+        "参数：",
+        "<pre>",
+        "browser_evaluate",
+        "document.",
+    ] {
         assert!(!html.contains(generic), "{html}");
     }
     assert!(html.len() <= BODY_LIMIT, "{}", html.len());
 }
 
 #[test]
-fn website_access_cards_show_the_destination_and_only_nontrivial_arguments() {
+fn website_access_cards_show_the_destination_and_never_raw_arguments() {
     let url = "https://example.test/?a=<value>&b=2";
     for (tool, arguments, pure) in [
         ("browser_navigate", json!({"url":url}), true),
@@ -501,12 +514,13 @@ fn website_access_cards_show_the_destination_and_only_nontrivial_arguments() {
             html.starts_with(concat!(
                 "<b>网站访问请求</b>\n网站：example.test\n",
                 "目标地址：https://example.test/?a=&lt;value&gt;&amp;b=2\n",
-                "服务器：github（Browser &lt;profile&gt;）\n原因：访问 &lt;新网站&gt;\n允许："
             )),
             "{html}"
         );
-        assert_eq!(html.contains("参数：\n<pre>"), !pure, "{html}");
-        assert_eq!(html.ends_with("</pre>"), !pure);
+        assert!(html.contains("来源：github（Browser &lt;profile&gt;）"));
+        assert!(html.contains("需确认原因：访问 &lt;新网站&gt;"));
+        assert!(html.contains("允许："));
+        assert_eq!(html.contains("操作目标："), !pure, "{html}");
     }
 
     let arguments = json!({"function":"() => document.querySelector('<table>')", "url":url});
@@ -521,7 +535,7 @@ fn website_access_cards_show_the_destination_and_only_nontrivial_arguments() {
     assert_browser_card(&html);
     assert!(html.contains("当前页面：https://example.test/home?x=1&amp;y=2"));
     assert!(!html.contains("目标地址："));
-    assert!(html.contains("参数：\n<pre>") && html.contains("&lt;table&gt;"));
+    assert!(html.contains("执行脚本") && !html.contains("&lt;table&gt;"));
 }
 
 #[test]
@@ -545,12 +559,19 @@ fn browser_confirmation_cards_explain_the_specific_risk_or_ask_rule() {
         request.target.page = Some("https://example.test/account");
         let html = card(Format::Html, &request);
         assert_browser_card(&html);
-        assert_eq!(
-            html,
-            format!(
-                "<b>网站敏感操作确认</b>\n网站：example.test\n当前页面：https://example.test/account\n原因：{expected}\n服务器：github\n参数：\n<pre>{{&quot;element&quot;:&quot;&lt;submit&gt;&amp;&quot;}}</pre>"
-            )
-        );
+        assert!(html.starts_with(
+            "<b>网站敏感操作确认</b>\n网站：example.test\n当前页面：https://example.test/account"
+        ));
+        for label in [
+            "操作目标：",
+            "操作目的：",
+            "预计后果：",
+            "需确认原因：",
+            "来源：github",
+            expected,
+        ] {
+            assert!(html.contains(label), "{html}");
+        }
     }
 
     let arguments = json!({"url":"chrome://settings/?x=<local>"});
@@ -559,28 +580,20 @@ fn browser_confirmation_cards_explain_the_specific_risk_or_ask_rule() {
     request.reason = Some("无法识别网站");
     let html = card(Format::Html, &request);
     assert_browser_card(&html);
-    assert!(
-        html.starts_with(
-            "<b>浏览器操作确认</b>\n服务器：github\n原因：无法识别网站\n参数：\n<pre>"
-        )
-    );
+    assert!(html.starts_with("<b>浏览器操作确认</b>"));
+    assert!(html.contains("需确认原因：无法识别网站"));
     assert!(html.contains("&lt;local&gt;"));
 
     request.can_remember = false;
     request.reason = None;
     let html = card(Format::Html, &request);
     assert_browser_card(&html);
-    assert!(
-        html.starts_with(concat!(
-            "<b>浏览器操作确认</b>\n目标地址：chrome://settings/?x=&lt;local&gt;\n",
-            "原因：规则要求每次询问\n服务器：github\n参数：\n<pre>"
-        )),
-        "{html}"
-    );
+    assert!(html.contains("目标地址：chrome://settings/?x=&lt;local&gt;"));
+    assert!(html.contains("需确认原因：规则要求每次询问"));
 }
 
 #[test]
-fn browser_cards_clip_escaped_fields_and_keep_the_argument_block() {
+fn browser_cards_clip_escaped_fields_and_omit_code() {
     let huge = "<&\"🙂".repeat(5_000);
     let arguments = json!({"function": huge});
     let request = ApprovalRequest {
@@ -589,33 +602,25 @@ fn browser_cards_clip_escaped_fields_and_keep_the_argument_block() {
         sites: true,
         can_remember: false,
         reason: Some(&huge),
+        action_summary: None,
         target: Target {
             site: Some(&huge),
             page: Some(&huge),
             ..target("browser_evaluate", &huge, &arguments)
         },
     };
-    let html = card(Format::Html, &request);
-    assert_browser_card(&html);
-    let tags = html
-        .match_indices('<')
-        .map(|(index, _)| &html[index..html[index..].find('>').unwrap() + index + 1])
-        .collect::<Vec<_>>();
-    assert_eq!(tags, ["<b>", "</b>", "<pre>", "</pre>"]);
-    for line in ["网站：", "当前页面：", "原因：", "服务器："] {
-        assert!(html.contains(&format!("\n{line}&lt;&amp;&quot;")), "{html}");
+    for format in [Format::Html, Format::Plain] {
+        let text = card(format, &request);
+        assert_browser_card(&text);
+        for label in ["网站：", "当前页面：", "需确认原因：", "来源："] {
+            assert!(text.contains(label), "{text}");
+        }
+        assert!(text.contains('…'));
+        if matches!(format, Format::Html) {
+            assert!(text.contains("&lt;&amp;&quot;"));
+            assert_eq!(text.matches('<').count(), 2);
+        }
     }
-    let plain = card(Format::Plain, &request);
-    assert_eq!(
-        plain
-            .lines()
-            .find(|line| line.starts_with("原因："))
-            .unwrap()
-            .chars()
-            .count(),
-        240
-    );
-    assert!(html.ends_with("…</pre>"));
 }
 
 #[test]
@@ -641,4 +646,141 @@ fn custom_approval_reason_replaces_the_default_and_is_escaped_and_clipped() {
         .unwrap();
     assert_eq!(reason.chars().count(), 240);
     assert!(reason.ends_with('…'));
+}
+
+#[test]
+fn browser_fallback_cards_explain_controls_and_consequences_without_private_values() {
+    let page = cortana_mcp::BrowserPageContext {
+        source: "cache".into(),
+        page_title: Some("项目 <团队>".into()),
+        elements: vec![cortana_mcp::InspectedElement {
+            reference: "e1219".into(),
+            role: "button".into(),
+            name: "更新".into(),
+            found: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (tool, action) in [
+        ("browser_click", "点击"),
+        ("browser_type", "填写"),
+        ("browser_fill_form", "填写表单"),
+        ("browser_select_option", "更改选项"),
+        ("browser_hover", "指针"),
+        ("browser_drag", "拖动"),
+        ("browser_press_key", "回车键"),
+        ("browser_handle_dialog", "确认弹窗"),
+        ("browser_file_upload", "上传本地文件"),
+        ("browser_drop", "上传本地文件"),
+        ("browser_evaluate", "执行脚本"),
+        ("other", "执行浏览器操作"),
+    ] {
+        let args = json!({"target":"e1219","element":"验证码：654321","text":"p4ssword","key":"Enter","accept":true,"function":"() => fetch('/private', {body:document.cookie, method:'POST'})"});
+        let mut req = request(None, target(tool, "", &args));
+        req.sites = true;
+        req.target.page_context = Some(&page);
+        req.target.site = Some("example.test");
+        req.target.page = Some("https://example.test/?token=actualSecret");
+        req.can_remember = false;
+        for reason in [None, Some(BROWSER_REVIEW_FAILED)] {
+            req.reason = reason;
+            for format in [Format::Html, Format::Plain] {
+                let body = card(format, &req);
+                assert_browser_card(&body);
+                assert!(
+                    body.contains("「更新」按钮") && body.contains(action),
+                    "{body}"
+                );
+                assert!(body.contains(if matches!(format, Format::Html) {
+                    "项目 &lt;团队&gt;"
+                } else {
+                    "项目 <团队>"
+                }));
+                for private in [
+                    "actualSecret",
+                    "654321",
+                    "p4ssword",
+                    "e1219",
+                    "/private",
+                    "target",
+                    "function",
+                ] {
+                    assert!(!body.contains(private), "{body}");
+                }
+                if tool == "browser_evaluate" {
+                    assert!(body.contains("Cookie") && body.contains("网络请求"));
+                }
+                if let Some(reason) = reason {
+                    assert!(body.contains(reason));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_elements_are_disclosed_even_with_a_reviewer_summary() {
+    let args = json!({"target":"e1","element":"查看"});
+    let summary = cortana_mcp::SiteActionSummary {
+        element: Some("未核实的假按钮".into()),
+        purpose: Some("填写验证码：456789".into()),
+        ..Default::default()
+    };
+    for source in ["unavailable", "snapshot"] {
+        let ctx = cortana_mcp::BrowserPageContext {
+            source: source.into(),
+            elements: vec![Default::default()],
+            ..Default::default()
+        };
+        let mut req = request(None, target("browser_click", "", &args));
+        req.sites = true;
+        req.action_summary = Some(&summary);
+        req.target.page_context = Some(&ctx);
+        let html = card(Format::Html, &req);
+        assert!(html.contains("未能读取到该目标元素") && html.contains("无法确认具体操作对象"));
+        assert!(!html.contains("假按钮") && !html.contains("456789"));
+    }
+}
+
+#[test]
+fn browser_card_urls_keep_document_paths_and_redact_secrets() {
+    let url = "https://example.test/document.pdf?token=secretVal";
+    let args = json!({"url":url});
+    let mut req = request(None, target("browser_navigate", "", &args));
+    req.sites = true;
+    req.target.site = Some("example.test");
+    for page in [None, Some(url)] {
+        req.target.page = page;
+        let html = card(Format::Html, &req);
+        assert!(html.contains("网站：example.test"));
+        assert!(html.contains("https://example.test/document.pdf"), "{html}");
+        assert!(
+            !html.contains("secretVal") && !html.contains("已隐藏代码或原始参数"),
+            "{html}"
+        );
+    }
+    req.target.site = Some("document.example.test");
+    req.target.page = Some("https://document.example.test/a=>b");
+    let plain = card(Format::Plain, &req);
+    assert!(plain.contains("网站：document.example.test"));
+    assert!(plain.contains("当前页面：https://document.example.test/a=>b"));
+    assert!(plain.contains("访问 document.example.test 及其子域名"));
+    assert!(!plain.contains("已隐藏代码或原始参数"));
+}
+
+#[test]
+fn browser_script_fallback_flags_dynamic_code_and_websockets() {
+    for (function, risk) in [
+        ("() => new Function('return 1')()", "混淆"),
+        ("() => new WebSocket('wss://example.test')", "网络请求"),
+    ] {
+        let args = json!({"function":function});
+        let mut req = request(None, target("browser_evaluate", "", &args));
+        req.sites = true;
+        req.can_remember = false;
+        let text = card(Format::Plain, &req);
+        assert!(text.contains(risk), "{text}");
+        assert!(!text.contains("new ") && !text.contains("wss://"));
+    }
 }

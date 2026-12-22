@@ -217,6 +217,7 @@ struct QueuedTurn {
     surface: Surface,
     command: bool,
     internal_approval: Option<Map<String, Value>>,
+    tab_holds: Mutex<Vec<cortana_mcp::TabHold>>,
     resume_mode: Option<ResumeMode>,
     interjected_emitted: AtomicBool,
 }
@@ -228,6 +229,13 @@ enum ResumeMode {
 }
 
 impl QueuedTurn {
+    fn release_tab_holds(&self) -> bool {
+        let mut holds = self.tab_holds.lock().unwrap();
+        let held = !holds.is_empty();
+        holds.clear();
+        held
+    }
+
     fn topic_id(&self) -> u64 {
         self.topic.id
     }
@@ -1122,6 +1130,7 @@ impl Hub {
                     arrival_reply_epoch,
                     surface: surface.clone(),
                     command,
+                    tab_holds: Default::default(),
                     internal_approval: None,
                     resume_mode: None,
                     interjected_emitted: AtomicBool::new(false),
@@ -1674,7 +1683,11 @@ impl Hub {
             // Take the batch under the topic lock so a concurrent stop can drop it.
             let Some(update) = take_update() else { return };
             if let Some(mcp) = &app.mcp {
-                mcp.transfer_tabs(source_tape, &topic.tape);
+                mcp.transfer_tabs_with_holds(source_tape, &topic.tape, &update.holds);
+            } else {
+                for hold in &update.holds {
+                    hold.transfer(&topic.tape);
+                }
             }
             let topic_id = topic.id;
             let slot = topics.entry(topic_id).or_default();
@@ -1688,8 +1701,8 @@ impl Hub {
                         reply_to,
                         update,
                     ) {
-                        Ok(()) => return,
-                        Err(update) => update,
+                        None => return,
+                        Some(update) => update,
                     }
                 } else {
                     update
@@ -1713,6 +1726,7 @@ impl Hub {
                 surface,
                 command: false,
                 internal_approval: Some(update.meta),
+                tab_holds: Mutex::new(update.holds),
                 resume_mode: None,
                 interjected_emitted: AtomicBool::new(false),
             });
@@ -1906,6 +1920,12 @@ impl Hub {
                         &job.id,
                         active.clone(),
                     );
+                    if job.is_owner_message()
+                        && let Some(mcp) = &app.mcp
+                    {
+                        let tape = active.tape.name();
+                        mcp.clear_detached_tabs(tape, Some(tape));
+                    }
                     let _ = start.send(());
                     Ok((work, active, registered, dropped_unauthorized))
                 }
@@ -1977,7 +1997,11 @@ impl Hub {
                     .finished(message, None, &delivery::Stream::default());
             }
             registered.finish(outcome.is_some());
-            if outcome.is_none()
+            let mut released = job.release_tab_holds();
+            for absorbed in &cleanup {
+                released |= absorbed.release_tab_holds();
+            }
+            if (released || outcome.is_none())
                 && let Some(mcp) = app.mcp.clone()
             {
                 // A follow-up can receive tabs before its run starts.
@@ -3173,6 +3197,9 @@ async fn cleanup_discarded_approval_tabs(app: &App, jobs: &[Arc<QueuedTurn>]) {
     let tapes: HashSet<_> = jobs
         .iter()
         .filter(|job| job.internal_approval.is_some())
+        .inspect(|job| {
+            job.release_tab_holds();
+        })
         .map(|job| job.topic.tape.as_str())
         .collect();
     for tape in tapes {

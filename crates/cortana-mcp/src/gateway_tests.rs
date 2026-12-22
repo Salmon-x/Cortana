@@ -665,7 +665,7 @@ async fn waiting_for_the_owner_leaves_the_server_free_and_a_changed_page_stops_t
             ("browser_navigate", "https://x.com/a"),
             ("browser_snapshot", "https://x.com/b"),
         ] {
-            let text = format!("### Page\n- Page URL: {page}\n### Snapshot\n-");
+            let text = format!("### Page\n- Page URL: {page}\n### Snapshot\n- button [ref=e2]");
             offer.results.insert(
                 tool.into(),
                 CallToolResult::success(vec![ContentBlock::text(text)]),
@@ -677,7 +677,7 @@ async fn waiting_for_the_owner_leaves_the_server_free_and_a_changed_page_stops_t
     edge.policy.allow = vec!["browser_navigate".into(), "browser_snapshot".into()];
     let harness = Harness::new(vec![edge], connector.clone());
     let navigate = json!({"name": "edge__browser_navigate", "arguments": {"url": "x.com/a"}});
-    let click = json!({"name": "edge__browser_click"});
+    let click = browser_args(CLICK, json!({"ref":"e2"}));
     harness.call(navigate.clone()).await.unwrap();
 
     harness.owner.answer(Approval::Allow);
@@ -875,7 +875,7 @@ async fn deferred_current_page_approval_checks_the_page_and_site_grants_persist(
             ("browser_navigate", "https://example.test/a"),
             ("browser_snapshot", "https://example.test/b"),
         ] {
-            let text = format!("### Page\n- Page URL: {page}\n### Snapshot\n-");
+            let text = format!("### Page\n- Page URL: {page}\n### Snapshot\n- button [ref=e2]");
             offer.results.insert(
                 tool.into(),
                 CallToolResult::success(vec![ContentBlock::text(text)]),
@@ -887,7 +887,7 @@ async fn deferred_current_page_approval_checks_the_page_and_site_grants_persist(
     config.policy.allow = vec!["browser_navigate".into(), "browser_snapshot".into()];
     let harness = Harness::new(vec![config.clone()], connector.clone());
     let nav = json!({"name":"edge__browser_navigate","arguments":{"url":"https://example.test/a"}});
-    let click = json!({"name":"edge__browser_click"});
+    let click = browser_args(CLICK, json!({"ref":"e2"}));
     harness.call(nav.clone()).await.unwrap();
 
     let (answer, result) = harness.owner.defer("page-a");
@@ -1101,7 +1101,14 @@ async fn run_end_closes_only_its_tabs_in_descending_order_after_the_run_event() 
         page(FIRST_URL)
     );
     let second = tab_list(&[OWNER_URL, FIRST_URL, SECOND_URL], 2);
+    script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(&conn, TABS, new_tab(FIRST_URL), first);
+    script(
+        &conn,
+        TABS,
+        list_tabs(),
+        tab_list(&[OWNER_URL, FIRST_URL], 1),
+    );
     script(&conn, TABS, new_tab(SECOND_URL), &second);
     script(&conn, TABS, list_tabs(), &second);
     script(
@@ -1122,7 +1129,7 @@ async fn run_end_closes_only_its_tabs_in_descending_order_after_the_run_event() 
     );
     let tape = agent.tape("topic");
     assert!(run_browser(&agent, &tape).await.is_ok());
-    assert_eq!(conn.link(0).calls().len(), 5);
+    assert_eq!(conn.link(0).calls().len(), 7);
     assert_eq!(tape_events(&tape).await, ["mcp_call", "mcp_call", "run"]);
     assert_eq!(approval_page(&harness).await.as_deref(), Some(OWNER_URL));
 }
@@ -1131,6 +1138,7 @@ async fn run_end_closes_only_its_tabs_in_descending_order_after_the_run_event() 
 async fn aborting_a_run_releases_its_tape_and_closes_only_its_tab() {
     let (harness, conn) = browser();
     let list = tab_list(&[OWNER_URL, FIRST_URL], 1);
+    script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(&conn, TABS, new_tab(FIRST_URL), &list);
     script(&conn, TABS, list_tabs(), &list);
     script(&conn, TABS, close_tab(1), tab_list(&[OWNER_URL], 0));
@@ -1151,14 +1159,11 @@ async fn aborting_a_run_releases_its_tape_and_closes_only_its_tab() {
 
     let server = &harness.mcp.0.servers[0];
     assert!(server.has_owned_tabs(Some(tape)));
-    let mut idle = false;
-    harness.mcp.0.tab_runs.if_idle(tape, || idle = true);
-    assert!(!idle);
+    assert!(!harness.mcp.0.tab_runs.idle(tape));
 
     run.abort();
     assert!(run.await.unwrap_err().is_cancelled());
-    harness.mcp.0.tab_runs.if_idle(tape, || idle = true);
-    assert!(idle);
+    assert!(harness.mcp.0.tab_runs.idle(tape));
     time::timeout(Duration::from_secs(3), async {
         while server.has_owned_tabs(Some(tape)) {
             time::sleep(Duration::from_millis(5)).await;
@@ -1166,7 +1171,7 @@ async fn aborting_a_run_releases_its_tape_and_closes_only_its_tab() {
     })
     .await
     .expect("the aborted run's tab is still open");
-    assert_eq!(conn.link(0).calls().len(), 3);
+    assert_eq!(conn.link(0).calls().len(), 4);
     assert_eq!(approval_page(&harness).await.as_deref(), Some(OWNER_URL));
 }
 
@@ -1218,6 +1223,9 @@ async fn inspected_tabs_and_tabs_closed_by_the_model_need_no_cleanup() {
         (TABS, new_tab(FIRST_URL), tab_list(&[FIRST_URL], 0)),
     ] {
         let (harness, conn) = browser();
+        if args["action"] == "new" {
+            script(&conn, TABS, list_tabs(), EMPTY_TABS);
+        }
         script(&conn, tool, args.clone(), reply);
         let closes = args["action"] == "new";
         let mut steps = vec![BrowserStep::Call(tool, args)];
@@ -1228,7 +1236,7 @@ async fn inspected_tabs_and_tabs_closed_by_the_model_need_no_cleanup() {
         steps.push(BrowserStep::Done);
         let agent = browser_agent(&harness, steps, None);
         assert!(run_browser(&agent, &agent.tape("topic")).await.is_ok());
-        assert_eq!(conn.link(0).calls().len(), if closes { 2 } else { 1 });
+        assert_eq!(conn.link(0).calls().len(), if closes { 3 } else { 1 });
     }
 }
 
@@ -1292,6 +1300,12 @@ async fn concurrent_runs_only_clean_up_their_own_tabs_and_preserve_the_current_p
     script(
         &conn,
         TABS,
+        list_tabs(),
+        tab_list(&[FIRST_URL, OWNER_URL], 0),
+    );
+    script(
+        &conn,
+        TABS,
         new_tab(SECOND_URL),
         format!("{both}\n{}", page(SECOND_URL)),
     );
@@ -1348,11 +1362,11 @@ async fn concurrent_runs_only_clean_up_their_own_tabs_and_preserve_the_current_p
 
     finish_a.notify_one();
     assert!(run_a.await.unwrap().is_ok());
-    assert_eq!(conn.link(0).calls().len(), 5);
+    assert_eq!(conn.link(0).calls().len(), 6);
     assert_eq!(approval_page(&harness).await.as_deref(), Some(redirected));
     finish_b.notify_one();
     assert!(run_b.await.unwrap().is_ok());
-    assert_eq!(conn.link(0).calls().len(), 7);
+    assert_eq!(conn.link(0).calls().len(), 8);
     assert_eq!(approval_page(&harness).await.as_deref(), Some(OWNER_URL));
 }
 
@@ -1402,6 +1416,9 @@ async fn deferred_approval_preserves_tabs_until_follow_up_or_failed_delivery() {
             assert_eq!(approval_page(&harness).await.as_deref(), Some(FIRST_URL));
             let follow_up = browser_agent(&harness, vec![BrowserStep::Done], None);
             assert!(run_browser(&follow_up, &tape).await.is_ok());
+            assert_eq!(conn.link(0).calls().len(), 2);
+            drop(result);
+            harness.mcp.cleanup_tabs(tape.name()).await;
         }
 
         assert_eq!(conn.link(0).calls().len(), if cancel { 3 } else { 4 });
@@ -1449,10 +1466,17 @@ async fn cleanup_skips_absent_or_filtered_browser_tabs_and_non_site_servers() {
 async fn shutdown_cleans_up_owned_tabs_without_reconnecting() {
     let (harness, conn) = browser();
     let tabs = tab_list(&[OWNER_URL, FIRST_URL, SECOND_URL], 2);
+    script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(
         &conn,
         TABS,
         new_tab(FIRST_URL),
+        tab_list(&[OWNER_URL, FIRST_URL], 1),
+    );
+    script(
+        &conn,
+        TABS,
+        list_tabs(),
         tab_list(&[OWNER_URL, FIRST_URL], 1),
     );
     script(&conn, TABS, new_tab(SECOND_URL), &tabs);
@@ -1483,7 +1507,7 @@ async fn shutdown_cleans_up_owned_tabs_without_reconnecting() {
         .unwrap();
     harness.mcp.shutdown().await;
     assert!(conn.link(0).terminated());
-    assert_eq!(conn.link(0).calls().len(), 5);
+    assert_eq!(conn.link(0).calls().len(), 7);
     assert_eq!(harness.events("mcp_call").await.len(), 1);
     harness.mcp.shutdown().await;
     assert_eq!(conn.connects(), 1);
@@ -1494,6 +1518,7 @@ async fn browser_with_reapable_tab() -> (Harness, Arc<FakeConnector>) {
     let mut config = browser_config();
     config.idle_timeout = Some(Duration::from_secs(15));
     let harness = Harness::new(vec![config], conn.clone());
+    script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(
         &conn,
         TABS,
@@ -1524,7 +1549,7 @@ async fn idle_reaper_closes_owned_tabs_before_terminating_the_connection() {
 
     time::advance(REAP_EVERY).await;
     settle().await;
-    assert_eq!(link.calls().len(), 2);
+    assert_eq!(link.calls().len(), 3);
     assert!(
         !server.reap(Instant::now()).await,
         "cleanup pins the connection"
@@ -1533,8 +1558,8 @@ async fn idle_reaper_closes_owned_tabs_before_terminating_the_connection() {
 
     release.notify_one();
     settle().await;
-    assert_eq!(link.calls().len(), 3);
-    assert_eq!(link.calls()[2].1["index"], 1);
+    assert_eq!(link.calls().len(), 4);
+    assert_eq!(link.calls()[3].1["index"], 1);
     assert!(
         link.terminated(),
         "cleanup must preserve the idle timestamp"
@@ -1553,6 +1578,12 @@ async fn idle_reaper_skips_cleanup_when_a_real_call_is_queued_for_the_site_lock(
         script(
             &conn,
             TABS,
+            list_tabs(),
+            tab_list(&[OWNER_URL, FIRST_URL], 1),
+        );
+        script(
+            &conn,
+            TABS,
             new.clone(),
             tab_list(&[OWNER_URL, FIRST_URL, SECOND_URL], 2),
         );
@@ -1568,12 +1599,12 @@ async fn idle_reaper_skips_cleanup_when_a_real_call_is_queued_for_the_site_lock(
                 time::advance(REAP_EVERY).await;
                 settle().await;
             }
-            assert_eq!(conn.link(0).calls().len(), 1);
+            assert_eq!(conn.link(0).calls().len(), 2);
             drop(blocker);
         });
         result.unwrap();
         settle().await;
-        assert_eq!(conn.link(0).calls().len(), 2);
+        assert_eq!(conn.link(0).calls().len(), 4);
         assert!(!conn.link(0).terminated());
         assert!(server.has_owned_tabs(Some(harness.ctx.run.tape.name())));
     }
@@ -1591,6 +1622,7 @@ async fn a_call_arriving_during_idle_cleanup_keeps_the_connection_open() {
         tab_list(&[OWNER_URL, FIRST_URL], 1),
     );
     script(&conn, TABS, close_tab(1), tab_list(&[OWNER_URL], 0));
+    script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(
         &conn,
         TABS,
@@ -1600,16 +1632,16 @@ async fn a_call_arriving_during_idle_cleanup_keeps_the_connection_open() {
     let release = link.hold_next_call();
     time::advance(REAP_EVERY).await;
     settle().await;
-    assert_eq!(link.calls().len(), 2);
+    assert_eq!(link.calls().len(), 3);
 
     let (result, ()) = tokio::join!(harness.call(browser_args(TABS, new)), async {
         settle().await;
-        assert_eq!(link.calls().len(), 2);
+        assert_eq!(link.calls().len(), 3);
         release.notify_one();
     });
     result.unwrap();
     assert_eq!(conn.connects(), 1);
-    assert_eq!(link.calls().len(), 4);
+    assert_eq!(link.calls().len(), 6);
     assert!(!link.terminated());
     assert_eq!(approval_page(&harness).await.as_deref(), Some(SECOND_URL));
 }
@@ -1623,6 +1655,7 @@ async fn cleanup_and_transfer_require_an_idle_source_tape() {
     let server = &harness.mcp.0.servers[0];
     let hook = harness.mcp.hook();
     hook.on_run_start(run, "Open a page").await.unwrap();
+    script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(
         &conn,
         TABS,
@@ -1638,13 +1671,13 @@ async fn cleanup_and_transfer_require_an_idle_source_tape() {
     harness.mcp.transfer_tabs(source, destination);
     assert!(server.has_owned_tabs(Some(source)));
     assert!(!server.has_owned_tabs(Some(destination)));
-    let pending = tabs::PendingApproval::new(harness.mcp.0.clone(), source);
+    let pending = tabs::TabHold::new(&harness.mcp.0, source);
     assert!(!harness.mcp.0.tab_runs.finish(run));
     harness.mcp.cleanup_tabs(source).await;
     harness.mcp.transfer_tabs(source, destination);
     assert!(server.has_owned_tabs(Some(source)));
     assert!(!server.has_owned_tabs(Some(destination)));
-    assert_eq!(conn.link(0).calls().len(), 1);
+    assert_eq!(conn.link(0).calls().len(), 2);
 
     drop(pending);
     harness.mcp.transfer_tabs(source, source);
@@ -1665,13 +1698,14 @@ async fn cleanup_and_transfer_require_an_idle_source_tape() {
     let agent = browser_agent(&harness, vec![BrowserStep::Done], None);
     run_browser(&agent, &agent.tape(destination)).await.unwrap();
     assert!(!server.has_owned_tabs(None));
-    assert_eq!(conn.link(0).calls().len(), 3);
+    assert_eq!(conn.link(0).calls().len(), 4);
 }
 
 #[tokio::test]
 async fn cleanup_tabs_closes_only_tabs_owned_by_the_idle_tape() {
     let (harness, conn) = browser();
     let list = tab_list(&[OWNER_URL, FIRST_URL], 1);
+    script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(&conn, TABS, new_tab(FIRST_URL), &list);
     script(&conn, TABS, list_tabs(), &list);
     script(&conn, TABS, close_tab(1), tab_list(&[OWNER_URL], 0));
@@ -1680,9 +1714,9 @@ async fn cleanup_tabs_closes_only_tabs_owned_by_the_idle_tape() {
         .await
         .unwrap();
     harness.mcp.cleanup_tabs("unrelated").await;
-    assert_eq!(conn.link(0).calls().len(), 1);
+    assert_eq!(conn.link(0).calls().len(), 2);
     harness.mcp.cleanup_tabs(harness.ctx.run.tape.name()).await;
-    assert_eq!(conn.link(0).calls().len(), 3);
+    assert_eq!(conn.link(0).calls().len(), 4);
     assert!(!harness.mcp.0.servers[0].has_owned_tabs(None));
 }
 
@@ -1710,6 +1744,7 @@ async fn failed_new_probes_for_a_created_tab_and_keeps_the_original_error() {
         let hook = harness.mcp.hook();
         hook.on_run_start(run, "Open a page").await.unwrap();
         script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
+        script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
         script_failed_new(&conn);
         script(&conn, TABS, list_tabs(), probe);
         script(
@@ -1728,7 +1763,7 @@ async fn failed_new_probes_for_a_created_tab_and_keeps_the_original_error() {
                 .unwrap_err(),
             FAILED_NAVIGATION
         );
-        assert_eq!(conn.link(0).calls().len(), 3);
+        assert_eq!(conn.link(0).calls().len(), 4);
         assert!(server.is_safe_tab_call(TABS, close_tab(1).as_object().unwrap(), run.tape.name()));
         assert!(!server.is_safe_tab_call(TABS, close_tab(0).as_object().unwrap(), run.tape.name()));
 
@@ -1739,7 +1774,7 @@ async fn failed_new_probes_for_a_created_tab_and_keeps_the_original_error() {
             usage: Default::default(),
         };
         hook.on_run_end(run, Ok(&output)).await.unwrap();
-        assert_eq!(conn.link(0).calls().len(), 5);
+        assert_eq!(conn.link(0).calls().len(), 6);
         assert!(!server.has_owned_tabs(None));
     }
 }
@@ -1748,10 +1783,17 @@ async fn failed_new_probes_for_a_created_tab_and_keeps_the_original_error() {
 async fn failed_new_probe_cannot_claim_existing_tabs_when_the_group_does_not_grow() {
     for reported in [&[OWNER_URL, SECOND_URL][..], &[OWNER_URL][..]] {
         let (harness, conn) = browser();
+        script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
         script(
             &conn,
             TABS,
             new_tab(SECOND_URL),
+            tab_list(&[OWNER_URL, SECOND_URL], 1),
+        );
+        script(
+            &conn,
+            TABS,
+            list_tabs(),
             tab_list(&[OWNER_URL, SECOND_URL], 1),
         );
         script_failed_new(&conn);
@@ -1770,7 +1812,7 @@ async fn failed_new_probe_cannot_claim_existing_tabs_when_the_group_does_not_gro
             .call(&other, browser_args(TABS, new_tab(FIRST_URL)))
             .await;
         assert_eq!(result.unwrap_err().to_string(), FAILED_NAVIGATION);
-        assert_eq!(conn.link(0).calls().len(), 3);
+        assert_eq!(conn.link(0).calls().len(), 5);
         let server = &harness.mcp.0.servers[0];
         assert!(!server.has_owned_tabs(Some("other")));
         assert_eq!(
@@ -1795,6 +1837,7 @@ async fn the_failed_new_probe_has_a_housekeeping_deadline_and_keeps_the_connecti
         let listed = tab_list(&[OWNER_URL], 0);
         script(&conn, TABS, list_tabs(), &listed);
         harness.call(browser_args(TABS, list_tabs())).await.unwrap();
+        script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
         script_failed_new(&conn);
         script(&conn, TABS, list_tabs(), listed);
 
@@ -1806,14 +1849,17 @@ async fn the_failed_new_probe_has_a_housekeeping_deadline_and_keeps_the_connecti
             async {
                 settle().await;
                 assert_eq!(link.calls().len(), 2);
-                // Let the original error through, then leave the probe waiting for its deadline.
-                link.hold_next_call();
+                let release_failed = link.hold_next_call();
                 release_new.notify_one();
+                settle().await;
+                assert_eq!(link.calls().len(), 3);
+                link.hold_next_call();
+                release_failed.notify_one();
             }
         );
         assert_eq!(result.unwrap_err(), FAILED_NAVIGATION);
         assert_eq!(start.elapsed(), call_timeout.min(tabs::CLEANUP_TIMEOUT));
-        assert_eq!(link.calls().len(), 3);
+        assert_eq!(link.calls().len(), 4);
         assert!(!link.terminated());
         assert_eq!(harness.mcp.0.servers[0].status().state, "ready");
     }
@@ -1946,12 +1992,16 @@ async fn deferred_plain_denial_cleans_up_after_run_end_without_follow_up() {
         answer
             .send(crate::DeferredDecision::Deny(note.clone()))
             .unwrap();
-        assert!(!receipt.await.unwrap().approved);
+        let result = receipt.await.unwrap();
+        assert!(!result.approved);
         let meaningful = note.is_some_and(|note| !note.trim().is_empty());
         if meaningful {
             assert_eq!(conn.link(0).calls().len(), 1);
             let follow_up = browser_agent(&harness, vec![BrowserStep::Done], None);
             assert!(run_browser(&follow_up, &tape).await.is_ok());
+            assert_eq!(conn.link(0).calls().len(), 1);
+            drop(result);
+            harness.mcp.cleanup_tabs(tape.name()).await;
         } else {
             settle().await;
         }
@@ -2065,6 +2115,7 @@ async fn new_reuses_a_matching_tab_by_url_or_requested_redirect() {
         (FIRST_URL, SECOND_URL, FIRST_URL, true, Value::Null),
     ] {
         let (harness, conn) = browser();
+        script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
         script(
             &conn,
             TABS,
@@ -2095,7 +2146,7 @@ async fn new_reuses_a_matching_tab_by_url_or_requested_redirect() {
             "\n\n### Note\nReused existing tab 1 already open at {reported} instead of opening a duplicate tab."
         )), "{response}");
         let calls = conn.link(0).calls();
-        assert_eq!(calls.len(), if select { 3 } else { 2 });
+        assert_eq!(calls.len(), if select { 4 } else { 3 });
         assert_eq!(approval_page(&harness).await.as_deref(), Some(reported));
     }
 }
@@ -2126,6 +2177,7 @@ async fn reusing_an_unowned_tab_on_a_fresh_extension_connection_leaves_it_unowne
 async fn another_tapes_matching_tab_does_not_get_reused() {
     let (harness, conn) = browser();
     let args = browser_args(TABS, new_tab(FIRST_URL));
+    script(&conn, TABS, list_tabs(), EMPTY_TABS);
     script(&conn, TABS, new_tab(FIRST_URL), tab_list(&[FIRST_URL], 0));
     harness.call(args.clone()).await.unwrap();
 
@@ -2134,6 +2186,7 @@ async fn another_tapes_matching_tab_does_not_get_reused() {
         "other",
         Arc::new(cortana_core::InMemoryTapeStore::default()),
     );
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
     script(
         &conn,
         TABS,
@@ -2152,7 +2205,7 @@ async fn another_tapes_matching_tab_does_not_get_reused() {
         close_tab(1).as_object().unwrap(),
         other.run.tape.name()
     ));
-    assert_eq!(conn.link(0).calls().len(), 2);
+    assert_eq!(conn.link(0).calls().len(), 4);
 }
 
 #[tokio::test]
@@ -2187,9 +2240,10 @@ async fn non_default_contexts_and_non_string_urls_go_directly_to_new() {
 #[tokio::test]
 async fn the_live_list_drops_reuse_candidates_that_closed_or_navigated() {
     let redirected = "https://redirected.test/initial";
-    let changed = "https://redirected.test/elsewhere";
+    let changed = "https://another.test/elsewhere";
     for live in [&[OWNER_URL][..], &[OWNER_URL, changed]] {
         let (harness, conn) = browser();
+        script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
         script(
             &conn,
             TABS,
@@ -2212,7 +2266,7 @@ async fn the_live_list_drops_reuse_candidates_that_closed_or_navigated() {
                 .unwrap(),
             added
         );
-        assert_eq!(conn.link(0).calls().len(), 3);
+        assert_eq!(conn.link(0).calls().len(), 4);
     }
 }
 
@@ -2432,6 +2486,7 @@ async fn new_prunes_the_startup_tab_and_returns_the_remaining_tab_at_index_zero(
             page(url),
         );
         let remaining = tab_list(&[url], 0);
+        script(&conn, TABS, list_tabs(), EMPTY_TABS);
         script(&conn, TABS, new.clone(), original);
         script(&conn, TABS, close_tab(0), &remaining);
 
@@ -2439,7 +2494,7 @@ async fn new_prunes_the_startup_tab_and_returns_the_remaining_tab_at_index_zero(
             harness.call(browser_args(TABS, new)).await.unwrap(),
             format!("{remaining}\n\n{code}\n\n{}\n\n{snapshot}", page(url))
         );
-        assert_eq!(conn.link(0).calls().len(), 2);
+        assert_eq!(conn.link(0).calls().len(), 3);
         assert_eq!(approval_page(&harness).await.as_deref(), Some(url));
 
         if url == FIRST_URL {
@@ -2481,15 +2536,17 @@ async fn new_keeps_a_lone_blank_owned_by_another_tape() {
     let call = harness.mcp.tools()[1].clone();
     let lone = tab_list(&[BLANK_URL], 0);
     let new = json!({"action":"new"});
+    script(&conn, TABS, list_tabs(), EMPTY_TABS);
     script(&conn, TABS, new.clone(), &lone);
     call.call(&other, browser_args(TABS, new.clone()))
         .await
         .unwrap();
 
     let both = tab_list(&[BLANK_URL, BLANK_URL], 1);
+    script(&conn, TABS, list_tabs(), &lone);
     script(&conn, TABS, new.clone(), &both);
     assert_eq!(harness.call(browser_args(TABS, new)).await.unwrap(), both);
-    assert_eq!(conn.link(0).calls().len(), 2);
+    assert_eq!(conn.link(0).calls().len(), 4);
 
     script(&conn, TABS, close_tab(1), &lone);
     harness
@@ -2529,25 +2586,11 @@ async fn a_second_tape_can_prune_or_navigate_a_list_spawned_blank() {
             .unwrap();
         assert!(server.has_owned_tabs(Some("other")));
         if expected_housekeeping {
-            script(
-                &conn,
-                TABS,
-                args.clone(),
-                tab_list(&[BLANK_URL, FIRST_URL], 1),
-            );
-            script(&conn, TABS, close_tab(0), tab_list(&[FIRST_URL], 0));
-        } else {
-            script(&conn, NAVIGATE, args.clone(), page(FIRST_URL));
+            script(&conn, TABS, list_tabs(), tab_list(&[BLANK_URL], 0));
         }
+        script(&conn, NAVIGATE, json!({"url": FIRST_URL}), page(FIRST_URL));
         let result = harness.call(browser_args(tool, args)).await.unwrap();
-        assert_eq!(
-            result,
-            if expected_housekeeping {
-                tab_list(&[FIRST_URL], 0)
-            } else {
-                page(FIRST_URL)
-            }
-        );
+        assert_eq!(result, page(FIRST_URL));
         assert!(!server.has_owned_tabs(Some("other")));
         assert!(server.has_owned_tabs(Some(harness.ctx.run.tape.name())));
 
@@ -2577,6 +2620,7 @@ async fn a_startup_close_error_preserves_the_new_result_and_connection() {
         open_tabs(&[BLANK_URL, FIRST_URL], 1),
         page(FIRST_URL),
     );
+    script(&conn, TABS, list_tabs(), EMPTY_TABS);
     script(&conn, TABS, new_tab(FIRST_URL), &original);
     conn.offer(|offer| {
         offer.scripted_calls.push_back((
@@ -2592,7 +2636,7 @@ async fn a_startup_close_error_preserves_the_new_result_and_connection() {
             .unwrap(),
         original
     );
-    assert_eq!(conn.link(0).calls().len(), 2);
+    assert_eq!(conn.link(0).calls().len(), 3);
     assert_eq!(approval_page(&harness).await.as_deref(), Some(FIRST_URL));
 
     script(&conn, TABS, close_tab(1), tab_list(&[BLANK_URL], 0));
@@ -2600,13 +2644,14 @@ async fn a_startup_close_error_preserves_the_new_result_and_connection() {
         .call(browser_args(TABS, close_tab(1)))
         .await
         .unwrap();
-    assert_eq!(conn.link(0).calls().len(), 3);
+    assert_eq!(conn.link(0).calls().len(), 4);
     assert_eq!(conn.connects(), 1);
     assert!(!conn.link(0).terminated());
     assert!(harness.owner.asked().is_empty());
 }
 
 fn script_cross_site_navigation(conn: &FakeConnector) -> Value {
+    script(conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(
         conn,
         TABS,
@@ -2664,7 +2709,7 @@ async fn closing_a_cross_site_navigated_tab_still_uses_tab_ownership() {
     );
     assert_eq!(harness.owner.asked(), [TABS]);
     assert_eq!(harness.owner.requests()[0].site, None);
-    assert_eq!(conn.link(0).calls().len(), 6);
+    assert_eq!(conn.link(0).calls().len(), 8);
 
     let events = harness.events("mcp_call").await;
     let tab_approvals: Vec<_> = events
@@ -2706,7 +2751,7 @@ async fn run_end_closes_a_cross_site_navigated_tab_in_a_shared_group() {
     );
     let tape = agent.tape("topic");
     assert!(run_browser(&agent, &tape).await.is_ok());
-    assert_eq!(conn.link(0).calls().len(), 4);
+    assert_eq!(conn.link(0).calls().len(), 5);
     assert!(!harness.mcp.0.servers[0].has_owned_tabs(None));
     assert!(harness.owner.asked().is_empty());
 }
@@ -2729,6 +2774,7 @@ async fn housekeeping_allows_listing_blank_tabs_selection_and_closing_owned_tabs
             json!({"action":"close","index":null}),
         ),
     ] {
+        script(&conn, TABS, list_tabs(), &listed);
         script(
             &conn,
             TABS,
@@ -2770,6 +2816,7 @@ async fn unsafe_tab_operations_cannot_use_the_active_tabs_site_approval() {
         .insert_site("edge", "first.test")
         .await
         .unwrap();
+    script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
     script(
         &conn,
         TABS,
@@ -2824,7 +2871,7 @@ async fn unsafe_tab_operations_cannot_use_the_active_tabs_site_approval() {
             .is_err()
     );
     assert_eq!(harness.owner.requests()[10].site, None);
-    assert_eq!(conn.link(0).calls().len(), 1);
+    assert_eq!(conn.link(0).calls().len(), 2);
 }
 
 #[tokio::test]
@@ -3028,6 +3075,7 @@ async fn reviewed_browser_actions_keep_site_basis_or_ask_for_this_call_only() {
         };
         let save = browser_args(save_tool, save_args);
         let ask = || SiteActionReview::Ask {
+            summary: None,
             reason: Some(reason.into()),
         };
         harness.owner.answer_review(ask());
@@ -3448,4 +3496,621 @@ async fn site_enabled_tools_ignore_legacy_tool_approvals_and_remember_only_sites
         harness.events("mcp_call").await.last().unwrap()["approval"],
         "site"
     );
+}
+
+#[tokio::test]
+async fn debugger_detach_does_not_disconnect_or_duplicate_tabs() {
+    let conn = FakeConnector::new(&[TABS, NAVIGATE, CLICK]);
+    let harness = Harness::new(vec![extension_browser_config()], conn.clone());
+    let nav = json!({"url":FIRST_URL});
+    script(&conn, NAVIGATE, nav.clone(), page(FIRST_URL));
+    harness.call(browser_args(NAVIGATE, nav)).await.unwrap();
+    script(
+        &conn,
+        CLICK,
+        json!({}),
+        format!(
+            "### Events\n- Current tab was closed: {FIRST_URL}\n- Chrome may have detached the debugger\n### Open tabs\nNo open tabs."
+        ),
+    );
+    let result = harness.call(browser_args(CLICK, json!({}))).await.unwrap();
+    assert!(result.contains("### Note") && result.contains("禁止循环") && result.contains("Edge"));
+    let tape = harness.ctx.run.tape.name();
+    harness.mcp.cleanup_tabs(tape).await;
+    assert!(!conn.link(0).terminated());
+    for url in ["HTTPS://FIRST.TEST:443", "first.test/next"] {
+        script(&conn, TABS, list_tabs(), EMPTY_TABS);
+        let error = harness
+            .call(browser_args(TABS, new_tab(url)))
+            .await
+            .unwrap_err();
+        assert!(error.contains("已拦截") && error.contains("主人"));
+    }
+    script(&conn, TABS, list_tabs(), EMPTY_TABS);
+    script(&conn, TABS, new_tab(SECOND_URL), tab_list(&[SECOND_URL], 0));
+    harness
+        .call(browser_args(TABS, new_tab(SECOND_URL)))
+        .await
+        .unwrap();
+    harness.mcp.clear_detached_tabs(tape, Some(tape));
+    script(&conn, TABS, list_tabs(), tab_list(&[SECOND_URL], 0));
+    script(
+        &conn,
+        TABS,
+        new_tab(FIRST_URL),
+        tab_list(&[SECOND_URL, FIRST_URL], 1),
+    );
+    harness
+        .call(browser_args(TABS, new_tab(FIRST_URL)))
+        .await
+        .unwrap();
+    assert_eq!(
+        conn.link(0)
+            .calls()
+            .iter()
+            .filter(|(_, a)| a.get("action") == Some(&json!("new")))
+            .count(),
+        2
+    );
+    assert_eq!(conn.connects(), 1);
+}
+
+#[tokio::test]
+async fn same_site_navigation_requires_ownership_and_preserves_personal_tabs() {
+    let (harness, conn) = browser();
+    let mine = "https://first.test/mine";
+    let next = "https://first.test/next";
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
+    script(&conn, TABS, new_tab(mine), tab_list(&[FIRST_URL, mine], 1));
+    harness
+        .call(browser_args(TABS, new_tab(mine)))
+        .await
+        .unwrap();
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL, mine], 0));
+    script(&conn, TABS, select_tab(1), tab_list(&[FIRST_URL, mine], 1));
+    script(&conn, NAVIGATE, json!({"url":next}), page(next));
+    let response = harness
+        .call(browser_args(TABS, new_tab(next)))
+        .await
+        .unwrap();
+    assert!(response.contains("### Note") && response.contains("同站点"));
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL, next], 1));
+    script(&conn, TABS, select_tab(0), tab_list(&[FIRST_URL, next], 0));
+    harness
+        .call(browser_args(TABS, new_tab(FIRST_URL)))
+        .await
+        .unwrap();
+    script(&conn, SNAPSHOT, json!({}), page(FIRST_URL));
+    harness
+        .call(browser_args(SNAPSHOT, json!({})))
+        .await
+        .unwrap();
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL, next], 0));
+    script(&conn, TABS, close_tab(1), tab_list(&[FIRST_URL], 0));
+    harness.mcp.cleanup_tabs(harness.ctx.run.tape.name()).await;
+    assert_eq!(approval_page(&harness).await.as_deref(), Some(FIRST_URL));
+    assert!(!harness.mcp.0.servers[0].has_owned_tabs(None));
+}
+
+#[tokio::test]
+async fn sibling_tasks_claim_separate_tabs_and_switch_back_before_page_actions() {
+    let (harness, conn) = browser();
+    let tool = harness.mcp.tools()[1].clone();
+    let task = |name| {
+        let mut ctx = harness.ctx.clone();
+        ctx.run.tape = Tape::new(name, Arc::new(cortana_core::InMemoryTapeStore::default()));
+        ctx
+    };
+    let a = task("cortana:task:414");
+    let b = task("cortana:task:415");
+    let open = browser_args(TABS, new_tab(FIRST_URL));
+    script(&conn, TABS, list_tabs(), tab_list(&[BLANK_URL], 0));
+    script(&conn, NAVIGATE, json!({"url":FIRST_URL}), page(FIRST_URL));
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
+    script(
+        &conn,
+        TABS,
+        new_tab(FIRST_URL),
+        tab_list(&[FIRST_URL, FIRST_URL], 1),
+    );
+    let (first, second) = tokio::join!(biased; tool.call(&a,open.clone()),tool.call(&b,open));
+    first.unwrap();
+    second.unwrap();
+    let server = &harness.mcp.0.servers[0];
+    // Either task can finish discovery first. Both slots must have distinct owners.
+    let (first, second) =
+        if server.is_safe_tab_call(TABS, close_tab(0).as_object().unwrap(), a.run.tape.name()) {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+    assert!(server.is_safe_tab_call(
+        TABS,
+        close_tab(0).as_object().unwrap(),
+        first.run.tape.name()
+    ));
+    assert!(server.is_safe_tab_call(
+        TABS,
+        close_tab(1).as_object().unwrap(),
+        second.run.tape.name()
+    ));
+    for (ctx, index) in [(first, 0), (second, 1)] {
+        script(
+            &conn,
+            TABS,
+            select_tab(index),
+            tab_list(&[FIRST_URL, FIRST_URL], index),
+        );
+        script(&conn, SNAPSHOT, json!({}), page(FIRST_URL));
+        tool.call(ctx, browser_args(SNAPSHOT, json!({})))
+            .await
+            .unwrap();
+        assert!(harness.mcp.0.servers[0].is_safe_tab_call(
+            TABS,
+            close_tab(index).as_object().unwrap(),
+            ctx.run.tape.name()
+        ));
+    }
+    assert_eq!(conn.link(0).calls().len(), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_task_and_multiple_approval_receipts_survive_idle_and_transfer() {
+    let conn = FakeConnector::new(&[NAVIGATE, TABS, CLICK]);
+    let mut config = browser_config();
+    config.idle_timeout = Some(Duration::from_secs(1));
+    config.policy.ask = vec![CLICK.into()];
+    let mut harness = Harness::new(vec![config], conn.clone());
+    let source = "cortana:task:407";
+    let topic = "owner~t112";
+    harness.ctx.run.tape = Tape::new(source, Arc::new(cortana_core::InMemoryTapeStore::default()));
+    let inner = &harness.mcp.0;
+    let server = &inner.servers[0];
+    let runs = &inner.tab_runs;
+    let run = &harness.ctx.run;
+    runs.start(run);
+    script(&conn, NAVIGATE, json!({"url":FIRST_URL}), page(FIRST_URL));
+    harness
+        .call(browser_args(NAVIGATE, json!({"url":FIRST_URL})))
+        .await
+        .unwrap();
+    let tick = || async {
+        time::advance(REAP_EVERY + Duration::from_secs(2)).await;
+        settle().await;
+        tabs::cleanup_idle(inner, server, tabs::CLEANUP_TIMEOUT).await;
+        assert!(!server.reap(Instant::now()).await);
+        assert!(!conn.link(0).terminated());
+    };
+    tick().await;
+    let mut cards = Vec::new();
+    for id in ["144", "146", "147"] {
+        cards.push(harness.owner.defer(id));
+        harness
+            .call(browser_args(CLICK, json!({"target":id})))
+            .await
+            .unwrap();
+    }
+    assert!(!runs.finish(run));
+    tick().await;
+    let mut holds = Vec::new();
+    for (answer, receipt) in cards {
+        answer
+            .send(crate::DeferredDecision::Deny(Some("请继续".into())))
+            .unwrap();
+        holds.push(receipt.await.unwrap().tab_hold.unwrap());
+        tick().await;
+    }
+    assert_eq!(conn.link(0).calls().len(), 1);
+    harness.mcp.transfer_tabs_with_holds(source, topic, &holds);
+    assert!(runs.idle(source) && !runs.idle(topic));
+    tick().await;
+    assert!(server.has_owned_tabs(Some(topic)) && !server.has_owned_tabs(Some(source)));
+    let mut follow = run.clone();
+    follow.tape = Tape::new(topic, Arc::new(cortana_core::InMemoryTapeStore::default()));
+    runs.start(&follow);
+    let update = tabs::TabHold::new(inner, topic);
+    assert!(!runs.finish(&follow));
+    drop(holds);
+    harness.mcp.cleanup_tabs(topic).await;
+    tick().await;
+    assert_eq!(conn.link(0).calls().len(), 1);
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
+    script(&conn, TABS, close_tab(0), EMPTY_TABS);
+    drop(update);
+    harness.mcp.cleanup_tabs(topic).await;
+    assert!(!runs.has_live_work());
+    assert_eq!(conn.link(0).calls().len(), 3);
+    time::advance(REAP_EVERY + Duration::from_secs(2)).await;
+    settle().await;
+    assert!(conn.link(0).terminated());
+}
+
+#[tokio::test(start_paused = true)]
+async fn inspection_is_passive_or_bounded_read_only_and_never_runs_the_script() {
+    let evaluate = "browser_evaluate";
+    let conn = FakeConnector::new(&[
+        NAVIGATE,
+        SNAPSHOT,
+        evaluate,
+        "browser_press_key",
+        "browser_handle_dialog",
+    ]);
+    let harness = ask_browser(conn.clone(), |cfg| {
+        cfg.policy.allow = vec![NAVIGATE.into()];
+        cfg.policy.ask = vec![
+            evaluate.into(),
+            "browser_press_key".into(),
+            "browser_handle_dialog".into(),
+        ];
+    });
+    let inline = "### Snapshot\n```yaml\n- button \"提交\" [ref=e1]\n```";
+    let file = "### Snapshot r10\n- [Snapshot](.playwright-mcp/page-2026-12-22T02-38-24-998Z.yml)";
+    let nav = json!({"url":FIRST_URL});
+    script(
+        &conn,
+        NAVIGATE,
+        nav.clone(),
+        format!("{}\n- Page Title: 设置\n{inline}", page(FIRST_URL)),
+    );
+    harness.call(browser_args(NAVIGATE, nav)).await.unwrap();
+    let args = |id| {
+        browser_args(
+            evaluate,
+            json!({"target":id,"function":"() => document.title"}),
+        )
+    };
+    let last = || harness.owner.requests().pop().unwrap().context.unwrap();
+    assert!(harness.call(args("e1")).await.is_err());
+    assert_eq!(last().source, "cache");
+    assert_eq!(last().page_title.as_deref(), Some("设置"));
+    assert_eq!(conn.link(0).calls().len(), 1);
+    script(&conn, SNAPSHOT, json!({}), file);
+    script(
+        &conn,
+        SNAPSHOT,
+        json!({"target":"e2","depth":3}),
+        "### Snapshot\n- button \"保存\" [ref=e2]",
+    );
+    assert!(harness.call(args("e2")).await.is_err());
+    assert_eq!(last().source, "targeted");
+    assert_eq!(last().elements[0].name, "保存");
+    script(&conn, SNAPSHOT, json!({}), inline);
+    script(&conn, SNAPSHOT, json!({"target":"e3","depth":3}), inline);
+    assert!(harness.call(args("e3")).await.is_err());
+    assert!(!last().elements[0].found);
+    for tool in ["browser_press_key", "browser_handle_dialog"] {
+        script(
+            &conn,
+            SNAPSHOT,
+            json!({}),
+            "### Snapshot\n- dialog \"更改权限\" [ref=e5]:\n  - button \"确定\" [active] [ref=e6]",
+        );
+        assert!(harness.call(browser_args(tool, json!({}))).await.is_err());
+        assert_eq!(last().active.unwrap().name, "确定");
+    }
+    script(
+        &conn,
+        SNAPSHOT,
+        json!({}),
+        "### Modal state\n- [confirm]: 确认删除该成员？",
+    );
+    assert!(
+        harness
+            .call(browser_args(
+                "browser_handle_dialog",
+                json!({"accept":true})
+            ))
+            .await
+            .is_err()
+    );
+    assert!(!last().unverified());
+    assert_eq!(last().nearby, ["- [confirm]: 确认删除该成员？"]);
+    script(&conn, SNAPSHOT, json!({}), inline);
+    let _held = conn.link(0).hold_next_call();
+    let start = Instant::now();
+    assert!(harness.call(args("e7")).await.is_err());
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    assert_eq!(last().source, "unavailable");
+    assert_eq!(harness.owner.requests().len(), 7);
+    assert!(harness.owner.reviewed().is_empty());
+    assert!(
+        conn.link(0).calls()[1..]
+            .iter()
+            .all(|(name, _)| name == SNAPSHOT)
+    );
+    assert_eq!(conn.connects(), 1);
+    assert!(!conn.link(0).terminated());
+}
+
+#[tokio::test]
+async fn review_cannot_execute_after_a_same_url_interaction() {
+    let conn = FakeConnector::new(&[NAVIGATE, CLICK, "browser_type"]);
+    let harness = ask_browser(conn.clone(), |cfg| {
+        cfg.policy.allow = vec!["browser_type".into()]
+    });
+    harness
+        .owner
+        .grant_site(harness.ctx.run.tape.name(), "edge", "first.test");
+    let nav = json!({"url":FIRST_URL});
+    script(
+        &conn,
+        NAVIGATE,
+        nav.clone(),
+        format!(
+            "{}\n### Snapshot\n- button \"保存\" [ref=e1]",
+            page(FIRST_URL)
+        ),
+    );
+    harness.call(browser_args(NAVIGATE, nav)).await.unwrap();
+    let hold = harness.owner.hold_review().await;
+    let (result, ()) = time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            harness.call(browser_args(CLICK, json!({"ref":"e1"}))),
+            async {
+                while harness.owner.reviewed().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                script(&conn, "browser_type", json!({}), page(FIRST_URL));
+                harness
+                    .call(browser_args("browser_type", json!({})))
+                    .await
+                    .unwrap();
+                drop(hold);
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().contains("changed while waiting"));
+    assert_eq!(conn.link(0).calls().len(), 2);
+}
+
+#[tokio::test]
+async fn deferred_page_actions_restore_their_task_even_when_both_urls_are_identical() {
+    let conn = FakeConnector::new(&[TABS, CLICK]);
+    let mut config = browser_config();
+    config.policy.ask = vec![CLICK.into()];
+    let harness = Harness::new(vec![config], conn.clone());
+    let mut sibling = harness.ctx.clone();
+    sibling.run.tape = Tape::new(
+        "cortana:task:415",
+        Arc::new(cortana_core::InMemoryTapeStore::default()),
+    );
+    let open = browser_args(TABS, new_tab(FIRST_URL));
+    script(&conn, TABS, list_tabs(), EMPTY_TABS);
+    script(&conn, TABS, new_tab(FIRST_URL), tab_list(&[FIRST_URL], 0));
+    harness.call(open.clone()).await.unwrap();
+    let (answer, receipt) = harness.owner.defer("144");
+    let args = json!({"ref":"e9"});
+    harness
+        .call(browser_args(CLICK, args.clone()))
+        .await
+        .unwrap();
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
+    script(
+        &conn,
+        TABS,
+        new_tab(FIRST_URL),
+        tab_list(&[FIRST_URL, FIRST_URL], 1),
+    );
+    harness.mcp.tools()[1].call(&sibling, open).await.unwrap();
+    script(
+        &conn,
+        TABS,
+        select_tab(0),
+        tab_list(&[FIRST_URL, FIRST_URL], 0),
+    );
+    script(&conn, CLICK, args, "clicked");
+    answer.send(crate::DeferredDecision::Allow).unwrap();
+    let result = receipt.await.unwrap();
+    assert_eq!(result.output, "clicked");
+    assert_eq!(conn.link(0).calls().len(), 6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_cleanup_skips_held_pages_in_a_mixed_tab_group() {
+    let (harness, conn) = browser_with_reapable_tab().await;
+    let inner = &harness.mcp.0;
+    let server = &inner.servers[0];
+    let owner = harness.ctx.run.tape.name();
+    let hold = tabs::TabHold::new(inner, owner);
+    let mut other = harness.ctx.clone();
+    other.run.tape = Tape::new("idle", Arc::new(cortana_core::InMemoryTapeStore::default()));
+    let before = tab_list(&[OWNER_URL, FIRST_URL], 1);
+    let both = tab_list(&[OWNER_URL, FIRST_URL, SECOND_URL], 2);
+    script(&conn, TABS, list_tabs(), &before);
+    script(&conn, TABS, new_tab(SECOND_URL), &both);
+    harness.mcp.tools()[1]
+        .call(&other, browser_args(TABS, new_tab(SECOND_URL)))
+        .await
+        .unwrap();
+    script(&conn, TABS, list_tabs(), &both);
+    script(&conn, TABS, close_tab(2), &before);
+    time::advance(REAP_EVERY).await;
+    settle().await;
+    assert!(server.has_owned_tabs(Some(owner)));
+    assert!(!server.has_owned_tabs(Some("idle")));
+    assert!(!conn.link(0).terminated());
+    script(&conn, TABS, list_tabs(), &before);
+    script(&conn, TABS, close_tab(1), tab_list(&[OWNER_URL], 0));
+    drop(hold);
+    harness.mcp.cleanup_tabs(owner).await;
+    assert!(!server.has_owned_tabs(None));
+    assert_eq!(approval_page(&harness).await.as_deref(), Some(OWNER_URL));
+}
+
+#[tokio::test]
+async fn single_tab_error_keeps_the_extension_connected() {
+    let conn = FakeConnector::new(&[NAVIGATE, TABS]);
+    let harness = Harness::new(vec![extension_browser_config()], conn.clone());
+    script(&conn, NAVIGATE, json!({"url":FIRST_URL}), page(FIRST_URL));
+    harness
+        .call(browser_args(NAVIGATE, json!({"url":FIRST_URL})))
+        .await
+        .unwrap();
+    conn.offer(|offer| offer.scripted_calls.push_back((
+        TABS.into(), close_tab(0),
+        CallToolResult::error(vec![ContentBlock::text(format!(
+            "### Error\nNo open tabs. The page was closed before a snapshot could be captured.\nChrome may have detached the debugger...\n### Open tabs\nNo open tabs.\n### Events\n- Current tab was closed: {FIRST_URL}"
+        ))])
+    )));
+    let message = harness
+        .call(browser_args(TABS, close_tab(0)))
+        .await
+        .unwrap_err();
+    assert!(message.contains("### Note") && message.contains("禁止循环"));
+    assert!(!conn.link(0).terminated());
+    script(&conn, TABS, list_tabs(), EMPTY_TABS);
+    let error = harness
+        .call(browser_args(TABS, new_tab("first.test/again")))
+        .await
+        .unwrap_err();
+    assert!(error.contains("已拦截"));
+    assert_eq!(conn.connects(), 1);
+}
+
+#[tokio::test]
+async fn file_linked_forms_resolve_distinct_targets_and_keep_partial_evidence() {
+    const FILL: &str = "browser_fill_form";
+    for missing in [None, Some("e1"), Some("e2")] {
+        let conn = FakeConnector::new(&[NAVIGATE, SNAPSHOT, FILL]);
+        let harness = ask_browser(conn.clone(), |cfg| {
+            cfg.policy.allow = vec![NAVIGATE.into()];
+            cfg.policy.ask = vec![FILL.into()];
+        });
+        script(&conn, NAVIGATE, json!({"url":FIRST_URL}), page(FIRST_URL));
+        harness
+            .call(browser_args(NAVIGATE, json!({"url":FIRST_URL})))
+            .await
+            .unwrap();
+        script(
+            &conn,
+            SNAPSHOT,
+            json!({}),
+            "### Snapshot r10\n- [Snapshot](.playwright-mcp/page.yml)",
+        );
+        for id in ["e1", "e2"] {
+            let lookup = json!({"target":id, "depth":3});
+            if missing == Some(id) {
+                conn.offer(|offer| {
+                    offer.scripted_calls.push_back((
+                        SNAPSHOT.into(),
+                        lookup,
+                        CallToolResult::error(vec![ContentBlock::text("No such ref")]),
+                    ))
+                });
+            } else {
+                script(
+                    &conn,
+                    SNAPSHOT,
+                    lookup,
+                    format!("### Snapshot r11\n- form \"编辑\":\n  - textbox \"{id}\" [ref={id}]"),
+                );
+            }
+        }
+        let args = json!({"fields":[{"target":"e1"},{"ref":"e2"},{"ref":"e1"}]});
+        assert!(harness.call(browser_args(FILL, args)).await.is_err());
+        let ctx = harness.owner.requests().pop().unwrap().context.unwrap();
+        assert_eq!(ctx.source, "targeted");
+        assert_eq!(ctx.unverified(), missing.is_some());
+        assert_eq!(ctx.elements.len(), 3);
+        for (node, id) in ctx.elements.iter().zip(["e1", "e2", "e1"]) {
+            assert_eq!(node.reference, id);
+            assert_eq!(node.found, missing != Some(id));
+        }
+        assert_eq!(ctx.nearby.iter().filter(|s| *s == "form 编辑").count(), 1);
+        assert_eq!(conn.link(0).calls().len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn handoff_moves_only_its_own_holds_and_waits_for_the_last_source_hold() {
+    let (harness, conn) = browser();
+    let inner = &harness.mcp.0;
+    let server = &inner.servers[0];
+    let source = harness.ctx.run.tape.name();
+    let topic = "owner~t112";
+    script(&conn, NAVIGATE, json!({"url":FIRST_URL}), page(FIRST_URL));
+    harness
+        .call(browser_args(NAVIGATE, json!({"url":FIRST_URL})))
+        .await
+        .unwrap();
+    let holds = [
+        tabs::TabHold::new(inner, source),
+        tabs::TabHold::new(inner, source),
+    ];
+    harness
+        .mcp
+        .transfer_tabs_with_holds(source, topic, &holds[..1]);
+    assert!(server.has_owned_tabs(Some(source)));
+    assert!(!inner.tab_runs.idle(source) && !inner.tab_runs.idle(topic));
+    harness.mcp.transfer_tabs_with_holds(source, topic, &holds);
+    assert!(inner.tab_runs.idle(source) && !inner.tab_runs.idle(topic));
+    assert!(server.has_owned_tabs(Some(topic)) && !server.has_owned_tabs(Some(source)));
+    harness.mcp.cleanup_tabs(topic).await;
+    assert_eq!(conn.link(0).calls().len(), 1);
+    let [a, b] = holds;
+    a.transfer(source);
+    assert!(!inner.tab_runs.idle(source) && !inner.tab_runs.idle(topic));
+    drop(a);
+    assert!(inner.tab_runs.idle(source));
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
+    script(&conn, TABS, close_tab(0), EMPTY_TABS);
+    drop(b);
+    harness.mcp.cleanup_tabs(topic).await;
+    assert!(!inner.tab_runs.has_live_work());
+    assert!(!server.has_owned_tabs(None));
+}
+
+#[tokio::test]
+async fn explicit_url_can_be_reviewed_before_connecting_to_a_cached_server() {
+    let tool = "browser_request";
+    let conn = FakeConnector::new(&[tool]);
+    let harness = Harness::new(vec![browser_config()], conn.clone());
+    harness.search(json!({"server":"edge"})).await.unwrap();
+    harness.mcp.shutdown().await;
+    let harness = harness.reopen(vec![browser_config()], conn.clone());
+    harness
+        .owner
+        .grant_site(harness.ctx.run.tape.name(), "edge", "first.test");
+    let args = browser_args(tool, json!({"url":FIRST_URL}));
+    assert_eq!(harness.call(args).await.unwrap(), "called browser_request");
+    assert_eq!(harness.owner.reviewed().len(), 1);
+    assert_eq!(conn.connects(), 2);
+}
+
+#[tokio::test]
+async fn targeted_snapshots_stop_after_six_distinct_lookups() {
+    let conn = FakeConnector::new(&[NAVIGATE, SNAPSHOT, "browser_fill_form"]);
+    let harness = ask_browser(conn.clone(), |cfg| cfg.policy.allow = vec![NAVIGATE.into()]);
+    script(&conn, NAVIGATE, json!({"url":FIRST_URL}), page(FIRST_URL));
+    harness
+        .call(browser_args(NAVIGATE, json!({"url":FIRST_URL})))
+        .await
+        .unwrap();
+    script(
+        &conn,
+        SNAPSHOT,
+        json!({}),
+        "### Snapshot r10\n- [Snapshot](page.yml)",
+    );
+    for i in 1..=6 {
+        script(
+            &conn,
+            SNAPSHOT,
+            json!({"target":format!("e{i}"),"depth":3}),
+            format!("### Snapshot\n- textbox [ref=e{i}]"),
+        );
+    }
+    let fields: Vec<_> = (1..=7).map(|i| json!({"target":format!("e{i}")})).collect();
+    assert!(
+        harness
+            .call(browser_args("browser_fill_form", json!({"fields":fields})))
+            .await
+            .is_err()
+    );
+    let ctx = harness.owner.requests().pop().unwrap().context.unwrap();
+    assert!(ctx.elements[..6].iter().all(|node| node.found));
+    assert!(!ctx.elements[6].found && ctx.unverified());
+    assert_eq!(conn.link(0).calls().len(), 8);
 }

@@ -10,6 +10,58 @@ use crate::{
     names::hash64,
 };
 
+/// An accessibility node identified by the browser, independent of the agent's description.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct InspectedElement {
+    /// Requested snapshot reference.
+    pub reference: String,
+    /// Whether the snapshot resolved the reference unambiguously.
+    pub found: bool,
+    /// Accessibility role, such as button or checkbox.
+    pub role: String,
+    /// Redacted accessible name.
+    pub name: String,
+    /// Relevant accessibility states.
+    pub states: Vec<String>,
+    /// Named or semantic containers, outermost first.
+    pub ancestors: Vec<String>,
+}
+
+/// Bounded, untrusted evidence about the page at the time of a browser review.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct BrowserPageContext {
+    /// Origin of the evidence: cache, snapshot, targeted or unavailable.
+    pub source: String,
+    /// Redacted page title, when reported.
+    pub page_title: Option<String>,
+    /// Targets in argument order, including unresolved references.
+    pub elements: Vec<InspectedElement>,
+    /// The focused element when reported.
+    pub active: Option<InspectedElement>,
+    /// Redacted nearby snapshot lines and open dialog or form names.
+    pub nearby: Vec<String>,
+}
+
+impl BrowserPageContext {
+    /// Whether the inspection could not verify all targets.
+    pub fn unverified(&self) -> bool {
+        matches!(self.source.as_str(), "" | "unavailable") || self.elements.iter().any(|e| !e.found)
+    }
+}
+
+/// Owner-facing description of a reviewed browser operation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SiteActionSummary {
+    /// The control or object affected by this operation.
+    pub element: Option<String>,
+    /// What the action is intended to accomplish.
+    pub purpose: Option<String>,
+    /// Expected impact, including any sensitive access or external effects.
+    pub consequence: Option<String>,
+    /// Reason to ask for confirmation.
+    pub reason: Option<String>,
+}
+
 /// A tool call or resource read that the policy decides on and the owner may be asked about.
 #[derive(Clone, Copy, Debug)]
 pub struct Target<'a> {
@@ -25,6 +77,8 @@ pub struct Target<'a> {
     pub site: Option<&'a str>,
     /// The server's current page URL, when it supplied [`Target::site`].
     pub page: Option<&'a str>,
+    /// Untrusted evidence from the current page for site-enabled browser operations.
+    pub page_context: Option<&'a BrowserPageContext>,
     /// The server marked the tool `readOnlyHint: true`.
     pub read_only: bool,
     /// The tool's `destructiveHint`, which MCP treats as true when absent.
@@ -126,6 +180,8 @@ pub enum SiteActionReview {
     Ask {
         /// Short owner-facing explanation shown on the approval card.
         reason: Option<String>,
+        /// Optional structured explanation returned by the reviewer.
+        summary: Option<SiteActionSummary>,
     },
 }
 
@@ -188,6 +244,8 @@ pub enum DeferredDecision {
 /// Result returned after the owner responds to a pending request.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DeferredResult {
+    /// Keeps this browser session alive until the receiver finishes its continuation.
+    pub tab_hold: Option<crate::TabHold>,
     /// Whether the owner approved the request.
     pub approved: bool,
     /// The owner's directions when declining, if provided.
@@ -201,6 +259,7 @@ pub struct DeferredResult {
 impl DeferredResult {
     pub(crate) fn from_output(result: Result<String, String>) -> Self {
         Self {
+            tab_hold: None,
             approved: true,
             owner_note: None,
             is_error: result.is_err(),
@@ -214,6 +273,7 @@ impl DeferredResult {
             None => format!("The owner denied this {noun}."),
         };
         Self {
+            tab_hold: None,
             approved: false,
             owner_note,
             output,
@@ -254,6 +314,8 @@ pub struct ApprovalRequest<'a> {
     pub can_remember: bool,
     /// Owner-facing explanation for requesting approval, when available.
     pub reason: Option<&'a str>,
+    /// Optional owner-facing description of the browser operation.
+    pub action_summary: Option<&'a SiteActionSummary>,
     /// The call being decided.
     pub target: Target<'a>,
 }

@@ -23,10 +23,14 @@ use crate::{
     catalog::{self, CatalogStore, ServerEntry},
     config::{HttpAuth, ServerConfig, Transport},
     connect::{self, Changes, ConnectError, Connection, Connector, Fetched, PeerInfo},
-    glob, sites, stdio,
+    glob,
+    inspect::Snapshot,
+    sites, stdio,
     tabs::{self, Call, CloseTarget, TabOwner, TabState},
     tools,
 };
+
+pub(crate) const DETACH_NOTE: &str = "\n### Note\nEdge 扩展调试器已脱离，原标签页从工具视图消失，页面和弹窗很可能仍留在 Edge 中。禁止循环调用 browser_tabs(action=\"new\") 重复开页。请先用 browser_tabs(action=\"list\") 核对，或直接告知主人处理。";
 
 /// Longest wait between connection attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -91,6 +95,8 @@ struct Usage {
     page: Option<String>,
     /// Playwright tab ownership on this connection.
     tabs: TabState,
+    page_epoch: u64,
+    snapshot: Snapshot,
 }
 
 impl Usage {
@@ -113,7 +119,40 @@ pub(crate) struct SiteCall<'a> {
     _activity: Option<Guard>,
 }
 
+/// Weak identity keeps a reconnect from passing a stale page check without pinning the server.
+pub(crate) struct PageStamp {
+    conn: std::sync::Weak<StdMutex<Usage>>,
+    epoch: u64,
+    page: Option<String>,
+}
+
 impl Guard {
+    pub(crate) fn page_epoch(&self) -> u64 {
+        self.usage.lock().unwrap().page_epoch
+    }
+
+    pub(crate) fn page(&self) -> Option<String> {
+        self.usage.lock().unwrap().page.clone()
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        self.usage.lock().unwrap().snapshot.clone()
+    }
+
+    pub(crate) fn stamp(&self) -> PageStamp {
+        PageStamp {
+            conn: Arc::downgrade(&self.usage),
+            epoch: self.page_epoch(),
+            page: self.page(),
+        }
+    }
+
+    pub(crate) fn unchanged(&self, stamp: &PageStamp) -> bool {
+        stamp.conn.ptr_eq(&Arc::downgrade(&self.usage))
+            && stamp.epoch == self.page_epoch()
+            && stamp.page == self.page()
+    }
+
     /// Takes the authorized page while a browser call may change it.
     pub(crate) fn take_page(&self) -> Option<String> {
         self.usage.lock().unwrap().page.take()
@@ -130,12 +169,36 @@ impl Guard {
         previous_page: Option<String>,
     ) -> bool {
         let mut usage = self.usage.lock().unwrap();
+        let previous_index = usage.tabs.current_index();
         let (page, reported_tabs) =
             usage
                 .tabs
                 .observe_with_owner(tool, call, result, owner, requested_url, previous_page);
+        let index = usage.tabs.current_index();
+        let invalidate = usage.tabs.just_detached
+            || previous_index != index
+            || usage.snapshot.page != page
+            || !(matches!(call, Call::List | Call::FailedNewProbe)
+                || matches!(
+                    tool,
+                    "browser_snapshot"
+                        | "browser_take_screenshot"
+                        | "browser_console_messages"
+                        | "browser_network_requests"
+                        | "browser_find"
+                ));
+        if invalidate {
+            usage.page_epoch = usage.page_epoch.saturating_add(1);
+        }
+        usage
+            .snapshot
+            .update(&result.content, page.clone(), index, invalidate);
         usage.page = page;
         reported_tabs
+    }
+
+    pub(crate) fn just_detached(&self) -> bool {
+        self.usage.lock().unwrap().tabs.just_detached
     }
 
     /// The tab state of this connection.
@@ -248,6 +311,7 @@ pub(crate) struct Server {
     /// With `sites`, keeps another tool call from changing the page between the decision and
     /// the dispatch of a call.
     site_calls: Option<Mutex<()>>,
+    pub(crate) tab_runs: tabs::Runs,
     catalog: Arc<CatalogStore>,
     connector: Arc<dyn Connector>,
     /// Held across a connect, so concurrent first uses share one connection.
@@ -288,6 +352,7 @@ impl Server {
                 .and_then(|entry| deadline(entry, unix_millis())),
         };
         Self {
+            tab_runs: tabs::Runs::default(),
             site_calls: config.sites.then(|| Mutex::new(())),
             config,
             catalog,
@@ -305,8 +370,7 @@ impl Server {
         stdio::is_playwright_extension(&self.config)
     }
 
-    fn can_navigate_blank(&self) -> bool {
-        let tool = tabs::BROWSER_NAVIGATE;
+    pub(crate) fn can_call_internally(&self, tool: &str) -> bool {
         self.config.allows_tool(tool)
             && !self
                 .config
@@ -361,6 +425,8 @@ impl Server {
                         last_used: Instant::now(),
                         page: None,
                         tabs: TabState::default(),
+                        page_epoch: 0,
+                        snapshot: Snapshot::default(),
                     })),
                 };
                 let guard = ready.guard();
@@ -568,19 +634,63 @@ impl Server {
         let State::Ready(ready) = &*state else {
             return None;
         };
-        let owned = ready
-            .usage
-            .lock()
-            .unwrap()
-            .tabs
-            .has_owned(Some(&owner.tape))
-            || ready
-                .usage
-                .lock()
-                .unwrap()
-                .tabs
-                .has_owned_thread(owner.thread.as_deref());
+        let owned = {
+            let usage = ready.usage.lock().unwrap();
+            usage.tabs.has_owned(Some(&owner.tape))
+                || usage.tabs.has_owned_thread(owner.thread.as_deref())
+        };
         owned.then(|| ready.housekeeping_guard())
+    }
+
+    pub(crate) fn clear_detached_tabs(&self, tape: &str, thread: Option<&str>) {
+        if self.config.sites
+            && let Some(usage) = &self.status.lock().unwrap().usage
+        {
+            usage.lock().unwrap().tabs.clear_detached(tape, thread);
+        }
+    }
+
+    async fn select_tab(
+        &self,
+        conn: &Guard,
+        index: usize,
+        owner: Option<&TabOwner>,
+    ) -> Result<CallToolResponse, BoxError> {
+        self.call_browser_tool(
+            conn,
+            tabs::BROWSER_TABS,
+            Map::from_iter([
+                ("action".into(), Value::from("select")),
+                ("index".into(), Value::from(index)),
+            ]),
+            Call::Select(Some(index)),
+            owner,
+        )
+        .await
+        .map(|(response, _)| response)
+    }
+
+    /// Switch only when another task owns the active tab. Never steal focus
+    /// from a tab supplied by the owner.
+    pub(crate) async fn switch_back(&self, owner: &TabOwner) -> Result<(), BoxError> {
+        let Some(conn) = self.ready_with_owner_tabs(owner).await else {
+            return Ok(());
+        };
+        if let Some(index) = conn.tabs().switch_back(owner) {
+            let response = self.select_tab(&conn, index, Some(owner)).await?;
+            let after = conn.tabs();
+            if !matches!(response, CallToolResponse::Complete(result) if result.is_error != Some(true))
+                || after.current_index() != Some(index)
+                || !after.owns_for_close(
+                    CloseTarget::Index(index),
+                    &owner.tape,
+                    owner.thread.as_deref(),
+                )
+            {
+                return Err("无法切回本任务的标签页，请先用 browser_tabs(list) 核对页面。".into());
+            }
+        }
+        Ok(())
     }
 
     /// Reattributes tabs on a ready site-enabled connection without waiting for a call or connect.
@@ -594,6 +704,14 @@ impl Server {
         {
             usage.lock().unwrap().tabs.transfer(from, to);
         }
+    }
+
+    pub(crate) async fn ready_browser(&self) -> Option<Guard> {
+        let state = self.state.lock().await;
+        let State::Ready(ready) = &*state else {
+            return None;
+        };
+        Some(ready.guard())
     }
 
     /// The reported page and a guard on the connection that reported it, if still open.
@@ -656,13 +774,17 @@ impl Server {
             let usage = conn.usage.lock().unwrap();
             (
                 usage.tabs.has_known_tabs(),
-                usage.tabs.can_prune_startup_blank_for_owner(owner_tape),
+                usage.tabs.is_known_empty()
+                    || usage.tabs.can_prune_startup_blank_for_owner(owner_tape),
             )
         });
         let (mut response, reported_tabs) = self
             .call_browser_tool(&conn, name, arguments, call, owner_tape)
             .await?;
         if let CallToolResponse::Complete(result) = &mut response {
+            if conn.just_detached() {
+                return Ok(response);
+            }
             if let Some((had_known_tabs, prune_blank)) = prior_tabs {
                 if result.is_error == Some(true)
                     && !reported_tabs
@@ -676,6 +798,9 @@ impl Server {
                     && let Some(index) = conn.tabs().startup_blank_to_close_for_owner(owner_tape)
                 {
                     self.prune_startup_blank(&conn, index, result).await;
+                }
+                if conn.just_detached() {
+                    result.content.push(ContentBlock::text(DETACH_NOTE));
                 }
             } else if matches!(call, Call::Close(_) | Call::CloseBrowser)
                 && self.uses_extension_window()
@@ -702,11 +827,11 @@ impl Server {
             .filter(|url| url != tabs::BLANK);
         // A cancelled call may have run. Keep the old page only once the server answers.
         let previous = conn.take_page();
-        let response = self
+        let mut response = self
             .bounded(conn, Request::Call(name), conn.call_tool(name, arguments))
             .await;
         let mut reported_tabs = false;
-        if let Ok(CallToolResponse::Complete(result)) = &response {
+        if let Ok(CallToolResponse::Complete(result)) = &mut response {
             reported_tabs = conn.observe_tabs(
                 name,
                 call,
@@ -715,6 +840,9 @@ impl Server {
                 requested_url.as_deref(),
                 previous,
             );
+            if conn.just_detached() {
+                result.content.push(ContentBlock::text(DETACH_NOTE));
+            }
         } else if response.is_ok()
             || response
                 .as_ref()
@@ -731,24 +859,7 @@ impl Server {
         target_url: Option<&str>,
         owner: Option<&TabOwner>,
     ) -> Result<Option<CallToolResponse>, BoxError> {
-        let extension = self.uses_extension_window();
-        let can_navigate_blank = extension && self.can_navigate_blank();
-        let probe_needed = {
-            let usage = conn.usage.lock().unwrap();
-            let cached = &usage.tabs;
-            extension && !cached.has_known_tabs()
-                || match target_url {
-                    Some(url) => {
-                        cached.reusable_tab_for_owner(url, owner).is_some()
-                            || can_navigate_blank && cached.lone_reusable_blank_for_owner(owner)
-                    }
-                    None => cached.lone_reusable_blank_for_owner(owner),
-                }
-        };
-        if !probe_needed {
-            return Ok(None);
-        }
-
+        let can_navigate = self.can_call_internally(tabs::BROWSER_NAVIGATE);
         let (response, reported_tabs) = self
             .call_browser_tool(
                 conn,
@@ -761,11 +872,17 @@ impl Server {
         let CallToolResponse::Complete(result) = response else {
             return Ok(Some(response));
         };
+        let live = conn.tabs();
+        if target_url.is_some_and(|url| live.blocked(url, owner)) {
+            return Err("已拦截重复开页。Edge 扩展调试器已脱离，原标签页和弹窗可能仍留在 Edge 中，列表里无法核实。禁止再次新开同站点标签页，请直接向主人说明情况，等待新指示。".into());
+        }
+        if live.just_detached && target_url.is_none() {
+            return Ok(Some(CallToolResponse::Complete(result)));
+        }
         if result.is_error == Some(true) || !reported_tabs {
             return Ok(None);
         }
 
-        let live = conn.tabs();
         let (index, mut note) = if let Some(url) = target_url {
             if let Some(index) = live.reusable_tab_for_owner(url, owner) {
                 let reused_url = live.url_at(index).unwrap_or(url);
@@ -775,7 +892,7 @@ impl Server {
                         "Reused existing tab {index} already open at {reused_url} instead of opening a duplicate tab."
                     ),
                 )
-            } else if can_navigate_blank && live.lone_reusable_blank_for_owner(owner) {
+            } else if can_navigate && conn.claim_lone_blank(owner) {
                 let (response, _) = self
                     .call_browser_tool(
                         conn,
@@ -785,6 +902,38 @@ impl Server {
                         owner,
                     )
                     .await?;
+                return Ok(Some(response));
+            } else if can_navigate && let Some(index) = live.same_site_tab(url, owner) {
+                if live.current_index() != Some(index) {
+                    let selected = self.select_tab(conn, index, owner).await?;
+                    let after = conn.tabs();
+                    if !matches!(&selected, CallToolResponse::Complete(r) if r.is_error != Some(true))
+                        || after.just_detached
+                    {
+                        return Ok(Some(selected));
+                    }
+                    if after.current_index() != Some(index)
+                        || after.same_site_tab(url, owner) != Some(index)
+                    {
+                        return Err("标签页已变化，请先核对标签页列表。".into());
+                    }
+                }
+                let (mut response, _) = self
+                    .call_browser_tool(
+                        conn,
+                        tabs::BROWSER_NAVIGATE,
+                        Map::from_iter([("url".into(), Value::from(url))]),
+                        Call::Navigate,
+                        owner,
+                    )
+                    .await?;
+                if let CallToolResponse::Complete(result) = &mut response
+                    && !conn.just_detached()
+                {
+                    result.content.push(ContentBlock::text(format!(
+                        "\n### Note\n已复用本任务自建的同站点标签页 {index}，未新开标签页。"
+                    )));
+                }
                 return Ok(Some(response));
             } else {
                 return Ok(None);
@@ -801,24 +950,14 @@ impl Server {
         let mut result = if live.current_index() == Some(index) {
             result
         } else {
-            let selected = self
-                .call_browser_tool(
-                    conn,
-                    tabs::BROWSER_TABS,
-                    Map::from_iter([
-                        ("action".into(), Value::from("select")),
-                        ("index".into(), Value::from(index)),
-                    ]),
-                    Call::Select(Some(index)),
-                    owner,
-                )
-                .await;
+            let selected = self.select_tab(conn, index, owner).await;
+            if conn.just_detached() {
+                return selected.map(Some);
+            }
             let result = match selected {
-                Ok((CallToolResponse::Complete(result), _)) if result.is_error != Some(true) => {
-                    result
-                }
-                Ok((CallToolResponse::Complete(_), _)) => return Ok(None),
-                Ok((response, _)) => return Ok(Some(response)),
+                Ok(CallToolResponse::Complete(result)) if result.is_error != Some(true) => result,
+                Ok(CallToolResponse::Complete(_)) => return Ok(None),
+                Ok(response) => return Ok(Some(response)),
                 Err(error) if connect::error_code(&error).is_some() => return Ok(None),
                 Err(error) => return Err(error),
             };
@@ -1059,8 +1198,11 @@ impl Server {
     pub(crate) async fn close_empty(&self, conn: &Guard) {
         let mut state = self.state.lock().await;
         let empty = matches!(&*state, State::Ready(ready)
-            if Arc::ptr_eq(&ready.usage, &conn.usage)
-                && ready.usage.lock().unwrap().tabs.is_known_empty());
+        if Arc::ptr_eq(&ready.usage, &conn.usage)
+            && {
+                let usage = ready.usage.lock().unwrap();
+                usage.tabs.is_known_empty() && !usage.tabs.just_detached
+            });
         if !empty {
             return;
         }
@@ -1107,7 +1249,7 @@ impl Server {
         let Ok(mut state) = self.state.try_lock() else {
             return false;
         };
-        if !self.idle_due(&state, now) {
+        if !self.idle_due(&state, now) || self.config.sites && self.tab_runs.has_live_work() {
             return false;
         }
         let Some(ready) = take_ready(&mut state) else {

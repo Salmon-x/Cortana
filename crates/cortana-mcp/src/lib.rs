@@ -12,6 +12,7 @@ mod gateway;
 mod glob;
 mod http;
 mod images;
+mod inspect;
 mod mount;
 mod names;
 mod policy;
@@ -33,10 +34,12 @@ pub use config::{
 pub use gateway::{Mcp, ServerStatus, Status};
 pub use names::{NameError, ServerName, resource_key, split_id, tool_id};
 pub use policy::{
-    Approval, ApprovalRequest, Basis, Decision, DeferredApproval, DeferredDecision, DeferredResult,
-    Owner, ResourceTarget, SiteActionReview, Target, Warning,
+    Approval, ApprovalRequest, Basis, BrowserPageContext, Decision, DeferredApproval,
+    DeferredDecision, DeferredResult, InspectedElement, Owner, ResourceTarget, SiteActionReview,
+    SiteActionSummary, Target, Warning,
 };
 pub use prompts::{PromptArg, PromptInfo};
+pub use tabs::TabHold;
 
 /// Whether an approved normalized host and port cover a site, including its subdomains.
 pub fn site_matches(site: &str, approved: &str) -> bool {

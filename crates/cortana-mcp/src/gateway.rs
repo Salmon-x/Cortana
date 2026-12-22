@@ -37,7 +37,7 @@ use crate::{
     prompts::{self, PromptInfo},
     render::{self, CatalogLine, clip, one_line},
     server::{Server, unix_millis},
-    tabs::{self, Runs, SHUTDOWN_TAB_CLEANUP_TIMEOUT},
+    tabs::{self, Runs, SHUTDOWN_TAB_CLEANUP_TIMEOUT, TabHold},
     tools::{self, Pinned, Subject, listing, parse_call},
 };
 
@@ -242,7 +242,9 @@ pub(crate) fn start_reaper(inner: &Arc<Inner>) {
                 if server.is_idle_due(Instant::now()) {
                     tabs::cleanup_idle(&inner, server, tabs::CLEANUP_TIMEOUT).await;
                 }
-                server.reap(Instant::now()).await;
+                if !server.config.sites || !inner.tab_runs.has_live_work() {
+                    server.reap(Instant::now()).await;
+                }
             }
         }
     });
@@ -297,10 +299,15 @@ impl Mcp {
         config.validate()?;
         let catalog = Arc::new(CatalogStore::open(config.catalog_path)?);
         let approvals = Approvals::open(config.approvals_path)?;
+        let tab_runs = Runs::default();
         let servers = config
             .servers
             .into_iter()
-            .map(|server| Arc::new(Server::new(server, catalog.clone(), connector.clone())))
+            .map(|config| {
+                let mut server = Server::new(config, catalog.clone(), connector.clone());
+                server.tab_runs = tab_runs.clone();
+                Arc::new(server)
+            })
             .collect();
         Ok(Self(Arc::new(Inner {
             servers,
@@ -317,7 +324,7 @@ impl Mcp {
             pinned: OnceLock::new(),
             max_mounted: config.max_mounted,
             mounts: Mounts::default(),
-            tab_runs: Runs::default(),
+            tab_runs,
         })))
     }
 
@@ -604,16 +611,23 @@ impl Mcp {
         tabs::cleanup_tape(&self.0, tape).await;
     }
 
+    /// Clears debugger-detach warnings for a new owner instruction on this tape or thread.
+    pub fn clear_detached_tabs(&self, tape: &str, thread: Option<&str>) {
+        for server in &self.0.servers {
+            server.clear_detached_tabs(tape, thread);
+        }
+    }
+
     /// Gives a follow-up tape ownership of the source tape's tabs on ready browser connections.
     /// The source must have no active run or deferred approval, and the tapes must differ.
     pub fn transfer_tabs(&self, from_tape: &str, to_tape: &str) {
-        if from_tape != to_tape {
-            self.0.tab_runs.if_idle(from_tape, || {
-                for server in &self.0.servers {
-                    server.transfer_tabs(from_tape, to_tape);
-                }
-            });
-        }
+        self.transfer_tabs_with_holds(from_tape, to_tape, &[]);
+    }
+
+    /// Moves this gateway's approval holds to the continuation tape and, if
+    /// the source is now idle, transfers its tabs atomically with those holds.
+    pub fn transfer_tabs_with_holds(&self, from_tape: &str, to_tape: &str, holds: &[TabHold]) {
+        tabs::transfer_tabs(&self.0, from_tape, to_tape, holds);
     }
 
     /// Stops the idle reaper, attempts to close owned browser tabs, and gives each

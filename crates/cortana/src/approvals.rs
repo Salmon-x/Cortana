@@ -170,6 +170,7 @@ struct ActiveRun {
     thread: String,
     source: RunSource,
     updates: Vec<Delivery>,
+    consumed_holds: Vec<cortana_mcp::TabHold>,
 }
 
 struct OpenApproval {
@@ -333,6 +334,7 @@ pub(super) enum Decision {
 }
 
 pub(super) struct ResultData {
+    holds: Vec<cortana_mcp::TabHold>,
     approved: bool,
     owner_note: Option<String>,
     output: String,
@@ -373,6 +375,7 @@ impl From<Decision> for cortana_mcp::DeferredDecision {
 impl From<cortana_shell::DeferredResult> for ResultData {
     fn from(result: cortana_shell::DeferredResult) -> Self {
         Self {
+            holds: Vec::new(),
             approved: result.approved,
             owner_note: result.owner_note,
             output: result.output,
@@ -384,6 +387,7 @@ impl From<cortana_shell::DeferredResult> for ResultData {
 impl From<cortana_files::DeferredResult> for ResultData {
     fn from(result: cortana_files::DeferredResult) -> Self {
         Self {
+            holds: Vec::new(),
             approved: result.approved,
             owner_note: result.owner_note,
             output: result.output,
@@ -395,6 +399,7 @@ impl From<cortana_files::DeferredResult> for ResultData {
 impl From<cortana_mcp::DeferredResult> for ResultData {
     fn from(result: cortana_mcp::DeferredResult) -> Self {
         Self {
+            holds: result.tab_hold.into_iter().collect(),
             approved: result.approved,
             owner_note: result.owner_note,
             output: result.output,
@@ -404,6 +409,7 @@ impl From<cortana_mcp::DeferredResult> for ResultData {
 }
 
 pub(super) struct ApprovalUpdate {
+    pub holds: Vec<cortana_mcp::TabHold>,
     pub id: String,
     pub text: String,
     pub meta: Map<String, Value>,
@@ -446,6 +452,7 @@ impl ApprovalUpdate {
             text,
             meta,
             follow_up,
+            holds: result.holds,
             pending_tape: tape.name().to_owned(),
         }
     }
@@ -471,6 +478,7 @@ impl ApprovalUpdate {
         let mut mcp = Vec::new();
         take_metadata(&mut merged.meta, &mut notes, &mut files, &mut mcp);
         for mut update in updates {
+            merged.holds.append(&mut update.holds);
             ids.push(update.id);
             merged.text.push_str("\n\n");
             merged.text.push_str(&update.text);
@@ -1064,6 +1072,7 @@ impl PendingApprovals {
                 thread: thread.to_owned(),
                 source,
                 updates: Vec::new(),
+                consumed_holds: Vec::new(),
             },
         );
     }
@@ -1128,7 +1137,8 @@ impl PendingApprovals {
                 (flush, false)
             } else {
                 // A stop or disconnect can remove the card while its approved tool is running.
-                (None, !state.batches.entries.contains_key(tape))
+                drop(delivery);
+                (None, true)
             }
         };
         if let Some(flush) = flush {
@@ -1172,10 +1182,11 @@ impl PendingApprovals {
             )
             .await;
         // The destination may have gone offline or failed to resolve before taking the batch.
-        if self.take_batch(tape, flush.id).is_some()
-            && let Some(mcp) = &app.mcp
-        {
-            mcp.cleanup_tabs(tape).await;
+        if let Some(discarded) = self.take_batch(tape, flush.id) {
+            drop(discarded);
+            if let Some(mcp) = &app.mcp {
+                mcp.cleanup_tabs(tape).await;
+            }
         }
     }
 
@@ -1299,6 +1310,7 @@ impl PendingApprovals {
             .allows_mcp_site(run.tape.name(), &auth_scope, server, site)
     }
 
+    /// Returns the unconsumed update if the destination turn has already ended.
     pub(super) fn enqueue_turn(
         &self,
         app: &Arc<App>,
@@ -1307,14 +1319,14 @@ impl PendingApprovals {
         turn: &str,
         reply_to: Option<i64>,
         update: ApprovalUpdate,
-    ) -> Result<(), ApprovalUpdate> {
+    ) -> Option<ApprovalUpdate> {
         let mut state = self.state.lock().unwrap();
         let Some(run) = state
             .active
             .get_mut(tape)
             .filter(|run| matches!(&run.source, RunSource::Turn(id) if id == turn))
         else {
-            return Err(update);
+            return Some(update);
         };
         run.updates.push(Delivery {
             source: run.source.clone(),
@@ -1326,7 +1338,7 @@ impl PendingApprovals {
             },
             update,
         });
-        Ok(())
+        None
     }
 
     pub(super) fn cancel_turn(&self, conversation: &str, turn: &str) {
@@ -1721,7 +1733,15 @@ impl Hook for PendingApprovals {
             .active
             .get_mut(run.tape.name())
             .filter(|active| active.source == source)
-            .map(|active| std::mem::take(&mut active.updates))
+            .map(|active| {
+                let mut updates = std::mem::take(&mut active.updates);
+                // An update injected into this step needs its tabs through unregister,
+                // including the gap between the MCP end hook and the last delivery.
+                for delivery in &mut updates {
+                    active.consumed_holds.append(&mut delivery.update.holds);
+                }
+                updates
+            })
             .unwrap_or_default();
         let active_channel = self.active_channel(run);
         for Delivery {
@@ -1744,6 +1764,12 @@ impl Hook for PendingApprovals {
                 .await?;
         }
         Ok(())
+    }
+
+    fn on_run_cancel(&self, run: &RunContext) {
+        if let Some(source @ RunSource::Task { .. }) = RunSource::from_run(run) {
+            self.unregister(run.tape.name(), &source, false);
+        }
     }
 
     async fn on_run_end(

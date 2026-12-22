@@ -109,6 +109,7 @@ mod tests {
             id.into(),
             "fixture",
             ResultData {
+                holds: Vec::new(),
                 approved: note.is_none(),
                 owner_note: note.map(str::to_owned),
                 output: "done".into(),

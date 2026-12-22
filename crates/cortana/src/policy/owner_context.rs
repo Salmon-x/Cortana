@@ -8,6 +8,42 @@ use serde_json::{Map, Value, json};
 use super::paths::invisible;
 use crate::{app::strip_interjection_frame, approvals, attachments, hub::MOVE_IGNORE_FRAME};
 
+pub(crate) const UNKNOWN_CONTROL: &str =
+    "未能读取到该目标元素的当前页面信息（页面可能已变化），无法确认具体操作对象";
+
+/// Redact credentials without mistaking a URL path for script source.
+pub(crate) fn browser_url_text(text: &str) -> String {
+    static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(密码|动态码|验证码|令牌|密钥|卡号|安全码|otp|cvv|cvc|token|secret|password|api[_ -]?key)(?:\s*[:：=]\s*|\s+|是)([^\s，。；&]+)").unwrap()
+    });
+    let text = super::secrets::visible(text);
+    let text = super::redact_secrets(&text);
+    SECRET
+        .replace_all(&text, "$1：[已脱敏]")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Sanitize untrusted card fields before escaping and clipping them for a surface.
+pub(crate) fn browser_text(text: &str) -> String {
+    let text = browser_url_text(text);
+    if [
+        "=>",
+        "document.",
+        "function(",
+        "javascript:",
+        "{\"",
+        "[ref=",
+    ]
+    .iter()
+    .any(|part| text.contains(part))
+    {
+        return "已隐藏代码或原始参数".into();
+    }
+    text
+}
+
 const ARG_CHARS: usize = 240;
 const GROUP_CHARS: usize = 2_400;
 const BROWSER_STRING_CHARS: usize = 12_000;
@@ -50,6 +86,7 @@ struct BrowserPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     page: Option<&'a str>,
     tool: &'a str,
+    untrusted_page_context: Value,
     arguments: Value,
     arguments_truncated: bool,
 }
@@ -142,9 +179,26 @@ pub(super) async fn browser_payload(
         site: target.site,
         page: target.page,
         tool: target.name,
+        untrusted_page_context: page_evidence(target),
         arguments,
         arguments_truncated,
     })?)
+}
+
+// Keep page evidence out of OwnerContext, including the shared Shell and Lark payloads.
+pub(super) fn page_evidence(target: &Target<'_>) -> Value {
+    let unavailable = || json!({"source":"unavailable"});
+    let Some(context) = target.page_context else {
+        return unavailable();
+    };
+    let Ok(data) = serde_json::to_value(context) else {
+        return unavailable();
+    };
+    let data = clean_browser_arguments(&data, &mut false);
+    if data.to_string().chars().nth(2_000).is_some() {
+        return unavailable();
+    }
+    data
 }
 
 /// Builds a blind review request only when the replay contains real owner instructions.

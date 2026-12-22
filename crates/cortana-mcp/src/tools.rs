@@ -19,7 +19,7 @@ use crate::{
     config::ServerConfig,
     connect,
     gateway::{self, Inner},
-    glob, images, mount,
+    glob, images, inspect, mount,
     names::{hashed_id, split_id, tool_id},
     policy::{
         self, Approval, ApprovalRequest, Basis, BrowserGrants, Decision, DeferredDecision,
@@ -341,6 +341,7 @@ impl<'a> ToolDef<'a> {
             arguments,
             site: None,
             page: None,
+            page_context: None,
             read_only: self.hint("readOnlyHint") == Some(true),
             destructive: self.hint("destructiveHint").unwrap_or(true),
             open_world: self.hint("openWorldHint") == Some(true),
@@ -787,9 +788,26 @@ async fn run(
     let config = &server.config;
     // Decide on the page and dispatch before another call on this server can change it.
     let serial = server.serialize_tool_call().await;
-    let mut place = locate(server, &tool.name, &arguments).await;
     let tape = ctx.run.tape.name();
     let tab_owner = tabs::TabOwner::new(tape, inner.owner.tab_thread(&ctx.run));
+    if config.sites
+        && tool.name != tabs::BROWSER_TABS
+        && let Err(error) = server.switch_back(&tab_owner).await
+    {
+        drop(serial);
+        audit(
+            ctx,
+            config,
+            &tool.name,
+            None,
+            "page_changed",
+            Duration::ZERO,
+            true,
+        )
+        .await;
+        return Err(error);
+    }
+    let mut place = locate(server, &tool.name, &arguments).await;
     let tab_call = tabs::Call::new(&tool.name, &arguments);
     let mut safe_tab_call = if matches!(tab_call, tabs::Call::Close(_)) {
         server.is_safe_tab_call_for_owner(&tool.name, &arguments, &tab_owner)
@@ -825,10 +843,47 @@ async fn run(
     let mut target = ToolDef(&tool.raw).target(&tool.name, &shown);
     target.site = place.site.as_deref();
     let (decision, hash) = decide(inner, ctx, config, &tool, &target, safe_tab_call);
-    let (can_remember, reason, page) = match decision {
-        Decision::Allow(basis @ (Basis::Site | Basis::TopicSite))
-            if config.sites && policy::needs_site_action_review(&target) =>
+    let review = matches!(decision, Decision::Allow(Basis::Site | Basis::TopicSite))
+        && policy::needs_site_action_review(&target);
+    let mut stamp = None;
+    let context = if config.sites && (review || matches!(decision, Decision::Ask { .. })) {
+        let conn = server.ready_browser().await;
+        stamp = conn.as_ref().map(Guard::stamp);
+        let context = inspect::inspect(
+            conn.as_ref(),
+            &target,
+            &tab_owner,
+            server.can_call_internally(inspect::SNAPSHOT),
+        )
+        .await;
+        if let (Some(conn), Some(stamp)) = (&conn, &stamp)
+            && !conn.unchanged(stamp)
         {
+            let error = if conn.just_detached() {
+                crate::server::DETACH_NOTE.to_owned()
+            } else {
+                page_changed(config.name.as_ref(), "page inspection")
+            };
+            drop(serial);
+            audit(
+                ctx,
+                config,
+                &tool.name,
+                target.site,
+                "page_changed",
+                Duration::ZERO,
+                true,
+            )
+            .await;
+            return Err(error.into());
+        }
+        context
+    } else {
+        None
+    };
+    target.page_context = context.as_ref();
+    let (can_remember, reason, summary, page) = match decision {
+        Decision::Allow(basis @ (Basis::Site | Basis::TopicSite)) if config.sites && review => {
             let observed_page = place.page().map(str::to_owned);
             let from_argument = place.from_argument;
             let site_for_recheck = place.site.clone();
@@ -848,32 +903,42 @@ async fn run(
             {
                 SiteActionReview::Allow => {
                     let serial = server.serialize_tool_call().await;
-                    let now = locate(server, &tool.name, &arguments).await;
-                    let (rechecked_basis, error) =
-                        if !from_argument && now.page() != observed_page.as_deref() {
-                            (basis, Some(page_changed(name, "the browser action review")))
-                        } else {
-                            inner.approvals.refresh();
-                            match site_for_recheck.as_deref().and_then(|site| {
-                                if inner.approvals.allows_site(name, site) {
-                                    Some(Basis::Site)
-                                } else if inner.owner.is_site_allowed(&ctx.run, name, site) {
-                                    Some(Basis::TopicSite)
-                                } else {
-                                    None
-                                }
-                            }) {
-                                Some(still_basis) => (still_basis, None),
-                                None => (
-                                    basis,
-                                    Some(format!(
-                                        "The site grant for MCP server '{name}' expired or was \
+                    let mut now = locate(server, &tool.name, &arguments).await;
+                    let current = server.ready_browser().await;
+                    let same = match (&current, &stamp) {
+                        (Some(conn), Some(stamp)) => conn.unchanged(stamp),
+                        (None, None) if from_argument => true,
+                        _ => false,
+                    };
+                    if now.current.is_none() {
+                        now.tab_conn = current;
+                    }
+                    let (rechecked_basis, error) = if !same
+                        || now.page() != observed_page.as_deref()
+                    {
+                        (basis, Some(page_changed(name, "the browser action review")))
+                    } else {
+                        inner.approvals.refresh();
+                        match site_for_recheck.as_deref().and_then(|site| {
+                            if inner.approvals.allows_site(name, site) {
+                                Some(Basis::Site)
+                            } else if inner.owner.is_site_allowed(&ctx.run, name, site) {
+                                Some(Basis::TopicSite)
+                            } else {
+                                None
+                            }
+                        }) {
+                            Some(still_basis) => (still_basis, None),
+                            None => (
+                                basis,
+                                Some(format!(
+                                    "page_changed: The site grant for MCP server '{name}' expired or was \
                                          revoked during the browser action review, so the call \
                                          did not run."
-                                    )),
-                                ),
-                            }
-                        };
+                                )),
+                            ),
+                        }
+                    };
                     if let Some(error) = error {
                         drop(now);
                         drop(serial);
@@ -905,7 +970,9 @@ async fn run(
                     .await
                     .map_err(Into::into);
                 }
-                SiteActionReview::Ask { reason } => (false, reason, observed_page),
+                SiteActionReview::Ask { reason, summary } => {
+                    (false, reason, summary, observed_page)
+                }
             }
         }
         Decision::Allow(basis) => {
@@ -938,11 +1005,20 @@ async fn run(
             let page = place.page().map(str::to_owned);
             drop(place.current.take());
             drop(place.tab_conn.take());
-            (can_remember, None, page)
+            (can_remember, None, None, page)
         }
     };
     target.page = page.as_deref().filter(|_| target.site.is_some());
-    let response = ask(inner, ctx, config, target, can_remember, reason.as_deref()).await;
+    let response = ask(
+        inner,
+        ctx,
+        config,
+        target,
+        can_remember,
+        reason.as_deref(),
+        summary.as_ref(),
+    )
+    .await;
     let snapshot = ApprovalSnapshot {
         site: place.site,
         page,
@@ -959,7 +1035,9 @@ async fn run(
         Approval::Pending(deferred) => {
             let message = pending_message(&deferred.id, &operation.tool.id, false);
             let (inner, ctx, server) = (inner.clone(), ctx.clone(), server.clone());
-            let pending = tabs::PendingApproval::new(inner.clone(), ctx.run.tape.name());
+            let hold = config
+                .sites
+                .then(|| tabs::TabHold::new(&inner, ctx.run.tape.name()));
             tokio::spawn(async move {
                 let Ok(decision) = deferred.decision.await else {
                     audit(
@@ -972,11 +1050,11 @@ async fn run(
                         true,
                     )
                     .await;
-                    drop(pending);
+                    drop(hold);
                     tabs::cleanup_tape(&inner, ctx.run.tape.name()).await;
                     return;
                 };
-                let result = operation
+                let mut result = operation
                     .after_approval(
                         &inner,
                         &ctx,
@@ -986,14 +1064,19 @@ async fn run(
                         Some(&deferred.id),
                     )
                     .await;
-                // Release before handing off so a fast follow-up can clean up on exit.
-                drop(pending);
                 let expects_follow_up = result.approved
                     || result
                         .owner_note
                         .as_deref()
                         .is_some_and(|note| !note.trim().is_empty());
-                if deferred.result.send(result).is_err() || !expects_follow_up {
+                if expects_follow_up {
+                    result.tab_hold = hold;
+                } else {
+                    drop(hold);
+                }
+                let sent = deferred.result.send(result);
+                if sent.is_err() || !expects_follow_up {
+                    drop(sent);
                     tabs::cleanup_tape(&inner, ctx.run.tape.name()).await;
                 }
             });
@@ -1008,7 +1091,7 @@ async fn run(
 
 fn page_changed(server: &str, waiting_for: &str) -> String {
     format!(
-        "The current page of MCP server '{server}' changed while waiting for {waiting_for}, \
+        "page_changed: The current page of MCP server '{server}' changed while waiting for {waiting_for}, \
          so the call did not run. Check the page and call again."
     )
 }
@@ -1065,6 +1148,25 @@ impl Invocation {
             }
         };
         let serial = server.serialize_tool_call().await;
+        // The card may have been open while a sibling task took focus, even
+        // on a page at the very same URL.
+        if config.sites && self.tool.name != tabs::BROWSER_TABS {
+            let caller = tabs::TabOwner::new(ctx.run.tape.name(), inner.owner.tab_thread(&ctx.run));
+            if let Err(error) = server.switch_back(&caller).await {
+                drop(serial);
+                audit(
+                    ctx,
+                    config,
+                    &self.tool.name,
+                    site,
+                    basis,
+                    Duration::ZERO,
+                    true,
+                )
+                .await;
+                return DeferredResult::from_output(Err(error.to_string()));
+            }
+        }
         let place = if let Some(page) = snapshot.page.as_deref() {
             // The owner approved a call on the page shown. Another page requires a new call.
             let now = locate(server, &self.tool.name, &self.arguments).await;
@@ -1362,6 +1464,7 @@ pub(crate) async fn ask(
     target: Target<'_>,
     can_remember: bool,
     reason: Option<&str>,
+    action_summary: Option<&policy::SiteActionSummary>,
 ) -> Approval {
     inner
         .owner
@@ -1373,6 +1476,7 @@ pub(crate) async fn ask(
                 sites: config.sites && target.resource.is_none(),
                 can_remember,
                 reason,
+                action_summary,
                 target,
             },
         )

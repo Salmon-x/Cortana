@@ -32,7 +32,7 @@ const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒
 #[async_trait]
 impl Owner for Owners {
     fn tab_thread(&self, run: &RunContext) -> Option<String> {
-        Some(cortana_live::thread(run).to_owned())
+        (!cortana_live::is_task(run)).then(|| cortana_live::thread(run).to_owned())
     }
 
     fn thread_key<'a>(&self, run: &'a RunContext) -> &'a str {
@@ -54,6 +54,7 @@ impl Owner for Owners {
     ) -> SiteActionReview {
         let Some(judge) = self.browser_judge() else {
             return SiteActionReview::Ask {
+                summary: None,
                 reason: Some(BROWSER_REVIEW_FAILED.into()),
             };
         };
@@ -321,42 +322,232 @@ fn site_card(
     topic_scope: Option<&TopicScope>,
 ) -> String {
     let target = &request.target;
-    let website_access = request.can_remember && target.site.is_some();
     let heading = match (request.can_remember, target.site) {
         (true, Some(_)) => "网站访问请求",
         (false, Some(_)) => "网站敏感操作确认",
         (_, None) => "浏览器操作确认",
     };
     let mut body = Body::start(format, heading);
-    if website_access || !request.can_remember {
-        if let Some(site) = target.site {
-            body.line(&format!("网站：{site}"), 400);
-        }
-        if let Some(page) = target.page {
-            body.line(&format!("当前页面：{page}"), 500);
-        } else if let Some(url) = target_url(target) {
-            body.line(&format!("目标地址：{url}"), 500);
+    let context = target.page_context;
+    let clean = crate::policy::owner_context::browser_text;
+    let clean_url = crate::policy::owner_context::browser_url_text;
+    if let Some(site) = target.site {
+        body.line(&format!("网站：{}", clean_url(site)), 250);
+    }
+    if let Some(page) = target.page {
+        let title = context
+            .and_then(|c| c.page_title.as_deref())
+            .map(|title| format!("{} · ", clip(&clean(title), 48)))
+            .unwrap_or_default();
+        body.line(&format!("当前页面：{title}{}", clean_url(page)), 500);
+    } else if let Some(url) = target_url(target) {
+        body.line(&format!("目标地址：{}", clean_url(url)), 500);
+    }
+    let summary = request.action_summary;
+    let field = |field: Option<&str>| field.map(clean).filter(|s| !s.is_empty());
+    let unknown = context.is_some_and(|ctx| ctx.unverified());
+    if !is_pure_url_visit(target) || !request.can_remember {
+        let (purpose, effect) = browser_action(target);
+        let element = field(summary.and_then(|s| s.element.as_deref()))
+            .filter(|_| !unknown)
+            .unwrap_or_else(|| control_label(target));
+        let purpose = field(summary.and_then(|s| s.purpose.as_deref())).unwrap_or(purpose);
+        let consequence = field(summary.and_then(|s| s.consequence.as_deref())).unwrap_or(effect);
+        body.line(&format!("操作目标：{}", clean(&element)), 420);
+        body.line(&format!("操作目的：{}", clean(&purpose)), 280);
+        body.line(&format!("预计后果：{}", clean(&consequence)), 460);
+    }
+    let reason = field(summary.and_then(|s| s.reason.as_deref())).or_else(|| field(request.reason));
+    let fallback = match target.name {
+        "browser_file_upload" | "browser_drop" => "向网页上传本地文件",
+        _ if !request.can_remember => "规则要求每次询问",
+        _ if target.site.is_some() => "此网站尚未放行",
+        _ => "无法识别网站",
+    };
+    let mut reason = reason.unwrap_or_else(|| fallback.into());
+    if unknown {
+        let missing = crate::policy::owner_context::UNKNOWN_CONTROL;
+        if !reason.contains(missing) {
+            reason = format!("{missing}。{reason}");
         }
     }
-    if request.can_remember {
-        body.line(&server_line(request), 400);
-        approval_reason(&mut body, request);
-        if website_access && let Some(TopicScope::McpSite(scope)) = topic_scope {
-            body.line(&scope.description(), 500);
-        }
-    } else {
-        let fallback = if matches!(target.name, "browser_file_upload" | "browser_drop") {
-            "向网页上传本地文件"
-        } else {
-            "规则要求每次询问"
+    body.line(&format!("需确认原因：{reason}"), 490);
+    let server = server_line(request);
+    body.line(
+        &format!("来源：{}", clean(server.trim_start_matches("服务器："))),
+        320,
+    );
+    if request.can_remember
+        && let Some(TopicScope::McpSite(scope)) = topic_scope
+    {
+        // The scope embeds a hostname in prose. Apply code filtering only to the prose.
+        let description = scope.description();
+        let line = match description.split_once(&scope.site) {
+            Some((before, after)) => format!(
+                "{} {} {}",
+                clean(before),
+                clean_url(&scope.site),
+                clean(after)
+            ),
+            None => clean(&description),
         };
-        reason_line(&mut body, request.reason, Some(fallback));
-        body.line(&server_line(request), 400);
-    }
-    if !website_access || !is_pure_url_visit(target) {
-        arguments_block(&mut body, target);
+        body.line(&line, 440);
     }
     body.text
+}
+
+fn control_label(target: &Target<'_>) -> String {
+    let describe = |node: &cortana_mcp::InspectedElement| {
+        let role = match node.role.as_str() {
+            "button" => "按钮",
+            "checkbox" => "复选框",
+            "textbox" | "searchbox" | "spinbutton" => "输入框",
+            "combobox" | "listbox" => "选择框",
+            "radio" => "单选框",
+            "link" => "链接",
+            "dialog" | "alertdialog" => "弹窗",
+            "option" => "选项",
+            _ => "控件",
+        };
+        let mut name = if node.name.is_empty() {
+            role.into()
+        } else {
+            format!("「{}」{role}", node.name)
+        };
+        if let Some(container) = node.ancestors.iter().rev().find_map(|s| {
+            s.strip_prefix("dialog ")
+                .or_else(|| s.strip_prefix("form "))
+        }) {
+            name = format!("「{container}」中的{name}");
+        }
+        for state in &node.states {
+            name.push_str(match state.as_str() {
+                "checked" => "（已勾选）",
+                "disabled" => "（已禁用）",
+                "active" => "（当前焦点）",
+                "expanded" => "（已展开）",
+                _ => "",
+            });
+        }
+        name
+    };
+    if let Some(ctx) = target.page_context {
+        let controls: Vec<_> = ctx
+            .elements
+            .iter()
+            .filter(|e| e.found)
+            .map(describe)
+            .collect();
+        if !controls.is_empty() {
+            return controls.join(if target.name == "browser_drag" {
+                " → "
+            } else {
+                "、"
+            });
+        }
+        if matches!(target.name, "browser_press_key" | "browser_handle_dialog")
+            && let Some(active) = &ctx.active
+        {
+            return describe(active);
+        }
+        if !ctx.elements.is_empty() {
+            return "未核实的页面控件".into();
+        }
+    }
+    match target.name {
+        "browser_evaluate" => "当前页面及其可访问的数据".into(),
+        "browser_file_upload" | "browser_drop" => "本地文件和网页接收区域".into(),
+        "browser_handle_dialog" => "当前弹窗".into(),
+        "browser_fill_form" => format!(
+            "表单中的 {} 个字段",
+            target.arguments["fields"].as_array().map_or(0, Vec::len)
+        ),
+        "browser_drag" => "待拖动的控件和放置位置".into(),
+        "browser_tabs" => "浏览器标签页".into(),
+        _ => target.arguments["element"]
+            .as_str()
+            .map(|s| {
+                format!(
+                    "{}（助手描述，未经核实）",
+                    crate::policy::owner_context::browser_text(s)
+                )
+            })
+            .unwrap_or_else(|| "当前页面".into()),
+    }
+}
+
+fn browser_action(target: &Target<'_>) -> (String, String) {
+    let args = target.arguments;
+    let (purpose, effect) = match target.name {
+        "browser_click" => ("点击页面控件", "可能提交表单、修改网站数据或打开新页面"),
+        "browser_type" if args["submit"] == true => ("填写并提交内容", "输入内容将提交给网站"),
+        "browser_type" => ("填写输入框", "页面可读取所填内容，部分网站会自动保存"),
+        "browser_fill_form" => ("填写表单", "多个字段将被改写，网站可能自动保存"),
+        "browser_select_option" => ("更改选项", "可能立即改变设置或触发后续操作"),
+        "browser_hover" => ("将指针移到控件上", "可能展开菜单或显示更多信息"),
+        "browser_drag" => ("拖动并放置控件", "可能移动项目或改变排列顺序"),
+        "browser_press_key" => match args["key"].as_str() {
+            Some("Enter") => ("按下回车键", "可能提交表单或确认当前操作"),
+            Some("Escape") => ("按下退出键", "可能关闭弹窗并丢弃未保存的内容"),
+            _ => ("向当前焦点发送按键", "可能输入内容或触发快捷操作"),
+        },
+        "browser_handle_dialog" if args["accept"] == true => {
+            ("确认弹窗", "可能立即执行弹窗中要求确认的操作")
+        }
+        "browser_handle_dialog" => ("取消弹窗", "将中止弹窗请求的操作"),
+        "browser_file_upload" | "browser_drop" => {
+            ("向网页上传本地文件", "网站将能读取这些文件的内容")
+        }
+        "browser_evaluate" => {
+            let script = args["function"].as_str().unwrap_or_default().to_lowercase();
+            let mut risks = Vec::new();
+            for (terms, risk) in [
+                (
+                    &["cookie", "token", "storage", "password", "credential"][..],
+                    "读取 Cookie 或登录凭据",
+                ),
+                (
+                    &[
+                        "fetch(",
+                        "xmlhttprequest",
+                        "websocket",
+                        "sendbeacon",
+                        "post",
+                        "put",
+                        "delete",
+                        "patch",
+                    ],
+                    "发起网络请求或写入网站数据",
+                ),
+                (&["submit", ".value", ".click("], "修改或提交表单"),
+                (
+                    &["eval(", "atob(", "fromcharcode", "new function"],
+                    "运行经过混淆的代码",
+                ),
+            ] {
+                if terms.iter().any(|term| script.contains(term)) {
+                    risks.push(risk);
+                }
+            }
+            if risks.is_empty() {
+                risks.push("读取页面数据或执行页面操作");
+            }
+            return (
+                "在当前页面执行脚本".into(),
+                format!("脚本可能{}", risks.join("、")),
+            );
+        }
+        "browser_tabs" if args["action"] == "close" => ("关闭标签页", "未保存的页面内容可能丢失"),
+        "browser_tabs" if args["action"] == "select" => ("切换标签页", "后续操作将作用于所选页面"),
+        "browser_tabs" | "browser_navigate" | "browser_navigate_back" => {
+            ("打开网页", "浏览器将访问目标页面")
+        }
+        "browser_snapshot" | "browser_take_screenshot" => {
+            ("读取页面内容", "页面中显示的信息将提供给助手")
+        }
+        _ => ("执行浏览器操作", "无法确定全部影响，可能改变页面或网站数据"),
+    };
+    (purpose.into(), effect.into())
 }
 
 fn target_url<'a>(target: &Target<'a>) -> Option<&'a str> {

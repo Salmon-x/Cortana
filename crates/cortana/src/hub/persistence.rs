@@ -426,6 +426,7 @@ impl Hub {
                 arrival_reply_epoch: conv.reply_seq.load(SeqCst),
                 surface,
                 command: false,
+                tab_holds: Default::default(),
                 internal_approval: None,
                 resume_mode: Some(ResumeMode::Queued),
                 interjected_emitted: AtomicBool::new(false),

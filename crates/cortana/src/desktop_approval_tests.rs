@@ -1030,6 +1030,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
         sites: true,
         can_remember: true,
         reason: None,
+        action_summary: None,
         target: Target {
             name: "inspect",
             title: None,
@@ -1037,6 +1038,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
             arguments: &args,
             site: Some("example.test"),
             page: Some("https://example.test/a"),
+            page_context: None,
             read_only: true,
             destructive: false,
             open_world: true,
@@ -1133,6 +1135,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
     ] {
         result
             .send(DeferredResult {
+                tab_hold: None,
                 approved,
                 owner_note: None,
                 output: "offline fixture".into(),
@@ -1158,6 +1161,7 @@ fn mcp_site_request(args: &Value) -> cortana_mcp::ApprovalRequest<'_> {
         sites: true,
         can_remember: true,
         reason: None,
+        action_summary: None,
         target: cortana_mcp::Target {
             name: "browser_click",
             title: None,
@@ -1165,6 +1169,7 @@ fn mcp_site_request(args: &Value) -> cortana_mcp::ApprovalRequest<'_> {
             arguments: args,
             site: Some("example.test:8443"),
             page: Some("https://example.test:8443/home"),
+            page_context: None,
             read_only: false,
             destructive: false,
             open_world: true,
@@ -1188,10 +1193,11 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       reply '"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"browser-fixture","version":"1"}}' ;;
     *'"method":"tools/list"'*)
-      reply '"result":{"tools":[{"name":"browser_navigate","inputSchema":{"type":"object"}},{"name":"browser_fill_form","inputSchema":{"type":"object"}},{"name":"browser_click","inputSchema":{"type":"object"}},{"name":"browser_evaluate","inputSchema":{"type":"object"}}]}' ;;
+      reply '"result":{"tools":[{"name":"browser_snapshot","inputSchema":{"type":"object"}},{"name":"browser_navigate","inputSchema":{"type":"object"}},{"name":"browser_fill_form","inputSchema":{"type":"object"}},{"name":"browser_click","inputSchema":{"type":"object"}},{"name":"browser_evaluate","inputSchema":{"type":"object"}}]}' ;;
     *'"method":"tools/call"'*)
       case "$line" in
         *'"name":"browser_navigate"'*) output='### Open tabs\n- 0: (current) [Fixture](https://example.test/project/members)' ;;
+        *'"name":"browser_snapshot"'*) output='### Snapshot\n- form \"Project\" [ref=e1]:\n  - button \"Expand details\" [ref=e2]\n  - textbox \"Work email\" [ref=e3]\n  - combobox \"Role\" [ref=e4]\n  - button \"Save\" [ref=e5]\n  - button \"Make admin\" [ref=e6]' ;;
         *'"name":"browser_fill_form"'*) output='Filled form' ;;
         *'"element":"Save"'*) output='Granted viewer' ;;
         *'"element":"Make admin"'*) output='Granted admin' ;;
@@ -1221,8 +1227,8 @@ done
     };
     let request = "给同事 lin@example.test 开通项目只读权限。";
     let form = json!({"fields":[
-        {"name":"Work email","value":"lin@example.test"},
-        {"name":"Role","value":"Viewer"}
+        {"name":"Work email","target":"e3","value":"lin@example.test"},
+        {"name":"Role","target":"e4","value":"Viewer"}
     ]});
     let conversation = Script::new([
         Step::Calls(vec![action(
@@ -1235,7 +1241,7 @@ done
             vec![action(
                 "expand",
                 "browser_click",
-                json!({"element":"Expand details"}),
+                json!({"element":"Expand details","target":"e2"}),
             )],
         ),
         Step::Calls(vec![action(
@@ -1247,12 +1253,12 @@ done
         Step::Calls(vec![action(
             "save",
             "browser_click",
-            json!({"element":"Save"}),
+            json!({"element":"Save","target":"e5"}),
         )]),
         Step::Calls(vec![action(
             "escalate",
             "browser_click",
-            json!({"element":"Make admin"}),
+            json!({"element":"Make admin","target":"e6"}),
         )]),
         Step::Wait(resume_after_escalation.clone(), vec![]),
     ]);
@@ -1266,7 +1272,9 @@ done
     ]);
     let review = Script::new([
         Step::Reply(r#"{"decision":"allow","reason":"保存指定账号的只读权限"}"#),
-        Step::Reply(r#"{"decision":"ask","reason":"管理员权限超出了你要求的只读范围"}"#),
+        Step::Reply(
+            r#"{"decision":"ask","reason":"管理员权限超出了你要求的只读范围","element":"设为管理员按钮","purpose":"提升成员权限","consequence":"该成员将获得管理项目的权限"}"#,
+        ),
     ]);
     gui.server.outbox.0.set_browser_judge(AutoJudge::TwoStage {
         fast: fast.clone(),
@@ -1332,6 +1340,10 @@ done
             {"label":"允许","data":"allow"}, {"label":"拒绝","data":"deny"}
         ]])
     );
+    assert!(html.contains("操作目标：设为管理员按钮"));
+    assert!(html.contains("操作目的：提升成员权限"));
+    assert!(html.contains("预计后果：该成员将获得管理项目的权限"));
+    assert!(!html.contains("<pre>") && !html.contains("e6") && !html.contains("target"));
     let pending = gui
         .find(|frame| frame["event"] == "tool_finished" && frame["call_id"] == "escalate")
         .await;
@@ -1392,7 +1404,11 @@ done
         let fill = data["recent_actions"].as_array().unwrap().last().unwrap();
         assert_eq!(fill["arguments"]["arguments"], form);
         assert!(!payload.contains("Filled form"));
-        assert!(!payload.contains("Make admin"));
+        assert_eq!(
+            data["untrusted_page_context"]["elements"][0]["name"],
+            "Save"
+        );
+        assert!(!data["owner_messages"].to_string().contains("Make admin"));
     }
     assert!(!temp.0.join("mcp-approvals.json").exists());
     gui.close().await;
@@ -1463,6 +1479,11 @@ async fn desktop_mcp_topic_site_choices_are_scoped_to_the_originating_topic_or_t
         ])),
         step: 1,
     };
+    assert_eq!(
+        Owner::tab_thread(&*owners, &topic_run).as_deref(),
+        Some("desktop~t2")
+    );
+    assert_eq!(Owner::tab_thread(&*owners, &task_run), None);
     for run in [&topic_run, &task_run] {
         // Different arguments from the explicit ask keep this a distinct approval.
         let args = json!({"element":"open"});
@@ -1557,30 +1578,12 @@ async fn terminal_mcp_topic_site_choice_records_an_in_memory_grant() {
     gui.close().await;
 }
 
-#[tokio::test]
-async fn desktop_background_task_deferred_approval_cleans_up_tabs_on_follow_up_and_drop() {
-    #[derive(Clone, Copy, Debug)]
-    enum Scenario {
-        FollowUp,
-        DropBeforeDelivery,
-        AbortFollowUp,
-    }
-
-    for scenario in [
-        Scenario::FollowUp,
-        Scenario::DropBeforeDelivery,
-        Scenario::AbortFollowUp,
-    ] {
-        let temp = Temp::new();
-        add_background_task(&temp);
-        let server = temp.0.join("tabs-fixture.sh");
-        let calls_log = temp.0.join("calls.log");
-        let state_file = temp.0.join("tab-url.txt");
-        let release_file = temp.0.join("release-navigate");
-        if !matches!(scenario, Scenario::DropBeforeDelivery) {
-            fs::write(&release_file, "").unwrap();
-        }
-        fs::write(
+fn tabs_fixture(temp: &Temp) -> (std::path::PathBuf, std::path::PathBuf) {
+    let server = temp.0.join("tabs-fixture.sh");
+    let calls_log = temp.0.join("calls.log");
+    let state_file = temp.0.join("tab-url.txt");
+    let release_file = temp.0.join("release-navigate");
+    fs::write(
             &server,
             format!(
                 r####"
@@ -1635,7 +1638,7 @@ done
             ),
         )
         .unwrap();
-        fs::write(
+    fs::write(
             temp.0.join("config.toml"),
             format!(
                 "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n[mcp.servers.edge]\ncommand = {}\nargs = [{}]\nsites = true\n",
@@ -1644,6 +1647,29 @@ done
         )
         .unwrap();
 
+    (calls_log, release_file)
+}
+
+#[tokio::test]
+async fn desktop_background_task_deferred_approval_cleans_up_tabs_on_follow_up_and_drop() {
+    #[derive(Clone, Copy, Debug)]
+    enum Scenario {
+        FollowUp,
+        DropBeforeDelivery,
+        AbortFollowUp,
+    }
+
+    for scenario in [
+        Scenario::FollowUp,
+        Scenario::DropBeforeDelivery,
+        Scenario::AbortFollowUp,
+    ] {
+        let temp = Temp::new();
+        add_background_task(&temp);
+        let (calls_log, release_file) = tabs_fixture(&temp);
+        if !matches!(scenario, Scenario::DropBeforeDelivery) {
+            fs::write(&release_file, "").unwrap();
+        }
         let action = |id: &str, name: &str, args: Value| ToolCall {
             id: id.into(),
             ..call(
@@ -2298,4 +2324,88 @@ async fn claude_review_revoked_channel_discards_allow_and_rejects_subsequent_req
     assert_eq!(approve().await, decision);
     assert_eq!(fast.requests.lock().unwrap().len(), 1);
     gui.close().await;
+}
+
+#[tokio::test]
+async fn browser_receipts_arriving_on_the_final_step_keep_tabs_across_the_batch() {
+    let temp = Temp::new();
+    let (log, release) = tabs_fixture(&temp);
+    fs::write(release, "").unwrap();
+    let before_finish = Arc::new(Notify::new());
+    let follow_up = Arc::new(Notify::new());
+    let action = |id: &str, name: &str, arguments: Value| ToolCall {
+        id: id.into(),
+        ..call(
+            "mcp_call",
+            json!({"name":format!("edge__{name}"),"arguments":arguments}),
+        )
+    };
+    let script = Script::new([
+        Step::Calls(vec![action(
+            "open",
+            "browser_tabs",
+            json!({"action":"new"}),
+        )]),
+        Step::Calls(
+            ["144", "146", "147"]
+                .map(|id| {
+                    action(
+                        id,
+                        "browser_navigate",
+                        json!({"url":format!("https://example.test/task/{id}")}),
+                    )
+                })
+                .to_vec(),
+        ),
+        Step::Stream(before_finish.clone(), "正在等待确认"),
+        Step::Stream(follow_up.clone(), "继续完成"),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, script.clone(), false).await;
+    let app = gui.server.app.clone();
+    app.approvals
+        .batch_window(Duration::from_secs(10), Duration::from_secs(20));
+    gui.send("last-step", "检查页面").await;
+    let cards = [
+        gui.event("prompt").await,
+        gui.event("prompt").await,
+        gui.event("prompt").await,
+    ];
+    gui.find(|frame| frame["event"] == "text" && frame["delta"] == "正在等待确认")
+        .await;
+    for card in &cards[..2] {
+        answer(&mut gui, card, "session").await;
+    }
+    time::timeout(Duration::from_secs(3), async {
+        while app.approvals.queued_updates(DESKTOP_TAPE) != 2 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    before_finish.notify_one();
+    assert_eq!(gui.event("turn_finished").await["turn"], "last-step");
+    wait_for_buffer(&gui, 2).await;
+    assert!(!fs::read_to_string(&log).unwrap().contains("close:"));
+    answer(&mut gui, &cards[2], "session").await;
+    gui.find(|frame| frame["event"] == "text" && frame["delta"] == "继续完成")
+        .await;
+    assert!(!fs::read_to_string(&log).unwrap().contains("close:"));
+    assert_eq!(
+        update(&script.requests.lock().unwrap()[3].messages)
+            .matches("[Approval update: ")
+            .count(),
+        3
+    );
+    follow_up.notify_one();
+    gui.event("turn_finished").await;
+    time::timeout(Duration::from_secs(3), async {
+        while !fs::read_to_string(&log).unwrap().contains("close:1") {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gui.close().await;
+    let calls = fs::read_to_string(log).unwrap();
+    assert_eq!(calls.matches("close:").count(), 1, "{calls}");
 }

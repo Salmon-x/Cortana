@@ -467,6 +467,7 @@ pub(crate) struct Asked {
     pub(crate) sites: bool,
     pub(crate) can_remember: bool,
     pub(crate) reason: Option<String>,
+    pub(crate) context: Option<crate::BrowserPageContext>,
 }
 
 /// Site and page reported to the action reviewer.
@@ -593,6 +594,7 @@ impl Owner for FakeOwner {
             sites: request.sites,
             can_remember: request.can_remember,
             reason: request.reason.map(str::to_owned),
+            context: request.target.page_context.cloned(),
         });
         drop(self.gate.read().await);
         self.answers

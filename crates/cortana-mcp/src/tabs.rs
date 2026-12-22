@@ -52,7 +52,7 @@ impl Deref for TabOwner {
 struct TrackedTab {
     url: String,
     /// The normalized destination last requested for this URL, which may have redirected.
-    pub(crate) requested_url: Option<String>,
+    initial_requested_url: Option<String>,
     owner: Option<TabOwner>,
     list_blank: bool,
 }
@@ -60,7 +60,11 @@ struct TrackedTab {
 impl TrackedTab {
     fn set_url(&mut self, url: &str) {
         if self.url != url {
-            self.requested_url = None;
+            if sites::from_url(&self.url).is_none()
+                || sites::from_url(&self.url) != sites::from_url(url)
+            {
+                self.initial_requested_url = None;
+            }
             self.list_blank = false;
             self.url = url.to_owned();
         }
@@ -70,7 +74,7 @@ impl TrackedTab {
         target != BLANK
             && self.url != BLANK
             && (sites::normalize_url(&self.url).as_deref() == Some(target)
-                || self.requested_url.as_deref() == Some(target))
+                || self.initial_requested_url.as_deref() == Some(target))
     }
 
     fn available_startup_blank(&self, owner: Option<&TabOwner>) -> bool {
@@ -85,11 +89,35 @@ impl TrackedTab {
     }
 }
 
+const DETACH_TTL: Duration = Duration::from_secs(600);
+const MAX_DETACHED: usize = 16;
+
+#[derive(Clone)]
+struct DetachedTab {
+    url: String,
+    normalized_url: Option<String>,
+    site: Option<String>,
+    owner: TabOwner,
+    detached_at: time::Instant,
+}
+
+impl DetachedTab {
+    fn matches(&self, url: &str) -> bool {
+        self.url == url
+            || self.normalized_url.is_some()
+                && self.normalized_url == sites::normalize_argument_url(url)
+            || self.site.is_some() && self.site == sites::from_argument(url)
+    }
+}
+
 /// The last known tabs and active index of one site-enabled connection.
 #[derive(Clone, Default)]
 pub(crate) struct TabState {
     tabs: Option<Vec<TrackedTab>>,
     current_index: Option<usize>,
+    last_tab_by_owner: HashMap<String, usize>,
+    detached_tabs: Vec<DetachedTab>,
+    pub(crate) just_detached: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,7 +232,7 @@ fn section<'a>(blocks: &'a [ContentBlock], heading: &str) -> Option<Vec<&'a str>
             if inside {
                 found = Some(Vec::new());
             }
-        } else if inside {
+        } else if inside && (!matches!(heading, "Events" | "Error") || text.is_some()) {
             found.as_mut().unwrap().push(line);
         }
     }
@@ -354,12 +382,15 @@ fn reconcile(
                 || (same_slot && prev[a].url == BLANK)
                 || (active == Some((a, b)) && (same_slot || unique_gap))
         }) {
-            tabs[from_j + b].owner.clone_from(&prev[from_i + a].owner);
+            tabs[from_j + b] = prev[from_i + a].clone();
+            tabs[from_j + b].set_url(live[from_j + b].url);
             matched_live[from_j + b] = Some(from_i + a);
         }
         if i < prev.len() {
             tabs[j].owner.clone_from(&prev[i].owner);
-            tabs[j].requested_url.clone_from(&prev[i].requested_url);
+            tabs[j]
+                .initial_requested_url
+                .clone_from(&prev[i].initial_requested_url);
             tabs[j].list_blank = prev[i].url == BLANK && prev[i].list_blank;
             matched_live[j] = Some(i);
             (from_i, from_j) = (i + 1, j + 1);
@@ -370,8 +401,8 @@ fn reconcile(
             if matched_live[index].is_none() && prev[index].owner.is_some() {
                 tabs[index].owner.clone_from(&prev[index].owner);
                 tabs[index]
-                    .requested_url
-                    .clone_from(&prev[index].requested_url);
+                    .initial_requested_url
+                    .clone_from(&prev[index].initial_requested_url);
             }
         }
     }
@@ -444,7 +475,7 @@ fn tracked(url: &str, owner: Option<&str>) -> TrackedTab {
 fn tracked_with_owner(url: &str, owner: Option<TabOwner>) -> TrackedTab {
     TrackedTab {
         url: url.to_owned(),
-        requested_url: None,
+        initial_requested_url: None,
         owner,
         list_blank: false,
     }
@@ -490,9 +521,74 @@ impl TabState {
         requested_url: Option<&str>,
         previous_page: Option<String>,
     ) -> (Option<String>, bool) {
+        self.detached_tabs
+            .retain(|tab| tab.detached_at.elapsed() < DETACH_TTL);
+        self.just_detached = false;
+        let events = section(&result.content, "Events").unwrap_or_default();
+        let errors = section(&result.content, "Error").unwrap_or_default();
+        if events
+            .iter()
+            .chain(&errors)
+            .any(|line| line.contains("detached the debugger"))
+        {
+            self.just_detached = true;
+            let closed = events
+                .iter()
+                .find_map(|line| {
+                    line.split_once("Current tab was closed: ")
+                        .map(|(_, url)| url.trim())
+                })
+                .filter(|url| !url.is_empty());
+            // A failed new may detach the newly opened page while the old
+            // current index still belongs to an unrelated task.
+            let index = match call {
+                Call::New | Call::FailedNewProbe => None,
+                Call::Select(index) => index,
+                _ => self.current_index.or_else(|| {
+                    let url = closed.or(previous_page.as_deref())?;
+                    let mut matches = self
+                        .tabs
+                        .as_ref()?
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.url == url);
+                    let (i, _) = matches.next()?;
+                    matches.next().is_none().then_some(i)
+                }),
+            };
+            let current = index.and_then(|i| self.tabs.as_ref()?.get(i));
+            let url = closed
+                .or(requested_url)
+                .or_else(|| current.map(|tab| tab.url.as_str()))
+                .or(previous_page.as_deref());
+            if let (Some(url), Some(owner)) =
+                (url, current.and_then(|t| t.owner.as_ref()).or(owner))
+            {
+                if self.detached_tabs.len() == MAX_DETACHED {
+                    self.detached_tabs.remove(0);
+                }
+                self.detached_tabs.push(DetachedTab {
+                    url: url.into(),
+                    normalized_url: sites::normalize_url(url),
+                    site: sites::from_url(url),
+                    owner: owner.clone(),
+                    detached_at: time::Instant::now(),
+                });
+            }
+            // Retire the slot before reconciliation. A page that reappears is unowned.
+            if let Some(i) = index
+                && let Some(tabs) = &mut self.tabs
+                && i < tabs.len()
+            {
+                tabs.remove(i);
+                Self::shift_after_removal(&mut self.last_tab_by_owner, i);
+            }
+            self.current_index = None;
+        }
         let ok = result.is_error != Some(true);
         let requested_url = requested_url.filter(|_| ok);
         if !ok
+            && !self.just_detached
             && matches!(call, Call::Navigate)
             && let Some(owner) = owner
             && let Some([tab]) = self.tabs.as_deref_mut()
@@ -520,11 +616,33 @@ impl TabState {
         let switches = ok && call.switches_active(self.current_index);
         let uncertain_new =
             matches!(call, Call::FailedNewProbe) || !ok && matches!(call, Call::New);
-        if matches!(call, Call::CloseBrowser) && ok || no_tabs && page.is_none() {
+        if self.just_detached {
+            if let Some(live) = &live {
+                self.tabs = Some(reconcile(
+                    self.tabs.as_deref().unwrap_or_default(),
+                    live,
+                    None,
+                ));
+                self.current_index = live.iter().position(|tab| tab.current);
+            }
+        } else if matches!(call, Call::CloseBrowser) && ok || no_tabs && page.is_none() {
             self.tabs = Some(Vec::new());
             self.current_index = None;
         } else if let Some(live) = &live {
-            self.update(call, ok, live, owner, requested_url);
+            // A read-only observation cannot have opened a child tab. A new
+            // foreground slot may have been dragged in by the owner.
+            let creator = owner.filter(|_| {
+                !matches!(
+                    tool,
+                    "browser_snapshot"
+                        | "browser_take_screenshot"
+                        | "browser_console_messages"
+                        | "browser_network_requests"
+                        | "browser_find"
+                        | "browser_wait_for"
+                )
+            });
+            self.update(call, ok, live, creator, requested_url);
         } else if uncertain_new {
             // A failed new call can change the active index without reporting the tab.
             self.current_index = None;
@@ -541,7 +659,21 @@ impl TabState {
                 _ => {}
             }
         }
-        let page = if let Some(url) = page {
+        if ok
+            && matches!(call, Call::List)
+            && !self.just_detached
+            && let Some(live) = &live
+        {
+            self.detached_tabs.retain(|lost| {
+                !live
+                    .iter()
+                    .any(|tab| !tab.ambiguous_url && lost.matches(tab.url))
+            });
+        }
+        self.sync_last_tabs();
+        let page = if self.just_detached {
+            None
+        } else if let Some(url) = page {
             Some(url.to_owned())
         } else if let Some(tabs) = live.as_deref()
             && let Some(tab) = tabs.iter().find(|tab| tab.current)
@@ -552,6 +684,81 @@ impl TabState {
             previous_page.filter(|_| !no_tabs && !switches && !uncertain_new)
         };
         (page, live.is_some())
+    }
+
+    fn shift_after_removal(last_tabs: &mut HashMap<String, usize>, removed: usize) {
+        for last in last_tabs.values_mut() {
+            if *last > removed {
+                *last -= 1;
+            }
+        }
+    }
+
+    fn sync_last_tabs(&mut self) {
+        let tabs = self.tabs.as_deref().unwrap_or_default();
+        self.last_tab_by_owner
+            .retain(|tape, i| tabs.get(*i).and_then(|t| t.owner.as_deref()) == Some(tape.as_str()));
+        for (i, tab) in tabs.iter().enumerate() {
+            if let Some(owner) = &tab.owner {
+                let last = self
+                    .last_tab_by_owner
+                    .entry(owner.tape.clone())
+                    .or_insert(i);
+                if Some(i) == self.current_index {
+                    *last = i;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn switch_back(&self, caller: &TabOwner) -> Option<usize> {
+        let tabs = self.tabs.as_ref()?;
+        let current = tabs.get(self.current_index()?)?.owner.as_ref()?;
+        if owner_matches(Some(current), Some(caller)) {
+            return None;
+        }
+        self.last_tab_by_owner
+            .get(&caller.tape)
+            .copied()
+            .filter(|&i| {
+                tabs.get(i)
+                    .is_some_and(|t| t.owner.as_ref() == Some(caller))
+            })
+            .or_else(|| {
+                tabs.iter()
+                    .position(|tab| owner_matches(tab.owner.as_ref(), Some(caller)))
+            })
+    }
+
+    pub(crate) fn clear_detached(&mut self, tape: &str, thread: Option<&str>) {
+        self.detached_tabs.retain(|tab| {
+            tab.owner.tape != tape && (thread.is_none() || tab.owner.thread.as_deref() != thread)
+        });
+    }
+
+    pub(crate) fn blocked(&self, url: &str, owner: Option<&TabOwner>) -> bool {
+        self.detached_tabs.iter().any(|lost| {
+            lost.detached_at.elapsed() < DETACH_TTL
+                && owner_matches(Some(&lost.owner), owner)
+                && lost.matches(url)
+        })
+    }
+
+    pub(crate) fn same_site_tab(&self, url: &str, owner: Option<&TabOwner>) -> Option<usize> {
+        let site = sites::from_argument(url)?;
+        if self.blocked(url, owner) {
+            return None;
+        }
+        self.tabs
+            .as_ref()?
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| {
+                owner_matches(tab.owner.as_ref(), owner)
+                    && sites::from_url(&tab.url).as_ref() == Some(&site)
+            })
+            .min_by_key(|(i, _)| Some(*i) != self.current_index)
+            .map(|(i, _)| i)
     }
 
     fn observe_page(
@@ -574,6 +781,7 @@ impl TabState {
                             .filter(|&i| i < tabs.len())
                         {
                             tabs.remove(index);
+                            Self::shift_after_removal(&mut self.last_tab_by_owner, index);
                         }
                         self.current_index = None;
                     }
@@ -616,7 +824,7 @@ impl TabState {
                 .current_index
                 .and_then(|index| self.tabs.as_mut()?.get_mut(index))
         {
-            tab.requested_url = Some(requested_url.to_owned());
+            tab.initial_requested_url = Some(requested_url.to_owned());
         }
     }
 
@@ -646,7 +854,7 @@ impl TabState {
                 let new = others.remove(index);
                 let mut tabs = reconcile(prev, &others, None);
                 let mut tab = tracked_with_owner(new.url, owner.cloned());
-                tab.requested_url = requested_url.map(str::to_owned);
+                tab.initial_requested_url = requested_url.map(str::to_owned);
                 tabs.insert(index, tab);
                 tabs
             }
@@ -697,6 +905,7 @@ impl TabState {
             }
             Call::List | Call::Navigate if ok && live.len() == 1 => {
                 let opened = matches!(self.tabs.as_deref(), Some([]))
+                    && (matches!(call, Call::Navigate) || live[0].url == BLANK)
                     || match call {
                         Call::List => {
                             live[0].url == BLANK
@@ -727,7 +936,17 @@ impl TabState {
                 .or_else(|| (tabs.len() == 1).then_some(0))
                 .and_then(|index| tabs.get_mut(index))
         {
-            tab.requested_url = Some(requested_url.to_owned());
+            tab.initial_requested_url = Some(requested_url.to_owned());
+        }
+        // Inserting or removing a slot before another task's last-used page
+        // can leave its old index pointing at a different page of that same task.
+        for index in self.last_tab_by_owner.values_mut() {
+            if let Some(old) = prev.get(*index)
+                && tabs.get(*index) != Some(old)
+                && let Some(new) = tabs.iter().position(|tab| tab == old)
+            {
+                *index = new;
+            }
         }
         self.tabs = Some(tabs);
         self.current_index = current;
@@ -915,6 +1134,11 @@ impl TabState {
 
     /// Moves ownership of the source tape's tabs to its follow-up tape.
     pub(crate) fn transfer(&mut self, from: &str, to: &str) {
+        for lost in &mut self.detached_tabs {
+            if lost.owner.tape == from {
+                lost.owner.tape = to.into();
+            }
+        }
         for tab in self.tabs.iter_mut().flatten() {
             if owned_by(tab, Some(from))
                 && let Some(owner) = &mut tab.owner
@@ -922,6 +1146,7 @@ impl TabState {
                 owner.tape = to.to_owned();
             }
         }
+        self.sync_last_tabs();
     }
 
     /// Drops ownership after a failed cleanup, preserving the other tapes' tabs.
@@ -934,6 +1159,7 @@ impl TabState {
         {
             tab.owner = None;
         }
+        self.sync_last_tabs();
     }
 }
 
@@ -944,18 +1170,20 @@ fn owned_by(tab: &TrackedTab, target: Option<&str>) -> bool {
 }
 
 /// Run and approval lifetimes, checked together before a tape's tabs can be closed.
-#[derive(Default)]
-pub(crate) struct Runs(Mutex<RunState>);
+#[derive(Default, Clone)]
+pub(crate) struct Runs(Arc<Mutex<RunState>>);
 
 #[derive(Default)]
 struct RunState {
     active_runs: HashMap<String, String>,
-    pending_approvals: HashMap<String, usize>,
+    holds: HashMap<String, usize>,
+    next_hold_id: u64,
+    hold_tapes: HashMap<u64, String>,
 }
 
 impl RunState {
     fn idle(&self, tape: &str) -> bool {
-        !self.active_runs.contains_key(tape) && !self.pending_approvals.contains_key(tape)
+        !self.active_runs.contains_key(tape) && !self.holds.contains_key(tape)
     }
 }
 
@@ -979,59 +1207,132 @@ impl Runs {
         state.idle(tape)
     }
 
-    fn idle(&self, tape: &str) -> bool {
+    pub(crate) fn idle(&self, tape: &str) -> bool {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .idle(tape)
     }
 
-    /// Runs a synchronous ownership update only while the tape has no run or approval.
-    pub(crate) fn if_idle(&self, tape: &str, action: impl FnOnce()) {
+    pub(crate) fn has_live_work(&self) -> bool {
         let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.idle(tape) {
-            action();
+        !state.active_runs.is_empty() || !state.holds.is_empty()
+    }
+}
+
+/// Hold counts and tab ownership must change under the same lock so the
+/// idle reaper cannot observe an unprotected source during a handoff.
+pub(crate) fn transfer_tabs(inner: &Arc<Inner>, from: &str, to: &str, holds: &[TabHold]) {
+    let mut state = inner
+        .tab_runs
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for hold in holds {
+        // IDs are local to a gateway.
+        if hold.inner.as_ptr() == Arc::as_ptr(inner) {
+            state.transfer(hold.id, to);
+        }
+    }
+    if from != to && state.idle(from) {
+        for server in &inner.servers {
+            server.transfer_tabs(from, to);
         }
     }
 }
 
-/// Keeps a tape's owned tabs available while a deferred tool call is pending.
-pub(crate) struct PendingApproval {
-    inner: Arc<Inner>,
-    tape: String,
+/// Keeps browser tabs alive from a deferred approval through its continuation.
+/// Dropping the last hold releases the tape for cleanup.
+#[derive(Debug)]
+pub struct TabHold {
+    inner: std::sync::Weak<Inner>,
+    id: u64,
 }
 
-impl PendingApproval {
-    /// Records the pending approval before its task can start.
-    pub(crate) fn new(inner: Arc<Inner>, tape: &str) -> Self {
-        *inner
-            .tab_runs
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending_approvals
-            .entry(tape.into())
-            .or_default() += 1;
-        Self {
-            inner,
-            tape: tape.into(),
+impl PartialEq for TabHold {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.inner.ptr_eq(&other.inner)
+    }
+}
+
+impl Eq for TabHold {}
+
+impl RunState {
+    fn release(&mut self, tape: &str) {
+        if let Some(count) = self.holds.get_mut(tape) {
+            *count -= 1;
+            if *count == 0 {
+                self.holds.remove(tape);
+            }
+        }
+    }
+
+    fn transfer(&mut self, id: u64, to: &str) {
+        if let Some(tape) = self.hold_tapes.get_mut(&id)
+            && tape != to
+        {
+            let from = std::mem::replace(tape, to.into());
+            self.release(&from);
+            *self.holds.entry(to.into()).or_default() += 1;
         }
     }
 }
 
-impl Drop for PendingApproval {
-    fn drop(&mut self) {
-        let mut state = self
-            .inner
+impl TabHold {
+    pub(crate) fn new(inner: &Arc<Inner>, tape: &str) -> Self {
+        let mut state = inner
             .tab_runs
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = state.pending_approvals.get_mut(&self.tape) {
-            *count -= 1;
-            if *count == 0 {
-                state.pending_approvals.remove(&self.tape);
+        state.next_hold_id += 1;
+        let id = state.next_hold_id;
+        state.hold_tapes.insert(id, tape.into());
+        *state.holds.entry(tape.into()).or_default() += 1;
+        Self {
+            inner: Arc::downgrade(inner),
+            id,
+        }
+    }
+
+    /// Atomically moves this hold to the tape that will continue the work.
+    /// Use [`crate::Mcp::transfer_tabs_with_holds`] to transfer the tabs as well.
+    pub fn transfer(&self, to_tape: &str) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner
+                .tab_runs
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .transfer(self.id, to_tape);
+        }
+    }
+}
+
+impl Drop for TabHold {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let tape = {
+            let mut state = inner
+                .tab_runs
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(tape) = state.hold_tapes.remove(&self.id) else {
+                return;
+            };
+            state.release(&tape);
+            if !state.idle(&tape) {
+                return;
             }
+            tape
+        };
+        // Also cover a dropped receipt, aborted delivery or cancelled task. Cleanup
+        // rechecks idleness and ownership under the server's serial lock.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { cleanup_tape(&inner, &tape).await });
         }
     }
 }
@@ -1116,20 +1417,55 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
 
     let close_tabs = async {
         let before = conn.tabs();
+        if matches!(mode, Cleanup::Idle)
+            && !before.tabs.iter().flatten().any(|tab| {
+                tab.owner
+                    .as_ref()
+                    .is_some_and(|owner| inner.tab_runs.idle(&owner.tape))
+            })
+        {
+            return Ok(());
+        }
         cleanup_call(&conn, Call::List, json!({"action": "list"})).await?;
         let mut state = conn.tabs();
         let live = state
             .tabs
             .clone()
             .ok_or("browser list did not report tabs")?;
+        if state.just_detached {
+            return Ok(());
+        }
         let spawned = spawned_blank(before.tabs.as_deref().unwrap_or_default(), &live, target);
+        if spawned
+            && !matches!(mode, Cleanup::Shutdown)
+            && before
+                .tabs
+                .iter()
+                .flatten()
+                .filter_map(|t| t.owner.as_ref())
+                .any(|owner| !inner.tab_runs.idle(&owner.tape))
+        {
+            return Ok(());
+        }
         let mut remaining = live.len();
         for (i, tab) in live.iter().enumerate().rev() {
+            if matches!(mode, Cleanup::Idle)
+                && tab
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| !inner.tab_runs.idle(&o.tape))
+            {
+                continue;
+            }
+            if matches!(mode, Cleanup::Tape(tape) if !inner.tab_runs.idle(tape)) {
+                break;
+            }
             if !spawned && !owned_by(tab, target) {
                 continue;
             }
             if !spawned
-                && !state
+                && !conn
+                    .tabs()
                     .tabs
                     .as_ref()
                     .and_then(|tabs| tabs.get(i))
@@ -1146,6 +1482,9 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
             .await?;
             remaining -= 1;
             state = conn.tabs();
+            if state.just_detached {
+                return Ok(());
+            }
             if !state
                 .tabs
                 .as_ref()
@@ -1160,6 +1499,7 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
         Ok(Ok(())) => {
             if !matches!(mode, Cleanup::Shutdown)
                 && server.uses_extension_window()
+                && !conn.just_detached()
                 && conn.tabs().is_known_empty()
             {
                 server.close_empty(&conn).await;
@@ -1169,7 +1509,9 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
         Ok(Err(error)) => error,
         Err(error) => error.into(),
     };
-    conn.forget_tabs(target);
+    if !matches!(mode, Cleanup::Idle) || !inner.tab_runs.has_live_work() {
+        conn.forget_tabs(target);
+    }
     tracing::warn!(server = %server.config.name, ?target, %error, "cannot clean up browser tabs");
 }
 
@@ -1186,6 +1528,9 @@ async fn cleanup_call(
         return Err("browser_tabs did not return a complete result".into());
     };
     let reported_tabs = conn.observe_tabs(BROWSER_TABS, call, &result, None, None, previous);
+    if conn.just_detached() {
+        return Ok(());
+    }
     if result.is_error == Some(true) {
         return Err("browser_tabs returned an error".into());
     }

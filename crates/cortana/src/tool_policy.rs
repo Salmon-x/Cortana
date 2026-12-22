@@ -216,6 +216,9 @@ fn guidance(
              owner's signed-in session. In the browser, use UI tools such as `browser_snapshot`, \
              `browser_click`, and `browser_type` to read and interact with the page. Do not use \
              `browser_evaluate` or other scripts for any step the UI can handle. \
+             After a failure or disconnect, list tabs first. If you see `Chrome may have detached the debugger` \
+             or `Current tab was closed`, the page and dialogs may still be open in Edge. Never loop on \
+             `browser_tabs` (action `new`). Check with `list` or tell the owner. \
              When unsure, check open tabs with `browser_tabs` (action \
              `list`). Select a tab already open at the same URL with `browser_tabs` (action `select`), \
              or navigate your existing tab with `browser_navigate`. Use `browser_tabs` (action `new`) \

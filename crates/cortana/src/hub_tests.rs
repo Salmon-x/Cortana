@@ -24,6 +24,7 @@ fn turn(hub: &Hub, name: &str, id: u64, caption: &str, text: &str) -> QueuedTurn
         arrival_reply_epoch: 0,
         surface: Surface::Terminal,
         command: false,
+        tab_holds: Default::default(),
         internal_approval: None,
         resume_mode: None,
         interjected_emitted: AtomicBool::new(false),

@@ -10924,6 +10924,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
             sites: true,
             can_remember: true,
             reason: None,
+            action_summary: None,
             target: McpTarget {
                 name: "browser_navigate",
                 title: None,
@@ -10931,6 +10932,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
                 arguments: &args,
                 site: Some("example.com"),
                 page: Some("https://example.com"),
+                page_context: None,
                 read_only: false,
                 destructive: true,
                 open_world: true,
@@ -10988,6 +10990,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
                     sites: true,
                     can_remember: true,
                     reason: None,
+                    action_summary: None,
                     target: McpTarget {
                         name: "browser_navigate",
                         title: None,
@@ -10995,6 +10998,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
                         arguments: &args,
                         site: Some("example.com"),
                         page: Some("https://example.com"),
+                        page_context: None,
                         read_only: false,
                         destructive: true,
                         open_world: true,

@@ -41,6 +41,7 @@ fn tool<'a>(name: &'a str, arguments: &'a Value) -> Target<'a> {
         arguments,
         site: None,
         page: None,
+        page_context: None,
         read_only: false,
         destructive: true,
         open_world: false,
