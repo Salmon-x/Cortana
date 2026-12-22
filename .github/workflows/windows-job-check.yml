@@ -1,0 +1,37 @@
+name: Verify Windows backend job assignment
+on:
+  push:
+    branches:
+      - verify/windows-job-41a616b
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 41a616befd48e1221bc03c1819fc7fcfc54d2ac9
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check revision and install locked dependencies
+        run: |
+          if ((git rev-parse HEAD) -ne '41a616befd48e1221bc03c1819fc7fcfc54d2ac9') { throw "Unexpected revision" }
+          npm ci --no-fund --no-audit
+      - name: Check types
+        run: npm run typecheck
+      - name: Build the native addon and run the desktop tests
+        run: npm test
+      - name: Repeat the Windows job tests on native child processes
+        run: |
+          1..10 | ForEach-Object {
+            node node_modules/vitest/vitest.mjs run tests/win-job.test.ts --no-color
+            if ($LASTEXITCODE) { throw "Job assignment regression in round $_" }
+          }
+
