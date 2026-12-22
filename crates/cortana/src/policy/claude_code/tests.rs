@@ -1068,6 +1068,16 @@ async fn denials_follow_only_overlapping_paths_or_the_same_broad_capability() {
     f.review.push(DENY);
     assert!(matches!(f.screen(&web).await, ClaudeDecision::Deny(_)));
     f.open_sqlite_topic();
+    f.origin
+        .append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                content: "现在可以继续了".into(),
+                ..Default::default()
+            })),
+            Value::Null,
+        )
+        .await
+        .unwrap();
     f.origin.handoff("compact", json!({"v":2})).await.unwrap();
     for retry in [
         p.clone(),
@@ -1631,4 +1641,225 @@ async fn plan_feedback() {
         assert_eq!(f.screen(request).await, ClaudeDecision::Deny(expected));
     }
     assert_eq!(f.fast.count(), 1);
+}
+
+#[tokio::test]
+async fn short_confirmation_uses_only_the_source_conversations_prior_visible_replies() {
+    let f = Fixture::new(true);
+    user(&f.origin, OWNER, Value::Null).await;
+    f.origin
+        .append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                content: "选 1 还是 2？".into(),
+                provider_data: Some(json!({"reasoning_content":"EXCLUDE"})),
+                ..Default::default()
+            })),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    user(
+        &f.origin,
+        "2",
+        json!({"reply_to":{"from_bot":true,"text":"第二项"}}),
+    )
+    .await;
+    creation(&f.origin, json!({"prompt":"EXCLUDE"}), 7, false).await;
+    let read_context = || Context::read(&f.ctx, &f.origin, Some(&f.owners.claude_denials), None);
+    let before = read_context().await.unwrap();
+    for tape in [&f.origin, &f.ctx.run.tape] {
+        tape.append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                content: "EXCLUDE_SAME_TURN".into(),
+                ..Default::default()
+            })),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(before == read_context().await.unwrap());
+    f.fast.push("review");
+    f.review.push(ALLOW);
+    assert_eq!(f.screen(&read()).await, ClaudeDecision::Allow);
+    let data = f.fast.payload(0);
+    assert_eq!(data, f.review.payload(0));
+    assert_eq!(data["owner_messages"], json!([OWNER, "2"]));
+    assert_eq!(data["recent_assistant_context"], json!(["选 1 还是 2？"]));
+    assert_eq!(data["owner_reply_quotes"], json!(["第二项"]));
+    assert!(!data.to_string().contains("EXCLUDE"));
+}
+
+async fn batch(tape: &Tape, calls: Vec<ToolCall>) {
+    tape.append(
+        EntryKind::Message(Message::Assistant(AssistantMessage {
+            content: "EXCLUDE_NARRATION".into(),
+            tool_calls: calls,
+            provider_data: Some(json!({"reasoning":"EXCLUDE_REASONING"})),
+        })),
+        json!({"run_id":"turn"}),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn background_review_links_initial_and_followup_prompts_to_the_right_session() {
+    for key in ["session_id", "session"] {
+        let mut f = Fixture::new(true);
+        user(&f.origin, "EXCLUDE_OLD_GOAL", Value::Null).await;
+        user(&f.origin, "[MCP prompt] reset", Value::Null).await;
+        user(&f.origin, "修复测试", Value::Null).await;
+        f.origin
+            .append(
+                EntryKind::Message(Message::Assistant(AssistantMessage {
+                    content: "只跑本地测试？".into(),
+                    ..Default::default()
+                })),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        user(&f.origin, "好，不发布", Value::Null).await;
+        batch(
+            &f.origin,
+            vec![call("shell", json!({"command":"cargo check"}))],
+        )
+        .await;
+        creation(&f.origin, json!({"prompt":"EXCLUDE_TASK"}), 7, false).await;
+        let tape = &f.ctx.run.tape;
+        batch(
+            tape,
+            vec![call(
+                "claude_code",
+                json!({"prompt":"EXCLUDE_PRIOR","session":"fake"}),
+            )],
+        )
+        .await;
+        user(tape, "[MCP prompt] reset", Value::Null).await;
+        for (session, prompt) in [
+            ("other", "EXCLUDE_WRONG"),
+            ("fake", "初始规格 token=EXCLUDE_SECRET"),
+        ] {
+            batch(tape, vec![call("claude_code", json!({"prompt":prompt}))]).await;
+            tape.append(
+                EntryKind::Message(Message::Tool(ToolResult {
+                    name: "claude_code".into(),
+                    call_id: "claude_code".into(),
+                    is_error: false,
+                    images: vec![],
+                    content: json!({(key):session,"result":"EXCLUDE_OUTPUT"}).to_string(),
+                })),
+                json!({"run_id":"turn"}),
+            )
+            .await
+            .unwrap();
+        }
+        batch(
+            tape,
+            vec![call(
+                "shell",
+                json!({"command":"cargo test password=EXCLUDE_SECRET"}),
+            )],
+        )
+        .await;
+        batch(
+            tape,
+            vec![call(
+                "claude_code",
+                json!({"session":"fake","prompt":"修\u{200b}一下测试"}),
+            )],
+        )
+        .await;
+        tape.handoff("compact", json!({"v":2,"pinned":{"goal":"EXCLUDE_PINNED"}}))
+            .await
+            .unwrap();
+        batch(
+            tape,
+            vec![call(
+                "claude_code",
+                json!({"session":"other","prompt":"EXCLUDE_OTHER"}),
+            )],
+        )
+        .await;
+        batch(
+            tape,
+            vec![call(
+                "claude_code",
+                json!({"session":"fake","prompt":"检查结果"}),
+            )],
+        )
+        .await;
+        f.ctx.call = call("claude_code", json!({"session":"fake","prompt":"继续收尾"}));
+        batch(
+            tape,
+            vec![
+                f.ctx.call.clone(),
+                call("shell", json!({"command":"EXCLUDE_LATER"})),
+            ],
+        )
+        .await;
+        batch(
+            tape,
+            vec![call("file_read", json!({"path":"EXCLUDE_AFTER"}))],
+        )
+        .await;
+        f.fast.push("review");
+        f.review.push(ALLOW);
+        assert_eq!(f.screen(&read()).await, ClaudeDecision::Allow);
+        let data = f.fast.payload(0);
+        assert_eq!(data, f.review.payload(0));
+        assert_eq!(
+            data["prior_claude_prompts"],
+            json!(["初始规格 token=[REDACTED]", "修一下测试", "检查结果"])
+        );
+        assert_eq!(data["claude_prompt_excerpt"], "继续收尾");
+        assert_eq!(
+            data["origin_recent_actions"][0]["arguments"]["command"],
+            "cargo check"
+        );
+        assert_eq!(
+            data["recent_actions"][2]["arguments"]["command"],
+            "cargo test password=[REDACTED]"
+        );
+        assert_eq!(
+            data["dialogue_turns"][1],
+            json!({"role":"cortana_context","text":"只跑本地测试？"})
+        );
+        assert!(!data.to_string().contains("EXCLUDE"), "{data}");
+    }
+}
+
+#[tokio::test]
+async fn sessionless_turn_sees_bounded_initial_and_latest_task_prompts() {
+    for size in [1, 2500] {
+        let mut f = Fixture::task().await;
+        let tape = &f.ctx.run.tape;
+        batch(
+            tape,
+            vec![call("claude_code", json!({"prompt":"EXCLUDE_OLD_TASK"}))],
+        )
+        .await;
+        tape.handoff("task", Value::Null).await.unwrap();
+        for i in 0..9 {
+            batch(tape,vec![call("claude_code",json!({"session":format!("code-{i}"),"prompt":format!("{i} {} end-{i}","字".repeat(size))}))]).await;
+        }
+        f.ctx.call.id = "now".into();
+        batch(tape, vec![f.ctx.call.clone()]).await;
+        let context = Context::read(&f.ctx, &f.origin, None, None).await.unwrap();
+        let data = json!(context);
+        let prompts = data["prior_claude_prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), if size == 1 { 6 } else { 4 });
+        assert!(prompts[0].as_str().unwrap().starts_with("0 "));
+        assert!(prompts[0].as_str().unwrap().ends_with("end-0"));
+        assert!(prompts.last().unwrap().as_str().unwrap().ends_with("end-8"));
+        assert!(
+            prompts
+                .iter()
+                .map(|text| text.as_str().unwrap().chars().count())
+                .sum::<usize>()
+                <= 8192
+        );
+        assert!(!data.to_string().contains("EXCLUDE"));
+    }
 }

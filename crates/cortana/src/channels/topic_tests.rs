@@ -820,7 +820,7 @@ async fn telegram_reply_context_is_preserved_when_clarification_resumes_the_orig
         {
             let requests = model.requests.lock().unwrap();
             let input = latest_user(requests.last().unwrap());
-            assert_eq!(incoming_body(input), "How far along?\n\n1");
+            assert_eq!(incoming_body(input), "How far along?");
             assert!(!input.contains("clarification question itself"));
             assert_eq!(input.contains("[telegram_msg_id: 901]"), original_quote);
             assert_eq!(input.contains("> quoted original status"), original_quote);
@@ -835,7 +835,7 @@ async fn telegram_reply_context_is_preserved_when_clarification_resumes_the_orig
         assert_eq!(restored.meta["reply_to"].is_object(), original_quote);
         assert_eq!(
             restored.kind,
-            EntryKind::Message(Message::User("How far along?\n\n1".into()))
+            EntryKind::Message(Message::User("How far along?".into()))
         );
     }
     bot.close().await;

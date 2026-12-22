@@ -298,10 +298,13 @@ impl ShellPolicy {
         }
     }
 
+    /// Apply deterministic rules before forwarding owner and task sources for a blind review.
     pub(crate) async fn authorize(
         &self,
         ctx: &ToolContext,
         request: &cortana_shell::ApprovalRequest<'_>,
+        task_origin: Option<&cortana_core::Tape>,
+        owners: &crate::claude_prompts::Owners,
         topic: impl FnOnce(&CommandLine<'_>) -> bool,
     ) -> (Verdict, Option<&'static str>) {
         if self.mode == ApprovalMode::Allow {
@@ -338,7 +341,15 @@ impl ShellPolicy {
         if redlines == Ok(true) && line.routine(&self.local.paths, cwd, self.rg_configured) {
             return (Verdict::Allow("auto"), Some("routine"));
         }
-        let (auto, escalation) = judge::decide(judge, ctx, &cwd.to_string_lossy(), command).await;
+        let (auto, escalation) = judge::decide(
+            judge,
+            ctx,
+            &cwd.to_string_lossy(),
+            command,
+            task_origin,
+            owners,
+        )
+        .await;
         let verdict = match escalation {
             Some(judge::Escalation::Judge { reason }) => Verdict::Ask {
                 reason: reason.unwrap_or_else(|| "判断模型认为需要你确认".into()),

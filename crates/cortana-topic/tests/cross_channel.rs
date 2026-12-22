@@ -772,7 +772,7 @@ async fn multi_candidate_ambiguity_and_clarification_persistence_work_for_openai
     // Reconstruct after restart.
     let restarted = topics_with(
         store,
-        Script::new([Ok("2"), Ok("neither"), Ok("unrelated")]),
+        Script::new([Ok("2"), Ok("unrelated")]),
         JudgeKind::OpenAi,
     );
     assert_eq!(
@@ -793,6 +793,58 @@ async fn multi_candidate_ambiguity_and_clarification_persistence_work_for_openai
             .await
             .unwrap(),
         ClarificationResolution::Topic(t1.topic_id)
+    );
+    for (reply, extra) in [
+        ("新开。", ""),
+        ("新开一个", ""),
+        ("都不是，新开一个。", ""),
+        ("NEW TOPIC!", ""),
+        ("none of them.", ""),
+        ("新开，顺便查一下日志", "顺便查一下日志"),
+        ("新开。顺便查下 Y", "顺便查下 Y"),
+    ] {
+        assert_eq!(
+            restarted
+                .resolve_clarification("owner", &pending, reply, false)
+                .await
+                .unwrap(),
+            ClarificationResolution::Neither
+        );
+        let expected = if extra.is_empty() {
+            pending.original_text.clone()
+        } else {
+            format!("{}\n\n{extra}", pending.original_text)
+        };
+        assert_eq!(pending.resolved_text(reply), expected);
+    }
+    for (reply, extra) in [
+        ("2", ""),
+        ("2。", ""),
+        ("第二个", ""),
+        ("2，先别改配置", "先别改配置"),
+        ("第二个：只看测试", "只看测试"),
+    ] {
+        assert_eq!(
+            restarted
+                .resolve_clarification("owner", &pending, reply, false)
+                .await
+                .unwrap(),
+            ClarificationResolution::Topic(t2.topic_id)
+        );
+        let expected = if extra.is_empty() {
+            pending.original_text.clone()
+        } else {
+            format!("{}\n\n{extra}", pending.original_text)
+        };
+        assert_eq!(pending.resolved_text(reply), expected);
+    }
+    assert_eq!(
+        pending.resolved_text("新开发票"),
+        format!("{}\n\n新开发票", pending.original_text)
+    );
+    assert_eq!(
+        pending.resolved_text("2.0 版本"),
+        format!("{}\n\n2.0 版本", pending.original_text)
     );
     // Semantic selection via judge.
     assert_eq!(

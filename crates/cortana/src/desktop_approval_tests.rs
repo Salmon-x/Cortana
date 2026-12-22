@@ -2409,3 +2409,184 @@ async fn browser_receipts_arriving_on_the_final_step_keep_tabs_across_the_batch(
     let calls = fs::read_to_string(log).unwrap();
     assert_eq!(calls.matches("close:").count(), 1, "{calls}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_and_browser_review_share_verified_task_history_and_private_standing_grants() {
+    use cortana_mcp::{Owner, SiteActionReview, Target};
+    use cortana_shell::{ApprovalRequest, Approver, Authorization};
+
+    let temp = Temp::new();
+    let (gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let app = &gui.server.app;
+    fs::write(temp.0.join("memory/MEMORY.md"), format!(
+        "仅限离\u{200b}线维护 token=EXCLUDE_VALUE\n[EXCLUDE_EXTERNAL](/memories/knowledge/external.md)\n{}", "测".repeat(9000)
+    )).unwrap();
+    let owners = &gui.server.outbox.0;
+    let fast = Script::new((0..6).map(|_| Step::Reply("ask")));
+    let review =
+        Script::new((0..6).map(|_| Step::Reply(r#"{"decision":"allow","reason":"本地检查"}"#)));
+    let judge = AutoJudge::TwoStage {
+        fast: fast.clone(),
+        review: review.clone(),
+    };
+    owners.set_browser_judge(judge.clone());
+    let authorizer = crate::shell_prompts::ShellAuthorizer {
+        owners: owners.clone(),
+        policy: ShellPolicy {
+            local: crate::test_support::local_policy(&temp.0),
+            mode: ApprovalMode::Auto,
+            rules: Default::default(),
+            judge: Some(judge),
+            rg_configured: false,
+        },
+    };
+    let request = ApprovalRequest {
+        command: "python3 -c 'print(1)'",
+        cwd: &temp.0,
+        timeout: Duration::from_secs(10),
+    };
+    let target = Target {
+        name: "browser_navigate",
+        title: None,
+        description: "",
+        site: Some("example.test"),
+        page: None,
+        page_context: None,
+        arguments: &Value::Null,
+        read_only: false,
+        destructive: false,
+        open_world: true,
+        resource: None,
+    };
+    let source = app.agent.tape("desktop");
+    for (run_id, text) in [("first", "检查项目"), ("create", "只读")] {
+        source
+            .append(
+                EntryKind::Message(Message::User(text.into())),
+                json!({"run_id":run_id}),
+            )
+            .await
+            .unwrap();
+    }
+    let create = call("task_create", json!({"prompt":"EXCLUDE_GENERATED"}));
+    source
+        .append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                tool_calls: vec![create.clone()],
+                ..Default::default()
+            })),
+            json!({"run_id":"create"}),
+        )
+        .await
+        .unwrap();
+    source
+        .append(
+            EntryKind::Message(Message::Tool(cortana_core::ToolResult {
+                call_id: create.id,
+                name: create.name,
+                content: json!({"id":42}).to_string(),
+                is_error: false,
+                images: vec![],
+            })),
+            json!({"run_id":"create"}),
+        )
+        .await
+        .unwrap();
+    source
+        .handoff("compact", json!({"v":2,"coverage":{"tail_from_id":null}}))
+        .await
+        .unwrap();
+    source
+        .append(
+            EntryKind::Message(Message::User("先别修改".into())),
+            json!({"run_id":"later"}),
+        )
+        .await
+        .unwrap();
+
+    let mut ctx = ToolContext {
+        run: RunContext {
+            tape: app.agent.tape("task-42"),
+            run_id: "task".into(),
+            step: 1,
+            state: Arc::new(serde_json::Map::from_iter([
+                (cortana_live::ORIGIN.into(), json!("desktop")),
+                (cortana_live::THREAD.into(), json!("desktop")),
+                (cortana_live::TASK_ID.into(), json!(42)),
+            ])),
+        },
+        call: call("shell", json!({})),
+    };
+    ctx.run
+        .tape
+        .append(
+            EntryKind::Message(Message::User("EXCLUDE_RECEIPT".into())),
+            json!({"source":"approval","owner_note":"停止写入"}),
+        )
+        .await
+        .unwrap();
+    for space in ["desktop", "owner", "isolated"] {
+        Arc::make_mut(&mut ctx.run.state).insert(crate::app::SPACE_STATE_KEY.into(), json!(space));
+        assert!(matches!(
+            authorizer.authorize(&ctx, &request).await,
+            Authorization::Allow { .. }
+        ));
+        assert_eq!(
+            owners.review_site_action(&ctx, "browser", &target).await,
+            SiteActionReview::Allow
+        );
+    }
+    {
+        let fast = fast.requests.lock().unwrap();
+        let review = review.requests.lock().unwrap();
+        assert_eq!((fast.len(), review.len()), (6, 6));
+        for (i, (initial, reviewed)) in fast.iter().zip(review.iter()).enumerate() {
+            assert_eq!(initial.messages, reviewed.messages[..1]);
+            let data = claude_payload(initial);
+            assert_eq!(data["owner_messages"], json!(["检查项目", "只读"]));
+            assert_eq!(
+                data["later_owner_messages"],
+                json!(["先别修改", "停止写入"])
+            );
+            if i < 4 {
+                let memory = data["standing_authorizations"].as_str().unwrap();
+                assert!(memory.contains("仅限离线维护") && memory.contains("[REDACTED]"));
+                assert!(memory.chars().count() <= 8192);
+            } else {
+                assert!(data.get("standing_authorizations").is_none());
+            }
+        }
+    }
+
+    ctx.run.tape = source;
+    ctx.run.state = Arc::default();
+    let lark = Script::new([Step::Reply("ask")]);
+    let target = crate::policy::LarkReplyTarget {
+        chat_name: "测试组",
+        chat_id: "group",
+        chat_mode: "group",
+        sender_name: "测试账号",
+        sender_id: "sender",
+        message_id: "message",
+        prepend_identity: false,
+        reply_text: "收到",
+    };
+    let _ = crate::policy::review_lark_reply(&AutoJudge::Single(lark.clone()), &ctx, &target).await;
+    let data = claude_payload(&lark.requests.lock().unwrap()[0]);
+    assert!(data.get("standing_authorizations").is_none());
+    assert!(!data.to_string().contains("仅限离线维护"));
+    ctx.run.state = Arc::new(serde_json::Map::from_iter([
+        (
+            cortana_live::ORIGIN.into(),
+            json!(crate::owner_scope::BLOCKED_OWNER_DESTINATION),
+        ),
+        (crate::app::SPACE_STATE_KEY.into(), json!("owner")),
+    ]));
+    assert!(
+        crate::policy::owner_context::standing_authorizations(owners, &ctx.run)
+            .await
+            .is_none()
+    );
+    gui.close().await;
+}

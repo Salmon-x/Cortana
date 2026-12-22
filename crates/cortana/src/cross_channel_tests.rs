@@ -4586,11 +4586,21 @@ async fn dormant_memory_bridging_is_per_entry_ignores_common_words_and_preserves
         "common words must NOT bridge unrelated dormant topics into revive_judge: {revive_calls_common:?}"
     );
 
-    // 2. Genuine query matching the deep entry AFTER 1500 chars ("continue Project Aurora rollout")
-    //    MUST pass ONLY ZEPHYR_MIGRATION_999 (NOT KUBERNETES_BILLING!), MUST include the deep
-    //    memory entry in the revive prompt, and MUST revive topic #2!
+    // The alias alone has zero direct overlap, despite matching the deep memory entry.
+    let before_alias = judge.requests().len();
+    h.desktop_send("alias_only", "continue Project Aurora rollout")
+        .await;
+    h.find(|f| f["event"] == "turn_finished" && f["turn"] == "alias_only")
+        .await;
+    assert!(
+        !judge.requests()[before_alias..]
+            .iter()
+            .any(|r| r.system.contains("OLD, DORMANT"))
+    );
+
+    // A weak direct match on Zephyr plus that same memory entry identifies topic #2.
     let reqs_before_aurora = judge.requests().len();
-    h.desktop_send("aurora_q", "continue Project Aurora rollout")
+    h.desktop_send("aurora_q", "continue Project Aurora rollout for zephyr")
         .await;
     h.find(|f| f["event"] == "turn_finished" && f["turn"] == "aurora_q")
         .await;
@@ -6023,10 +6033,21 @@ async fn memory_section_heading_bridges_dormant_topic_without_generic_heading_fa
         .await
         .unwrap();
 
-    // 1. Query naming ONLY the Markdown heading ("Project Zephyr 进度怎么样") MUST bridge through
-    //    `[MEMORY.md / Project Zephyr]` -> body (`pg-east-04`, `wal_level=logical`) -> revive Topic #1!
+    // A heading alone cannot revive a topic, even with an exact match to its memory entry.
+    let before_alias = judge.requests().len();
+    h.desktop_send("heading_only", "Project Zephyr 进度怎么样")
+        .await;
+    h.find(|f| f["event"] == "turn_finished" && f["turn"] == "heading_only")
+        .await;
+    assert!(
+        !judge.requests()[before_alias..]
+            .iter()
+            .any(|r| r.system.contains("OLD, DORMANT"))
+    );
+
+    // The additional direct bigram 复制 lets the heading bridge identify topic #1.
     let before_zephyr = judge.requests().len();
-    h.desktop_send("zephyr_q", "Project Zephyr 进度怎么样")
+    h.desktop_send("zephyr_q", "Project Zephyr 复制进度怎么样")
         .await;
     h.find(|f| f["event"] == "turn_finished" && f["turn"] == "zephyr_q")
         .await;
@@ -9609,7 +9630,7 @@ async fn r4_blocker2_clarification_race_cancel_and_demotion_never_resurrect_orig
         .expect("pending clarification for Neither race")
         .id;
     let req2 = h
-        .desktop_send_fire("d_pick_neither", "都不是，新开一个")
+        .desktop_send_fire("d_pick_neither", "这件事和上面两件都无关")
         .await;
     time::timeout(TIMEOUT, resolve_entered.notified())
         .await

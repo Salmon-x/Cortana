@@ -1371,9 +1371,15 @@ impl Hub {
             return Ok(ClarificationAction::Handled);
         }
 
-        let resolve_fut =
-            app.topics
-                .resolve_clarification(&scope.space, pending, text, quoted_clarification);
+        let topics = app.topics.list(&scope.space, true).await?;
+        let work = build_topic_work(app, space_state, &topics);
+        let resolve_fut = app.topics.try_resolve_clarification_with_activity(
+            Some(&scope.space),
+            pending,
+            caption,
+            quoted_clarification,
+            &work,
+        );
         let resolution = if scope.channel.starts_with("telegram:") {
             tokio::select! {
                 biased;
@@ -1396,23 +1402,10 @@ impl Hub {
                 .iter()
                 .filter_map(|value| serde_json::from_value::<Attachment>(value.clone()).ok())
                 .collect();
-            let orig_body = attachments::model_text(&pending.original_text, &orig_attachments);
-            let combined_text = if orig_body.trim().is_empty() {
-                text.to_owned()
-            } else if text.trim().is_empty() {
-                orig_body
-            } else {
-                format!("{orig_body}\n\n{text}")
-            };
-            let combined_caption = if pending.original_text.trim().is_empty() {
-                caption.to_owned()
-            } else if caption.trim().is_empty() {
-                pending.original_text.clone()
-            } else {
-                format!("{}\n\n{}", pending.original_text, caption)
-            };
+            let combined_caption = pending.resolved_text(caption);
             let mut merged = orig_attachments.clone();
             merged.extend(attachments.iter().cloned());
+            let combined_text = attachments::model_text(&combined_caption, &merged);
             (orig_attachments, combined_text, combined_caption, merged)
         };
         let display_attachments = (!orig_attachments.is_empty()).then(|| {
@@ -2655,7 +2648,7 @@ fn build_topic_work(
         if let Some(thread) = task.thread.as_deref()
             && let Some(&topic_id) = tape_to_topic.get(thread)
         {
-            let summary = format!("#{} {}", task.id, clip_line(&task.prompt, 80));
+            let summary = format!("#{} {}", task.id, task.prompt);
             work.entry(topic_id)
                 .or_default()
                 .background_tasks
@@ -2668,17 +2661,6 @@ fn build_topic_work(
         }
     }
     work
-}
-
-fn clip_line(text: &str, max_chars: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = line.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
-    }
 }
 
 fn format_clarification_prompt(candidates: &[ClarificationCandidate]) -> String {

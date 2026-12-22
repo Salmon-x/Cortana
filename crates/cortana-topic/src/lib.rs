@@ -25,7 +25,7 @@ use compactor::{DEFAULT_COMPACT_TIMEOUT, compact_before_run};
 use context::{complete, prefix, strip_interjection_frame};
 
 pub use compactor::Compactor;
-pub use context::{CompactContext, ContextWindow, context_window};
+pub use context::{CompactContext, ContextWindow, context_window, visible_replies};
 pub use topic::Topic;
 
 /// Run state key for the topic being answered.
@@ -321,7 +321,7 @@ pub struct TopicInfo {
     pub created_at: u64,
     /// Last topic activity, in Unix milliseconds.
     pub last_at: u64,
-    /// Whether the topic exceeds the dormancy threshold.
+    /// Whether owner inactivity exceeds the threshold. Live work overrides this during routing.
     pub dormant: bool,
     /// Most recent physical channel that interacted with this topic, if recorded.
     pub last_channel: Option<String>,
@@ -329,6 +329,16 @@ pub struct TopicInfo {
     pub last_owner_channel: Option<String>,
     /// Timestamp (Unix ms) of the most recent owner message on this topic.
     pub last_owner_at: u64,
+}
+
+impl TopicInfo {
+    fn owner_activity_at(&self) -> u64 {
+        if self.last_owner_at == 0 {
+            self.created_at
+        } else {
+            self.last_owner_at
+        }
+    }
 }
 
 /// A routed message that can be submitted again after a move.
@@ -450,11 +460,11 @@ impl Topics {
             .await?
             .into_iter()
             .filter(|topic| {
-                topic.id != current_topic_id && topic.dormant && topic.last_at >= cutoff
+                topic.id != current_topic_id && topic.dormant && topic.owner_activity_at() >= cutoff
             })
             .take(5)
         {
-            let hours = now().saturating_sub(topic.last_at) / 3_600_000;
+            let hours = now().saturating_sub(topic.owner_activity_at()) / 3_600_000;
             let line = format!(
                 "\n- {} ({hours}h ago, tape={})",
                 prefix(&topic.title, 40),

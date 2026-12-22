@@ -11,8 +11,8 @@ use cortana_core::{
     LlmResponse, Message, Model, RunContext, RunOptions, Tape, ToolCall, ToolResult,
 };
 use cortana_topic::{
-    CompactContext, JudgeKind, RouteHint, RouteHow, TOPIC_STATE_KEY, TopicActivity, TopicState,
-    Topics, TopicsConfig, run_topic,
+    CompactContext, JudgeKind, RouteHint, RouteHow, RouteOutcome, RouteRequest, TOPIC_STATE_KEY,
+    TopicActivity, TopicState, TopicWork, Topics, TopicsConfig, run_topic,
 };
 use serde_json::{Value, json};
 use tokio::{sync::Barrier, time::Instant};
@@ -142,7 +142,7 @@ async fn openai_routes_empty_single_and_numbered_candidates() {
     tape.handoff("compact", json!("retained summary"))
         .await
         .unwrap();
-    user(&tape, "old dialogue excluded").await;
+    user(&tape, "older dialogue").await;
     user(&tape, &format!("{LEGACY_INTERJECTION_FRAME}recent one")).await;
     user(&tape, &format!("{INTERJECTION_FRAME}recent two")).await;
     assert_eq!(
@@ -167,10 +167,10 @@ async fn openai_routes_empty_single_and_numbered_candidates() {
         TopicActivity::Running {
             prompt: "first owner text".into(),
             pending: vec![
-                "old pending excluded".into(),
+                "earlier pending".into(),
                 "first correction".into(),
                 "second correction".into(),
-                format!("{pending_long}truncated pending tail"),
+                format!("{pending_long}pending tail"),
             ],
         },
     )]);
@@ -240,7 +240,7 @@ async fn openai_routes_empty_single_and_numbered_candidates() {
     for present in [
         "Candidate 1",
         "Candidate 2",
-        "First user message: first owner text",
+        "Owner: first owner text",
         "retained summary",
         "Owner: recent one",
         "Owner: recent two",
@@ -251,12 +251,14 @@ async fn openai_routes_empty_single_and_numbered_candidates() {
     ] {
         assert!(excerpt.contains(present), "missing {present}");
     }
-    assert!(excerpt.contains(&format!("Pending interjection: {pending_long}\n")));
-    assert_eq!(excerpt.matches("Pending interjection:").count(), 3);
-    assert!(!excerpt.contains("old pending excluded"));
-    assert!(!excerpt.contains("truncated pending tail"));
+    assert!(excerpt.contains(&format!(
+        "Pending interjection: {pending_long}pending tail\n"
+    )));
+    assert_eq!(excerpt.matches("Pending interjection:").count(), 4);
+    assert!(excerpt.contains("earlier pending"));
+    assert!(!excerpt.contains("First user message:"));
     assert!(!excerpt.contains("[Sent while you were working"));
-    assert!(!excerpt.contains("old dialogue excluded"));
+    assert!(excerpt.contains("older dialogue"));
     let [Message::User(candidates)] = requests[3].messages.as_slice() else {
         panic!("expected route excerpt");
     };
@@ -1068,8 +1070,8 @@ async fn older_active_topics_keep_their_slots_and_recency_order() {
                 prompts: vec![
                     "Waiting to start".into(),
                     "Second queued message".into(),
-                    format!("{queued_long}truncated queued tail"),
-                    "fourth prompt excluded".into(),
+                    format!("{queued_long}queued tail"),
+                    "fourth prompt".into(),
                 ],
             },
         ),
@@ -1100,9 +1102,454 @@ async fn older_active_topics_keep_their_slots_and_recency_order() {
     assert!(excerpt.contains(
         "State: queued\nQueued prompt: Waiting to start\nQueued prompt: Second queued message\n"
     ));
-    assert!(excerpt.contains(&format!("Queued prompt: {queued_long}\n")));
-    assert_eq!(excerpt.matches("Queued prompt:").count(), 3);
+    assert!(excerpt.contains(&format!("Queued prompt: {queued_long}queued tail\n")));
+    assert_eq!(excerpt.matches("Queued prompt:").count(), 4);
+    assert!(excerpt.contains("fourth prompt"));
+}
+
+async fn judge_message(
+    topics: &Topics,
+    text: &str,
+    activity: &HashMap<u64, TopicWork>,
+    memory: &[String],
+) -> RouteOutcome {
+    topics
+        .route_in_space(
+            "conv",
+            RouteRequest {
+                channel: "desktop",
+                message_id: "next",
+                text,
+                hint: RouteHint::Auto,
+                activity,
+                memory_excerpts: memory,
+                allow_ambiguous: true,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn typesafe_only_clarifies_competing_continuations_without_a_dominant_thread() {
+    for (scores, age_minutes, text, expected) in [
+        ([0.54, 0.43], 2, "进展如何", Some(1)),
+        ([0.65, 0.61], 120, "进展如何", Some(1)),
+        ([0.65, 0.61], 2, "继续", None),
+        ([0.61, 0.65], 20, "继续！", Some(1)),
+        ([0.61, 0.65], 20, "2。", Some(1)),
+        ([0.61, 0.65], 20, "继续，另外检查另一项工作", None),
+        ([0.61, 0.65], 20, "新开", None),
+    ] {
+        let judge = Arc::new(Classifier {
+            barrier: Barrier::new(2),
+            answers: ["Title 1", "Title 2"]
+                .into_iter()
+                .zip(scores.map(|p| {
+                    Ok((
+                        if p >= 0.5 { "continue" } else { "new" },
+                        json!({"probabilities":{"continue":p}}),
+                    ))
+                }))
+                .collect(),
+            requests: Mutex::default(),
+        });
+        let (store, topics) = setup(judge, JudgeKind::TypeSafe);
+        let ledger = Tape::new("conv~topics", store);
+        for (id, age) in [(1, 1), (2, age_minutes)] {
+            seed(&ledger, id, 3).await;
+            ledger
+                .event(
+                    "topic_route",
+                    json!({"topic":id, "channel":"desktop", "message":id.to_string(),
+                "at": now() - age * 60_000u64, "text":"request"}),
+                )
+                .await
+                .unwrap();
+        }
+        let outcome = judge_message(&topics, text, &HashMap::new(), &[]).await;
+        match outcome {
+            RouteOutcome::Selected(d) => assert_eq!(expected, Some(d.topic_id), "{text}"),
+            RouteOutcome::Ambiguous { candidates } => {
+                assert_eq!(expected, None, "{text}");
+                assert_eq!(candidates.len(), 2);
+            }
+        }
+    }
+
+    // Recency dominance must verify every close competitor, not just the runner-up.
+    let judge = Arc::new(Classifier {
+        barrier: Barrier::new(3),
+        answers: ["Title 1", "Title 2", "Title 3"]
+            .into_iter()
+            .zip(
+                [0.82, 0.76, 0.74]
+                    .map(|p| Ok(("continue", json!({"probabilities":{"continue":p}})))),
+            )
+            .collect(),
+        requests: Mutex::default(),
+    });
+    let (store, topics) = setup(judge, JudgeKind::TypeSafe);
+    let ledger = Tape::new("conv~topics", store);
+    for (id, age) in [(1, 1), (2, 120), (3, 2)] {
+        seed(&ledger, id, 3).await;
+        ledger
+            .event(
+                "topic_route",
+                json!({"topic":id, "channel":"desktop", "message":id.to_string(),
+                "at": now() - age * 60_000u64, "text":"request"}),
+            )
+            .await
+            .unwrap();
+    }
+    match judge_message(&topics, "进展如何", &HashMap::new(), &[]).await {
+        RouteOutcome::Ambiguous { candidates } => assert_eq!(candidates.len(), 3),
+        RouteOutcome::Selected(d) => {
+            panic!("expected Ambiguous with recent third topic, got {d:?}")
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_accepts_only_a_unique_short_continuation() {
+    for (text, parallel, new) in [
+        ("继续", false, false),
+        ("OK！", false, false),
+        ("2", false, false),
+        ("继续", true, true),
+        ("继续之前先帮我处理另一个独立需求", false, true),
+    ] {
+        let (_, topics) = setup(Arc::new(Slow), JudgeKind::TypeSafe);
+        if parallel {
+            topics
+                .route("conv", "other", "other", RouteHint::New)
+                .await
+                .unwrap();
+        }
+        let first = topics
+            .route("conv", "initial", "initial", RouteHint::New)
+            .await
+            .unwrap();
+        let activity = HashMap::from([(first.topic_id, running("initial"))]);
+        let start = Instant::now();
+        let decision = topics
+            .route_with_activity("conv", "next", text, RouteHint::Auto, &activity)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(8));
+        assert_eq!((decision.how, decision.is_new), (RouteHow::Fallback, new));
+        if !new {
+            assert_eq!(decision.topic_id, first.topic_id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn dormant_evidence_needs_direct_overlap_and_a_single_confident_winner() {
+    for (text, probabilities, revive) in [
+        ("请继续处理青松批次的导出流程", vec![], false),
+        ("紫竹项目。", vec![], false),
+        ("#456", vec![0.80, 0.79], false),
+        ("#456", vec![0.74, 0.51], false),
+        ("#456", vec![0.80, 0.51], true),
+    ] {
+        let judge = Arc::new(Classifier {
+            barrier: Barrier::new(2),
+            answers: ["Title 1", "Title 2"]
+                .into_iter()
+                .zip(
+                    probabilities
+                        .iter()
+                        .map(|p| Ok(("continue", json!({"probabilities":{"continue":p}})))),
+                )
+                .collect(),
+            requests: Mutex::default(),
+        });
+        let (store, topics) = setup(judge.clone(), JudgeKind::TypeSafe);
+        let ledger = Tape::new("conv~topics", store.clone());
+        for (id, name) in [(1, "conv"), (2, "conv~t2")] {
+            seed(&ledger, id, 60).await;
+            user(&Tape::new(name, store.clone()), "紫竹项目 #456").await;
+        }
+        let outcome = judge_message(
+            &topics,
+            text,
+            &HashMap::new(),
+            &["青松批次与紫竹项目 #456".into()],
+        )
+        .await;
+        assert!(
+            matches!(outcome, RouteOutcome::Selected(d) if d.is_new != revive && (!revive || d.topic_id == 1)),
+            "{text}"
+        );
+        assert_eq!(judge.requests.lock().unwrap().len(), probabilities.len());
+    }
+}
+
+#[tokio::test]
+async fn background_touches_preserve_owner_recency_and_visible_reply_choices() {
+    let judge = Script::new([Ok("1")]);
+    let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+    let ledger = Tape::new("conv~topics", store.clone());
+    seed(&ledger, 1, 1).await;
+    let mut work = HashMap::new();
+    for id in 2..=7 {
+        seed(&ledger, id, 48).await;
+        ledger
+            .event(
+                "topic_touch",
+                json!({"topic":id,"at":now(),"channel":"desktop"}),
+            )
+            .await
+            .unwrap();
+        work.insert(
+            id,
+            TopicWork {
+                background_tasks: vec!["timer".into()],
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(topics.list("conv", false).await.unwrap().len(), 1);
+    assert_eq!(topics.list("conv", true).await.unwrap()[0].id, 1);
+    let tape = Tape::new("conv", store);
+    user(&tape, "检查进展").await;
+    for (id, text, failed) in [("ok", "中途询问", false), ("failed", "未送达", true)] {
+        tape.append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                content: "内部步骤".into(),
+                tool_calls: vec![ToolCall {
+                    id: id.into(),
+                    name: "reply".into(),
+                    arguments: json!({"text":text}),
+                }],
+                ..Default::default()
+            })),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        tape.append(
+            EntryKind::Message(Message::Tool(ToolResult {
+                name: "reply".into(),
+                call_id: id.into(),
+                is_error: failed,
+                content: "回执".into(),
+                images: vec![],
+            })),
+            json!({}),
+        )
+        .await
+        .unwrap();
+    }
+    tape.append(
+        EntryKind::Message(Message::Assistant(AssistantMessage {
+            content: format!("开头{}选 1 还是 2？", "正文".repeat(1000)),
+            ..Default::default()
+        })),
+        json!({}),
+    )
+    .await
+    .unwrap();
     assert!(
-        !excerpt.contains("truncated queued tail") && !excerpt.contains("fourth prompt excluded")
+        matches!(judge_message(&topics, "好", &work, &[]).await, RouteOutcome::Selected(d) if d.topic_id == 1)
     );
+    let requests = judge.requests.lock().unwrap();
+    let [Message::User(input)] = requests[0].messages.as_slice() else {
+        panic!()
+    };
+    assert_eq!(input.matches("Candidate ").count(), 5);
+    for part in [
+        "Last owner message: 1 hours ago",
+        "Last activity: 0 seconds ago",
+        "中途询问",
+        "开头",
+        "\n...\n",
+        "选 1 还是 2？",
+    ] {
+        assert!(input.contains(part), "{part}");
+    }
+    for part in ["未送达", "内部步骤", "回执"] {
+        assert!(!input.contains(part));
+    }
+}
+
+#[tokio::test]
+async fn dormant_review_rejects_ambiguous_text_and_unscored_or_weak_binary_results() {
+    let openai = Script::new([Ok("ambiguous 1,2")]);
+    let (store, topics) = setup(openai.clone(), JudgeKind::OpenAi);
+    let ledger = Tape::new("conv~topics", store.clone());
+    for (id, name) in [(1, "conv"), (2, "conv~t2")] {
+        seed(&ledger, id, 36).await;
+        user(&Tape::new(name, store.clone()), "项目 #789").await;
+    }
+    assert!(
+        matches!(judge_message(&topics, "#789", &HashMap::new(), &[]).await, RouteOutcome::Selected(d) if d.is_new)
+    );
+    assert!(
+        !openai.requests.lock().unwrap()[0]
+            .system
+            .contains("ambiguous")
+    );
+
+    for (data, revive) in [
+        (json!({}), false),
+        (json!({"confidence":0.74}), false),
+        (json!({"confidence":0.75}), true),
+    ] {
+        let judge = Arc::new(Classifier {
+            barrier: Barrier::new(1),
+            answers: HashMap::from([("Title 1", Ok(("continue", data)))]),
+            requests: Mutex::default(),
+        });
+        let (store, topics) = setup(judge, JudgeKind::TypeSafe);
+        seed(&Tape::new("conv~topics", store.clone()), 1, 36).await;
+        user(&Tape::new("conv", store), "项目 #789").await;
+        assert!(
+            matches!(judge_message(&topics, "#789", &HashMap::new(), &[]).await, RouteOutcome::Selected(d) if d.is_new != revive)
+        );
+    }
+}
+
+#[tokio::test]
+async fn active_and_dormant_judges_see_the_same_dialogue_across_checkpoints() {
+    for age in [1, 36] {
+        let judge = Script::new([Ok("continue")]);
+        let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+        seed(&Tape::new("conv~topics", store.clone()), 1, age).await;
+        let tape = Tape::new("conv", store);
+        user(&tape, "unrelated old topic").await;
+        tape.handoff("topic", Value::Null).await.unwrap();
+        user(&tape, &format!("opening {} constraints", "甲".repeat(1900))).await;
+        for i in 0..12 {
+            user(&tape, &format!("request-{i}")).await;
+            let text = if i == 3 {
+                "ticket #78453".into()
+            } else {
+                format!("answer-{i}")
+            };
+            tape.append(
+                EntryKind::Message(Message::Assistant(response(&text, None).message)),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+            if i == 5 {
+                tape.handoff("compact", json!("old checkpoint"))
+                    .await
+                    .unwrap();
+            }
+            if i == 9 {
+                tape.handoff("compact", json!({
+                    "v":2,
+                    "pinned":{"goal":"summary goal","directives":[],"facts":[],"next_directive_id":1,"next_fact_id":1},
+                    "progress":{"completed":["乙".repeat(4000)],"ruled_out":[],"open_questions":["which target?"],"next_step":"run checks"},
+                    "coverage":{"generation":2,"covered_from_id":3,"covered_through_id":24,"omitted_entries":20,"omitted_images":0}
+                })).await.unwrap();
+            }
+        }
+        let outcome = topics
+            .route_in_space(
+                "conv",
+                RouteRequest {
+                    channel: "desktop",
+                    message_id: "follow",
+                    text: &format!("logs {} #78453 ready?", "丙".repeat(5000)),
+                    hint: RouteHint::Quoted {
+                        text: Some(format!("quote {} which one?", "丁".repeat(2500))),
+                    },
+                    activity: &HashMap::new(),
+                    memory_excerpts: &[format!("#78453 {} memory tail", "戊".repeat(1600))],
+                    allow_ambiguous: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, RouteOutcome::Selected(d) if !d.is_new));
+        let requests = judge.requests.lock().unwrap();
+        let [Message::User(input)] = requests[0].messages.as_slice() else {
+            panic!()
+        };
+        assert!(input.contains("Goal: summary goal") && input.contains("Next step: run checks"));
+        assert!(input.contains("which target?"));
+        assert!(input.contains("First user message: opening ") && input.contains(" constraints"));
+        assert!(!input.contains("unrelated old topic") && !input.contains("old checkpoint"));
+        assert_eq!(input.matches("Owner: request-").count(), 10);
+        assert!(input.contains("Owner: request-3\nCortana: ticket #78453\nOwner: request-4"));
+        assert!(input.contains("Cortana: answer-9\nOwner: request-10"));
+        assert!(input.contains("quote ") && input.contains("which one?"));
+        assert!(input.contains("logs ") && input.contains("ready?"));
+        assert_eq!(input.contains("memory tail"), age == 36);
+    }
+}
+
+#[tokio::test]
+async fn clarification_judges_receive_live_work_and_both_ends_of_every_message() {
+    use cortana_topic::{ClarificationCandidate, ClarificationResolution, PendingClarification};
+    for (kind, response) in [(JudgeKind::OpenAi, "1"), (JudgeKind::TypeSafe, "continue")] {
+        let judge = Script::new([Ok(response)]);
+        let (store, topics) = setup(judge.clone(), kind);
+        user(&Tape::new("conv", store), "review the release").await;
+        let long = "例".repeat(4800);
+        let pending = PendingClarification {
+            id: "clar".into(),
+            asked_channel: "desktop".into(),
+            original_message_id: "msg".into(),
+            original_text: format!("original {long} original-tail"),
+            original_attachments: vec![],
+            original_reply_to: None,
+            candidates: vec![ClarificationCandidate {
+                topic_id: 1,
+                tape: "conv".into(),
+                label: "one".into(),
+            }],
+            prompt_text: format!("question {long} question-tail"),
+            created_at: now(),
+        };
+        let work = HashMap::from([(
+            1,
+            TopicWork {
+                foreground: Some(TopicActivity::Running {
+                    prompt: "live request".into(),
+                    pending: (0..7)
+                        .map(|i| format!("revision {long} tail-{i}"))
+                        .collect(),
+                }),
+                background_tasks: vec![format!("task {long} check tests"); 7],
+                pending_approvals: 2,
+            },
+        )]);
+        assert_eq!(
+            topics
+                .resolve_clarification_with_activity(
+                    &pending,
+                    &format!("answer {long} answer-tail"),
+                    &work
+                )
+                .await,
+            ClarificationResolution::Topic(1)
+        );
+        let requests = judge.requests.lock().unwrap();
+        let [Message::User(input)] = requests[0].messages.as_slice() else {
+            panic!()
+        };
+        for part in [
+            "original ",
+            "original-tail",
+            "Clarification asked by Cortana:\nquestion ",
+            "question-tail",
+            "answer ",
+            "answer-tail",
+            "Active prompt: live request",
+            "Owner: review the release",
+            "tail-6",
+            "check tests",
+            "Pending owner approvals: 2",
+        ] {
+            assert!(input.contains(part), "{part}");
+        }
+        assert_eq!(input.matches("Pending interjection:").count(), 6);
+        assert_eq!(input.matches("Running background task:").count(), 6);
+        assert!(!input.contains("tail-0"));
+    }
 }

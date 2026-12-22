@@ -54,9 +54,10 @@ impl Approver for ShellAuthorizer {
                 auto: None,
             };
         }
+        let task_origin = crate::policy::owner_context::task_origin(owners, &ctx.run);
         let (verdict, auto) = self
             .policy
-            .authorize(ctx, request, |line| {
+            .authorize(ctx, request, task_origin.as_ref(), owners, |line| {
                 owners
                     .app()
                     .is_some_and(|app| app.approvals.shell_allowed(&ctx.run, request.cwd, line))

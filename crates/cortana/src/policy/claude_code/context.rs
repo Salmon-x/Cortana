@@ -1,10 +1,13 @@
-use cortana_core::{EntryKind, Message, RunContext, Tape, TapeEntry};
-use serde::Serialize;
+use cortana_core::{EntryKind, Message, RunContext, Tape, TapeEntry, ToolCall, ToolContext};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{DenialLedger, denials::DenialRecord, input};
+/// Use the same topic and MCP prompt boundaries for denials and evidence.
+pub(super) use crate::policy::owner_context::boundary;
 use crate::{
-    app::strip_interjection_frame, claude_prompts::Owners, policy::owner_context::owner_entries,
+    claude_prompts::Owners,
+    policy::owner_context::{self, Conversation, owner_entries, receipt},
 };
 
 /// Compare owner evidence, topic boundaries and refusals after each decision.
@@ -17,12 +20,20 @@ pub(super) struct Context {
     task_origin_unlinked: bool,
     owner_messages_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) owner_goal: Option<String>,
+    owner_goal: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) owner_directives: Vec<String>,
+    owner_directives: Vec<String>,
     #[serde(skip)]
     last_owner: u64,
     later_owner_messages: Vec<String>,
+    #[serde(flatten)]
+    conversation: Conversation,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prior_claude_prompts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent_actions: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    origin_recent_actions: Vec<Value>,
     #[serde(skip)]
     /// Refusals from the same topic and the task itself.
     pub(super) denials: Vec<DenialRecord>,
@@ -35,69 +46,10 @@ pub(super) struct Context {
 /// Resolve the conversation through the bound app, never through task arguments.
 pub(super) fn origin(owners: &Owners, run: &RunContext) -> Option<Tape> {
     if cortana_live::is_task(run) {
-        let thread = cortana_live::thread(run);
-        (thread != run.tape.name()).then_some(())?;
-        Some(owners.app()?.agent.tape(thread))
+        owner_context::task_origin(owners, run)
     } else {
         Some(run.tape.clone())
     }
-}
-
-fn topic(entries: &[TapeEntry]) -> &[TapeEntry] {
-    let start = entries
-        .iter()
-        .rposition(|entry| matches!(&entry.kind, EntryKind::Anchor {name, ..} if name != "compact"))
-        .map_or(0, |i| i + 1);
-    &entries[start..]
-}
-
-// A receipt is evidence of creation only. Neither the call nor its result
-// supplies any of the words sent to the judge.
-fn receipt(entries: &[TapeEntry], id: u64) -> Option<(u64, bool)> {
-    let (index, result) = entries.iter().enumerate().rev().find_map(|(i, entry)| {
-        let EntryKind::Message(Message::Tool(result)) = &entry.kind else {
-            return None;
-        };
-        (result.name == "task_create"
-            && !result.is_error
-            && serde_json::from_str::<Value>(&result.content).is_ok_and(|data| data["id"] == id))
-        .then_some((i, result))
-    })?;
-    let receipt_run = entries[index].meta["run_id"].as_str();
-    let call = entries[..index].iter().rev().find_map(|entry| {
-        let EntryKind::Message(Message::Assistant(message)) = &entry.kind else {
-            return None;
-        };
-        if let (Some(run), Some(created)) = (entry.meta["run_id"].as_str(), receipt_run)
-            && run != created
-        {
-            return None;
-        }
-        message
-            .tool_calls
-            .iter()
-            .find(|call| call.id == result.call_id)
-    })?;
-    (!call.id.is_empty() && call.name == "task_create" && call.arguments.is_object()).then_some((
-        entries[index].id,
-        !call.arguments["every_minutes"].is_null(),
-    ))
-}
-
-fn after_prompt(entries: &[TapeEntry]) -> usize {
-    entries
-        .iter()
-        .rposition(|entry| {
-            matches!(&entry.kind, EntryKind::Message(Message::User(text))
-            if strip_interjection_frame(text).unwrap_or(text).starts_with("[MCP prompt]"))
-        })
-        .map_or(0, |i| i + 1)
-}
-
-/// A compact checkpoint never replaces the original evidence on an append-only tape.
-pub(super) fn boundary(source: &[TapeEntry]) -> usize {
-    let entries = topic(source);
-    source.len() - entries.len() + after_prompt(entries)
 }
 
 impl Context {
@@ -108,25 +60,28 @@ impl Context {
 
     /// Reconstruct verified instructions and the evidence needed to detect stale decisions.
     pub(super) async fn read(
-        run: &RunContext,
+        ctx: &ToolContext,
         origin: &Tape,
         ledger: Option<&DenialLedger>,
         home: Option<&std::path::Path>,
     ) -> Option<Self> {
+        let run = &ctx.run;
         let source = origin.entries().await.ok()?;
         let reset = boundary(&source);
         let window = &source[reset..];
         let mut windows = vec![(origin, reset, window)];
         let mut context = Self {
             boundary: reset,
+            conversation: owner_context::conversation(window),
             ..Self::default()
         };
         let mut created = None;
         let task_entries;
         if cortana_live::is_task(run) {
-            if let Some((id, recurring)) = receipt(window, cortana_live::task_id(run)?) {
-                created = Some(id);
-                context.is_recurring_task = recurring;
+            if let Some(receipt) = receipt(window, cortana_live::task_id(run)?) {
+                created = Some(receipt.id);
+                context.is_recurring_task = receipt.recurring;
+                context.origin_recent_actions = owner_context::origin_actions(receipt.before);
             } else {
                 // A subtask's receipt lives on the parent task tape. The
                 // scheduler still identifies its original conversation.
@@ -136,6 +91,11 @@ impl Context {
             let start = boundary(&task_entries);
             windows.push((&run.tape, start, &task_entries[start..]));
         }
+
+        let run_entries = windows.last()?.2;
+        let (history, concurrent) = owner_context::before_call(run_entries, &ctx.call.id);
+        context.recent_actions = owner_context::recent_actions(history, concurrent);
+        context.prior_claude_prompts = prior_prompts(history, &ctx.call);
 
         let mut messages = Vec::new();
         let mut last = None;
@@ -159,27 +119,13 @@ impl Context {
                 messages.push((entry.at, later, text));
             }
         }
-        messages.sort_by_key(|(at, _, _)| *at);
-        let mut remaining = 32 * 1024;
-        for (_, later, text) in messages.into_iter().rev() {
-            if remaining < 8 {
-                context.owner_messages_truncated = true;
-                break;
-            }
-            let text = input::owner_text(text);
-            context.owner_messages_truncated |= text.len() > remaining;
-            let text = input::excerpt(&text, remaining);
-            remaining = remaining.saturating_sub(text.len() + 1);
-            if later {
-                context.later_owner_messages.push(text);
-            } else {
-                context.owner_messages.push(text);
-            }
-        }
-        context.owner_messages.reverse();
-        context.later_owner_messages.reverse();
-        // A checkpoint may have carried over text from before an MCP prompt.
-        if context.owner_messages_truncated && after_prompt(topic(&source)) == 0 {
+        (
+            context.owner_messages,
+            context.later_owner_messages,
+            context.owner_messages_truncated,
+        ) = owner_context::bounded_messages(messages);
+        // A checkpoint may have carried over pinned fields from before an MCP prompt.
+        if context.owner_messages_truncated && !owner_context::has_mcp_prompt(&source) {
             context.pinned(window);
         }
         // Refusals affect permission decisions only, never question freshness.
@@ -190,12 +136,7 @@ impl Context {
     }
 
     fn pinned(&mut self, entries: &[TapeEntry]) {
-        let Some(pinned) = entries.iter().rev().find_map(|entry| match &entry.kind {
-            EntryKind::Anchor { name, state } if name == "compact" && state["v"] == 2 => {
-                Some(&state["pinned"])
-            }
-            _ => None,
-        }) else {
+        let Some(pinned) = owner_context::pinned(entries) else {
             return;
         };
         self.owner_goal = pinned["goal"]
@@ -210,4 +151,59 @@ impl Context {
             .map(|s| input::excerpt(&input::owner_text(s), 512))
             .collect();
     }
+}
+
+// Task handoffs delimit occurrences, including retries with a new kernel run ID.
+fn prior_prompts(entries: &[TapeEntry], current: &ToolCall) -> Vec<String> {
+    let session = current.arguments["session"].as_str();
+    let mut prompts = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let EntryKind::Message(Message::Assistant(message)) = &entry.kind else {
+            continue;
+        };
+        for call in &message.tool_calls {
+            if call.name != "claude_code" {
+                continue;
+            }
+            if let Some(session) = session {
+                let matches = match call.arguments["session"].as_str() {
+                    Some(id) => id == session,
+                    None => started_session(&entries[index..], &call.id, session),
+                };
+                if !matches {
+                    continue;
+                }
+            }
+            if let Some(prompt) = call.arguments["prompt"].as_str() {
+                prompts.push(prompt);
+            }
+        }
+    }
+    owner_context::text_window(prompts.into_iter(), 2_048, 768, 6, 8_192)
+}
+
+// Call IDs can repeat in another batch. Decode only the session ID, never result text.
+fn started_session(batch: &[TapeEntry], call_id: &str, session: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Started {
+        #[serde(alias = "session")]
+        session_id: String,
+    }
+    for entry in &batch[1..] {
+        match &entry.kind {
+            EntryKind::Message(Message::Assistant(_)) => break,
+            EntryKind::Message(Message::Tool(result))
+                if !call_id.is_empty()
+                    && result.call_id == call_id
+                    && result.name == "claude_code"
+                    && entry.meta["run_id"] == batch[0].meta["run_id"] =>
+            {
+                return !result.is_error
+                    && serde_json::from_str::<Started>(&result.content)
+                        .is_ok_and(|started| started.session_id == session);
+            }
+            _ => (),
+        }
+    }
+    false
 }

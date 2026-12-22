@@ -25,7 +25,7 @@ use tokio::process::Child;
 
 use crate::{
     Activity, Approval, ClaudeCode, Permission, Question, Request, SessionInfo, WaitOutcome,
-    registry::{Flight, Registry, Session, now},
+    registry::{Flight, Registry, Session},
     truncate,
 };
 
@@ -57,15 +57,24 @@ impl Turn {
         if title == Some("") {
             return Err("title must be nonempty".into());
         }
-        let (flight, mut session) = if let Some(id) = id {
+        let (flight, session) = if let Some(id) = id {
             if cwd.is_some() {
                 return Err("cwd is only allowed when starting a new Claude Code session".into());
             }
             let flight = registry.start(&id)?;
-            let mut session = registry.get(&id).await?;
-            if let Some(title) = title {
-                session.info.title = title.to_owned();
-            }
+            let title = title.map(str::to_owned);
+            let prompt = prompt.to_owned();
+            let session = registry
+                .update(&flight, move |saved| {
+                    let mut session =
+                        saved.ok_or_else(|| format!("Unknown Claude Code session {id}"))?;
+                    if let Some(title) = title {
+                        session.info.title = title;
+                    }
+                    session.begin(prompt);
+                    Ok(session)
+                })
+                .await?;
             (Some(flight), session)
         } else {
             let cwd = cwd
@@ -84,14 +93,19 @@ impl Turn {
                 context_tokens: 0,
                 last_prompt: String::new(),
                 last_result: String::new(),
+                history: Vec::new(),
             };
             (None, session)
         };
-        session.last_prompt = truncate(prompt, 300);
         Ok(Self { flight, session })
     }
 
-    async fn identify(&mut self, registry: &Registry, id: &str) -> Result<(), BoxError> {
+    async fn identify(
+        &mut self,
+        registry: &Registry,
+        id: &str,
+        prompt: &str,
+    ) -> Result<(), BoxError> {
         if self.flight.is_some() {
             if self.session.info.id != id {
                 return Err(format!(
@@ -103,12 +117,18 @@ impl Turn {
             return Ok(());
         }
         let flight = registry.start(id)?;
-        let now = now();
         self.session.info.id = id.to_owned();
-        self.session.created = now;
-        self.session.last_used = now;
-        self.flight = Some(flight.clone());
-        registry.save(&flight, self.session.clone(), 0).await
+        let new_session = self.session.clone();
+        let prompt = prompt.to_owned();
+        self.session = registry
+            .update(&flight, move |saved| {
+                let mut session = saved.unwrap_or(new_session);
+                session.begin(prompt);
+                Ok(session)
+            })
+            .await?;
+        self.flight = Some(flight);
+        Ok(())
     }
 }
 
@@ -235,20 +255,18 @@ impl ClaudeCode {
             }
         };
         if let Some(id) = result.session_id.as_deref().filter(|id| !id.is_empty()) {
-            turn.identify(registry, id).await?;
+            turn.identify(registry, id, &prompt).await?;
         }
         let flight = turn
             .flight
             .ok_or("Claude Code did not report a session ID")?;
-        let mut session = turn.session;
+        let session = turn.session;
         let status = if result.is_error || result.subtype != "success" {
             "error"
         } else {
             "success"
         };
         let text = result.result.unwrap_or_else(|| result.errors.join("\n"));
-        session.last_used = now();
-        session.last_result = truncate(&text, 500);
         let denied = result.permission_denials.into_iter().map(|denial| {
             json!({"tool":denial.tool_name, "input":truncate(&denial.tool_input.to_string(), 300)})
         }).collect::<Vec<_>>();
@@ -258,7 +276,7 @@ impl ClaudeCode {
             "duration_seconds": result.duration_ms as f64 / 1000.0, "cost_usd": result.total_cost_usd,
             "denied": denied,
         });
-        registry.save(&flight, session, 1).await?;
+        registry.finish(&flight, session, status, text).await?;
         Ok(reply.to_string())
     }
 
@@ -300,7 +318,7 @@ impl ClaudeCode {
             match message["type"].as_str() {
                 Some("system") if message["subtype"] == "init" => {
                     if let Some(id) = message["session_id"].as_str().filter(|id| !id.is_empty()) {
-                        turn.identify(&self.0.sessions, id).await?;
+                        turn.identify(&self.0.sessions, id, prompt).await?;
                         self.emit(
                             ctx,
                             Activity::Session {

@@ -5,6 +5,7 @@ mod protocol;
 mod registry;
 
 pub use protocol::{OwnerWait, origin_only_url, summarize_shell_command};
+pub use registry::SessionTurn;
 
 use std::{
     path::PathBuf,
@@ -207,6 +208,8 @@ pub trait Observer: Send + Sync {
     fn on_activity(&self, ctx: &ToolContext, activity: Activity);
 }
 
+const SESSION_GUIDANCE: &str = r#"Before task_create in chat and before claude_code inside a task, read the multi-turn conversation. If compacted or referring to earlier turns, check transcript_search and transcript_read first. Inspect claude_code_sessions with cwd for repository work, then {"session": "<id>"} for each candidate. Compare each initial goal, prior prompts and results, cwd, context_tokens and running status. A "started" turn is interrupted if the session is idle or a newer turn exists. Decide whether to resume or start fresh using all this context."#;
+
 /// A cheap-to-clone handle to the Claude Code tools and their session registry.
 #[derive(Clone)]
 pub struct ClaudeCode(Arc<Inner>);
@@ -269,7 +272,9 @@ impl ClaudeCode {
         vec![
             tool(
                 "claude_code",
-                "Send one prompt to Claude Code and wait for its reply. A turn can take many minutes, so call this only inside a scheduled task. In a conversation, create a background task with task_create instead. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Then tell the owner the work has started. Claude Code is a far stronger engineer than you. Give it the owner's requirements, context, and constraints, and do not design the solution or dictate the implementation yourself. When the work needs a design, ask Claude Code to propose one and discuss it before it implements: question unclear points and check the design against the owner's requirements. Judge its work by the owner's requirements, not by your own idea of the solution. Check claude_code_sessions first. Continue a session for follow-ups, fixes, reviews, or the next step of the same plan in the same directory. If a turn was interrupted, including by a restart, resume the same session and ask Claude Code to check what it already did before proceeding. Start a new session for unrelated work, another directory, or when the old context would confuse it, and give it a self-contained prompt. Use separate sessions for independent work (they can run concurrently) and one session for dependent steps. Review each reply and follow up until the work is done. Cortana handles Claude Code permission approvals and reviews plans. If a turn reports denied actions that need owner confirmation, ask the owner in conversation before proceeding. Unresolved questions may be forwarded to the owner.",
+                format!(
+                    "Send one prompt to Claude Code and wait for its reply. A turn can take many minutes, so call this only inside a scheduled task. In a conversation, create a background task with task_create instead. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Then tell the owner the work has started. Claude Code is a far stronger engineer than you. Give it the owner's requirements, context, and constraints, and do not design the solution or dictate the implementation yourself. When the work needs a design, ask Claude Code to propose one and discuss it before it implements: question unclear points and check the design against the owner's requirements. Judge its work by the owner's requirements, not by your own idea of the solution. {SESSION_GUIDANCE} Continue a session for follow-ups, fixes, reviews, or the next step of the same plan in the same directory. If a turn was interrupted, including by a restart, resume the same session and ask Claude Code to check what it already did before proceeding. Start a new session for unrelated work, another directory, or when the old context would confuse it, and give it a self-contained prompt. Use separate sessions for independent work (they can run concurrently) and one session for dependent steps. Review each reply and follow up until the work is done. Cortana handles Claude Code permission approvals and reviews plans. If a turn reports denied actions that need owner confirmation, ask the owner in conversation before proceeding. Unresolved questions may be forwarded to the owner."
+                ),
                 json!({"type":"object", "additionalProperties":false, "required":["prompt"], "properties":{
                     "prompt":{"type":"string", "description":"Instructions for this Claude Code turn."},
                     "session":{"type":"string", "description":"Existing session ID. Omit to start a new session."},
@@ -283,14 +288,17 @@ impl ClaudeCode {
             ),
             tool(
                 "claude_code_sessions",
-                "List the 20 most recently used Claude Code sessions with their purpose, directory, usage, recent prompt and reply, and running status. Check this before choosing to continue or start a session.",
-                json!({"type":"object", "additionalProperties":false, "properties":{}}),
+                format!(
+                    "List recent Claude Code sessions with compact history. Use session to inspect the full stored history when history_omitted_turns indicates a gap. {SESSION_GUIDANCE}"
+                ),
+                json!({"type":"object", "additionalProperties":false, "properties":{
+                    "session":{"type":"string","minLength":1,"description":"Return one session with full stored turn excerpts."},
+                    "cwd":{"type":"string","description":"List sessions in this directory, its parents or descendants."},
+                    "limit":{"type":"integer","minimum":1,"maximum":50,"default":20,"description":"Maximum number of sessions in list mode."}
+                }}),
                 move |_, args| {
                     let code = list.clone();
-                    async move {
-                        serde_json::from_value::<List>(args)?;
-                        code.0.sessions.list().await
-                    }
+                    async move { code.0.sessions.list(serde_json::from_value(args)?).await }
                 },
             ),
         ]
@@ -308,7 +316,16 @@ struct Request {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct List {}
+struct List {
+    session: Option<String>,
+    cwd: Option<PathBuf>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    20
+}
 
 fn truncate(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {

@@ -4608,3 +4608,126 @@ async fn lark_reply_shows_review_reason_and_respects_denial_until_the_next_owner
     }
     gui.close().await;
 }
+
+#[tokio::test]
+async fn clarification_history_retains_the_raw_answer_and_executes_only_the_resolved_request() {
+    use cortana_topic::{ClarificationCandidate, PendingClarification, RouteHint};
+    let temp = Temp::new();
+    let model = Script::new((0..4).map(|_| Step::Reply("完成")));
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    let topics = gui.server.app.topics.clone();
+    let mut candidates = Vec::new();
+    for label in ["检查一", "检查二"] {
+        let route = topics
+            .route(DESKTOP_TAPE, label, label, RouteHint::New)
+            .await
+            .unwrap();
+        candidates.push(ClarificationCandidate {
+            topic_id: route.topic_id,
+            tape: route.tape,
+            label: label.into(),
+        });
+    }
+    for (i, (reply, expected, topic_id)) in [
+        ("2。", "查看进度", 2),
+        ("第二个：只看测试", "查看进度\n\n只看测试", 2),
+        ("新开。", "查看进度", 3),
+        ("新开，顺便查一下日志", "查看进度\n\n顺便查一下日志", 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let original_id = format!("original-{i}");
+        let id = format!("answer-{i}");
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        topics.set_clarification(DESKTOP_TAPE,PendingClarification {
+            id:format!("pending-{i}"), asked_channel:DESKTOP_TAPE.into(), original_message_id:original_id.clone(),
+            original_text:"查看进度".into(), original_reply_to:None,
+            original_attachments:vec![json!({"name":"fixture.txt","kind":"document","mime_type":"text/plain","is_image":false})],
+            candidates:candidates.clone(), prompt_text:"选择一项".into(), created_at,
+        }).await.unwrap();
+        gui.send(&id, reply).await;
+        assert_eq!(gui.event("turn_finished").await["text"], "完成");
+        let routed = topics
+            .lookup_routed_message(DESKTOP_TAPE, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(routed.topic_id, topic_id);
+        assert_eq!(
+            topics
+                .lookup_routed_message(DESKTOP_TAPE, &original_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .topic_id,
+            topic_id
+        );
+        assert_eq!(
+            routed.text,
+            format!("{expected}\n\n[Attached files]\n- fixture.txt (document, text/plain)")
+        );
+        assert!(
+            matches!(model.requests.lock().unwrap()[i].messages.last(), Some(Message::User(body)) if body == &routed.text)
+        );
+        let history = gui.result("history", None).await;
+        let item = history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["role"] == "owner" && item["text"] == reply)
+            .unwrap();
+        assert!(item.get("attachments").is_none());
+    }
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn pending_clarification_reads_live_foreground_activity() {
+    use cortana_topic::{ClarificationCandidate, PendingClarification};
+    let temp = Temp::new();
+    let release = Arc::new(Notify::new());
+    let model = Script::new([
+        Step::Stream(release.clone(), "working"),
+        Step::Reply("done"),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, model, false).await;
+    gui.send("active", "inspect the ledger").await;
+    gui.event("text").await;
+    let topics = &gui.server.app.topics;
+    let candidate = topics.list(DESKTOP_TAPE, true).await.unwrap().remove(0);
+    topics
+        .set_clarification(
+            DESKTOP_TAPE,
+            PendingClarification {
+                id: "pending".into(),
+                asked_channel: DESKTOP_TAPE.into(),
+                original_message_id: "unclear".into(),
+                original_text: "status?".into(),
+                original_reply_to: None,
+                original_attachments: vec![],
+                candidates: vec![ClarificationCandidate {
+                    topic_id: candidate.id,
+                    tape: candidate.tape,
+                    label: candidate.title,
+                }],
+                prompt_text: "Which work?".into(),
+                created_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
+            },
+        )
+        .await
+        .unwrap();
+    gui.send("clarify", "the ledger one").await;
+    gui.result("state", None).await;
+    assert!(gui.judge.requests.lock().unwrap().iter().any(|request| matches!(
+        request.messages.first(), Some(Message::User(input)) if input.contains("Which work?") && input.contains("State: running\nActive prompt: inspect the ledger")
+    )));
+    release.notify_one();
+    gui.close().await;
+}

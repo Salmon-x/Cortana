@@ -1858,6 +1858,16 @@ mod tests {
         let initial = PendingApprovals::owner_watermark(&tape).await;
         assert!(initial > 0);
         tape.append(
+            EntryKind::Message(Message::Assistant(cortana_core::AssistantMessage {
+                content: "准备继续".into(),
+                ..Default::default()
+            })),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+        assert_eq!(PendingApprovals::owner_watermark(&tape).await, initial);
+        tape.append(
             EntryKind::Message(Message::User("[Approval result]".into())),
             json!({"source": "approval", "owner_note": "不要运行"}),
         )

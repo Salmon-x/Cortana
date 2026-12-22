@@ -219,11 +219,11 @@ async fn judge_sees_bounded_recent_text_without_tool_payloads() {
     let main = Script::new([Ok("reply")]);
     let agent = agent(&main, &judge, &Script::new([]), 64_000);
     let tape = agent.tape("chat");
-    record(&tape, Message::User("text before the anchor".into())).await;
-    let summary = format!("A retained summary {} omitted summary", "草".repeat(1200));
+    record(&tape, Message::User("opening request".into())).await;
+    let summary = format!("A retained summary {} summary tail", "草".repeat(4200));
     tape.handoff("compact", json!(summary)).await.unwrap();
-    for i in 0..7 {
-        let text = format!("message-{i} {} omitted message", "字".repeat(650));
+    for i in 0..9 {
+        let text = format!("message-{i} {} tail-{i}", "字".repeat(1900));
         record(&tape, Message::User(text)).await;
     }
     record(
@@ -237,7 +237,7 @@ async fn judge_sees_bounded_recent_text_without_tool_payloads() {
     .await;
     record(&tape, tool_result("secret tool result")).await;
     tape.event("audit", json!("secret event")).await.unwrap();
-    let prompt = format!("Incoming message {} omitted prompt", "話".repeat(1100));
+    let prompt = format!("Incoming message {} trailing question?", "話".repeat(4500));
     run(&agent, &tape, &prompt).await;
 
     let requests = judge.requests.lock().unwrap();
@@ -250,20 +250,33 @@ async fn judge_sees_bounded_recent_text_without_tool_payloads() {
         panic!("expected one excerpt")
     };
     assert!(excerpt.contains("Last message was 0 minutes ago."));
-    assert!(excerpt.contains("A retained summary") && excerpt.contains("Cortana: Recent reply"));
+    assert!(excerpt.contains("A retained summary") && excerpt.contains("summary tail"));
+    assert!(excerpt.contains("First user message: opening request"));
     assert!(excerpt.contains("New message:\nIncoming message"));
-    assert!(excerpt.chars().count() < 5700);
-    assert!(excerpt.ends_with(&prompt.chars().take(1000).collect::<String>()));
-    let lines: Vec<_> = excerpt
-        .lines()
-        .filter_map(|line| line.strip_prefix("Owner: "))
-        .collect();
-    assert_eq!(lines.len(), 5);
-    for (i, line) in (2..7).zip(lines) {
-        assert!(line.starts_with(&format!("message-{i} ")));
-        assert_eq!(line.chars().count(), 600);
+    assert!(excerpt.ends_with("trailing question?"));
+    assert_eq!(
+        excerpt
+            .split_once("New message:\n")
+            .unwrap()
+            .1
+            .chars()
+            .count(),
+        4000
+    );
+    let dialogue = excerpt
+        .split_once("opening request\n")
+        .unwrap()
+        .1
+        .split_once("\nNew message:")
+        .unwrap()
+        .0;
+    assert!(dialogue.chars().count() <= 10_000);
+    assert_eq!(dialogue.matches("Owner: ").count(), 6);
+    for i in 3..9 {
+        assert!(dialogue.contains(&format!("Owner: message-{i} ")));
+        assert!(dialogue.contains(&format!("tail-{i}")));
     }
-    for excluded in ["text before the anchor", "omitted", "secret", "lookup"] {
+    for excluded in ["Recent reply", "secret", "lookup", "message-2"] {
         assert!(!excerpt.contains(excluded), "found {excluded}");
     }
 }
@@ -453,4 +466,37 @@ async fn topic_preserves_custom_context() {
         .hook(),
     )
     .await;
+}
+
+#[tokio::test]
+async fn single_tape_judge_keeps_multiple_exchanges_before_and_after_compaction() {
+    let judge = Script::new([Ok("continue")]);
+    let agent = agent(&Script::new([Ok("done")]), &judge, &Script::new([]), 64_000);
+    let tape = agent.tape("chat");
+    record(&tape, Message::User("old thread".into())).await;
+    tape.handoff("topic", Value::Null).await.unwrap();
+    for i in 0..9 {
+        record(&tape, Message::User(format!("step {i}"))).await;
+        record(
+            &tape,
+            Message::Assistant(AssistantMessage {
+                content: format!("response {i}"),
+                ..Default::default()
+            }),
+        )
+        .await;
+        if i == 6 {
+            tape.handoff("compact", json!("checkpoint")).await.unwrap();
+        }
+    }
+    run(&agent, &tape, "follow up").await;
+    let requests = judge.requests.lock().unwrap();
+    let [Message::User(input)] = requests[0].messages.as_slice() else {
+        panic!()
+    };
+    assert!(!input.contains("old thread") && !input.contains("First user message:"));
+    let expected = (0..9)
+        .map(|i| format!("Owner: step {i}\nCortana: response {i}\n"))
+        .collect::<String>();
+    assert!(input.contains(&expected));
 }

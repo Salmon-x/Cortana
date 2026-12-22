@@ -285,9 +285,10 @@ async fn persists_init_even_on_failure_and_resumes_with_the_updated_title() {
     assert_eq!(saved["title"], "First purpose");
     assert_eq!(saved["turns"], 0);
     assert_eq!(saved["context_tokens"], 0);
+    assert_eq!(saved["last_prompt"], prompt);
     assert_eq!(
-        saved["last_prompt"],
-        format!("{}…", prompt.chars().take(300).collect::<String>())
+        saved["history"],
+        json!([{"turn":1,"at":saved["last_used"],"status":"started","prompt":prompt}])
     );
     assert_eq!(saved["last_result"], "");
     assert_eq!(saved["running"], false);
@@ -332,6 +333,7 @@ async fn persists_init_even_on_failure_and_resumes_with_the_updated_title() {
             "id":"test-sid","title":"New purpose","cwd":temp.0,"created":saved["created"],
             "last_used":updated["last_used"],"turns":1,"context_tokens":43,
             "last_prompt":"Follow-up","last_result":"Finished","running":false,
+            "history":[saved["history"][0],{"turn":2,"at":updated["last_used"],"status":"success","prompt":"Follow-up","result":"Finished"}],
         })
     );
     turn(
@@ -1410,7 +1412,7 @@ async fn returns_error_results_and_truncates_long_unicode_text() {
     assert_eq!(result["result"], format!("{}…", "界".repeat(20_000)));
     assert_eq!(
         list(&code).await[0]["last_result"],
-        format!("{}…", "界".repeat(500))
+        format!("{}…{}", "界".repeat(800), "界".repeat(799))
     );
 }
 
@@ -1587,5 +1589,232 @@ impl Approver for DenyWithInstruction {
         _: &mut OwnerWait,
     ) -> Option<String> {
         None
+    }
+}
+
+#[tokio::test]
+async fn interrupted_resume_survives_success_and_error_with_sequential_attempt_numbers() {
+    let temp = Temp::new();
+    let code = temp.open(Arc::new(Owner::default()));
+    temp.fake(&result("planned"));
+    turn(&code, temp.turn("initial spec")).await.unwrap();
+    temp.fake("exit 7\n");
+    let resume = |text: &str| json!({"session":"test-sid", "prompt":text});
+    assert!(turn(&code, resume("interrupted")).await.is_err());
+    let code = temp.open(Arc::new(Owner::default()));
+    let saved = list(&code).await.remove(0);
+    assert_eq!(saved["last_prompt"], "interrupted");
+    assert_eq!(saved["turns"], 1);
+    assert_eq!(saved["history"][1]["status"], "started");
+    temp.fake(&format!("{}{}", init(), result("fixed")));
+    turn(&code, resume("fix tests")).await.unwrap();
+    temp.fake(&emit(
+        json!({"type":"result","subtype":"success","is_error":true,"errors":["compile failed"]}),
+    ));
+    turn(&code, resume("verify")).await.unwrap();
+    let detail = invoke(&code, "claude_code_sessions", json!({"session":"test-sid"}))
+        .await
+        .unwrap();
+    assert_eq!(detail["turns"], 3);
+    let history: Vec<cortana_claude_code::SessionTurn> =
+        serde_json::from_value(detail["history"].clone()).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|e| (
+                e.turn,
+                e.status.as_str(),
+                e.prompt.as_str(),
+                e.result.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, "success", "initial spec", "planned"),
+            (2, "started", "interrupted", ""),
+            (3, "success", "fix tests", "fixed"),
+            (4, "error", "verify", "compile failed"),
+        ]
+    );
+    assert_eq!(detail["history"][1], saved["history"][1]);
+    assert!(detail.get("history_omitted_turns").is_none());
+}
+
+#[tokio::test]
+async fn history_preserves_foundation_and_recent_turns_with_distinct_view_budgets() {
+    let temp = Temp::new();
+    let code = temp.open(Arc::new(Owner::default()));
+    let prompt = format!("开头{}末尾", "界".repeat(3000));
+    temp.fake(&format!(
+        "{}{}",
+        init(),
+        result(&format!("开头{}末尾", "答".repeat(4000)))
+    ));
+    turn(&code, temp.turn(&prompt)).await.unwrap();
+    let check = |text: &Value, size: usize| {
+        let text = text.as_str().unwrap();
+        assert_eq!(text.chars().count(), size);
+        assert!(text.starts_with("开头") && text.ends_with("末尾"));
+    };
+    let initial = list(&code).await.remove(0);
+    check(&initial["last_prompt"], 1200);
+    check(&initial["last_result"], 1600);
+    temp.fake(&result("done"));
+    for i in 2..=15 {
+        turn(
+            &code,
+            json!({"session":"test-sid","prompt":format!("step {i}")}),
+        )
+        .await
+        .unwrap();
+    }
+    let code = temp.open(Arc::new(Owner::default()));
+    let detail = invoke(&code, "claude_code_sessions", json!({"session":"test-sid"}))
+        .await
+        .unwrap();
+    let listed = list(&code).await.remove(0);
+    for (view, start, plen, rlen) in [(&detail, 5, 2400, 3200), (&listed, 11, 600, 800)] {
+        let history = view["history"].as_array().unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .map(|turn| turn["turn"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            std::iter::once(1).chain(start..=15).collect::<Vec<_>>()
+        );
+        check(&history[0]["prompt"], plen);
+        check(&history[0]["result"], rlen);
+    }
+    assert_eq!(listed["history_omitted_turns"], 6);
+    assert!(detail.get("history_omitted_turns").is_none());
+    assert_eq!(
+        serde_json::to_value(code.sessions().await.unwrap()).unwrap(),
+        json!([{
+            "id":"test-sid","title":"First purpose","cwd":temp.0,"last_used":detail["last_used"],
+            "turns":15,"context_tokens":null,"last_request":"step 15","last_reply":"done","running":false,
+        }])
+    );
+}
+
+#[tokio::test]
+async fn legacy_history_backfills_before_new_turns() {
+    for (turns, last_result, status) in [(0, "", "started"), (4, "previous", "success")] {
+        let temp = Temp::new();
+        fs::write(temp.registry(),json!([{"id":"test-sid","title":"legacy","cwd":temp.0,"created":1,
+            "last_used":8,"turns":turns,"context_tokens":0,"last_prompt":"goal","last_result":last_result}]).to_string()).unwrap();
+        let code = temp.open(Arc::new(Owner::default()));
+        temp.fake(&result("done"));
+        turn(&code, json!({"session":"test-sid","prompt":"continue"}))
+            .await
+            .unwrap();
+        let disk: Value = serde_json::from_str(&temp.file("sessions.json")).unwrap();
+        let history = &disk[0]["history"];
+        assert_eq!(history[0]["status"], status);
+        assert_eq!(history[0]["turn"], turns.max(1));
+        assert_eq!(history[0]["at"], 8);
+        assert_eq!(history[0]["prompt"], "goal");
+        assert_eq!(
+            history[0]["result"].as_str().unwrap_or_default(),
+            last_result
+        );
+        assert_eq!(history[1]["turn"], turns.max(1) + 1);
+        assert_eq!(disk[0]["turns"], turns + 1);
+    }
+}
+
+#[tokio::test]
+async fn sessions_filter_before_limit_by_path_components_and_validate_arguments() {
+    let temp = Temp::new();
+    let repo = temp.0.join("repo");
+    let child = repo.join("src");
+    let alias = temp.0.join("alias");
+    fs::create_dir_all(&child).unwrap();
+    std::os::unix::fs::symlink(&repo, &alias).unwrap();
+    let sessions = (1..=30)
+        .map(|id| {
+            let cwd = match id {
+                1 => temp.0.clone(),
+                2 => repo.clone(),
+                3 => child.clone(),
+                4 => alias.clone(),
+                5 => repo.join("missing/../gone"),
+                _ => temp.0.join("repo-copy"),
+            };
+            json!({"id":id.to_string(),"title":"fixture","cwd":cwd,"last_used":id,"created":0,
+            "turns":0,"context_tokens":0,"last_prompt":"","last_result":""})
+        })
+        .collect::<Vec<_>>();
+    fs::write(temp.registry(), json!(sessions).to_string()).unwrap();
+    let code = temp.open(Arc::new(Owner::default()));
+    let query = |args| invoke(&code, "claude_code_sessions", args);
+    assert_eq!(list(&code).await.len(), 20);
+    let related = query(json!({"cwd":repo})).await.unwrap();
+    assert_eq!(
+        related
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["5", "4", "3", "2", "1"]
+    );
+    assert_eq!(related[0]["history"], json!([]));
+    assert_eq!(
+        query(json!({"cwd":repo,"limit":1})).await.unwrap(),
+        json!([related[0]])
+    );
+    assert_eq!(
+        query(json!({"limit":50}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        30
+    );
+    for args in [
+        json!({"session":" "}),
+        json!({"session":"unknown"}),
+        json!({"limit":0}),
+        json!({"limit":51}),
+        json!({"limit":-1}),
+        json!({"limit":1.5}),
+        json!({"limit":"1"}),
+        json!({"unknown":true}),
+    ] {
+        assert!(query(args).await.is_err());
+    }
+}
+
+#[test]
+fn session_tools_explain_history_lookup_and_list_schema() {
+    let temp = Temp::new();
+    let code = temp.open(Arc::new(Owner::default()));
+    for tool in code.tools() {
+        let spec = tool.spec();
+        for key in [
+            "task_create",
+            "claude_code_sessions",
+            "transcript_search",
+            "transcript_read",
+            "cwd",
+            "context_tokens",
+            "started",
+            r#"{"session": "<id>"}"#,
+        ] {
+            assert!(
+                spec.description.contains(key),
+                "{} missing {key}",
+                spec.name
+            );
+        }
+        if spec.name == "claude_code_sessions" {
+            assert_eq!(spec.parameters["additionalProperties"], false);
+            let fields = &spec.parameters["properties"];
+            assert_eq!(fields["session"]["type"], "string");
+            assert_eq!(fields["cwd"]["type"], "string");
+            assert_eq!(fields["limit"]["minimum"], 1);
+            assert_eq!(fields["limit"]["maximum"], 50);
+            assert_eq!(fields["limit"]["default"], 20);
+        }
     }
 }

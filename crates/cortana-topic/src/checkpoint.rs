@@ -9,7 +9,7 @@ use crate::{
     compaction_input::{build_input, summary_budget},
     compactor::Projection,
     context::{
-        CompactContext, DREAM_TAPE, complete, dialogue, entry_range, entry_ref, prefix, read_args,
+        CompactContext, DREAM_TAPE, complete, dialogue, entry_range, entry_ref, read_args,
         real_owner, topic_entries, window_and_checkpoint,
     },
     estimate::{
@@ -144,9 +144,9 @@ impl CompactStateV2 {
             .join("\n");
         format!(
             "Goal: {}\nConstraints: {}\nProgress:\n{}",
-            prefix(&self.pinned.goal, 300),
-            prefix(&constraints, 320),
-            prefix(&self.progress.text(), 340)
+            self.pinned.goal,
+            constraints,
+            self.progress.text()
         )
     }
 }

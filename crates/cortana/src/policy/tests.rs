@@ -477,7 +477,9 @@ async fn powershell_checks_exact_rules_and_asks_before_reusing_a_grant() {
             cwd: &dir.0,
             timeout: Duration::from_secs(5),
         };
-        let (decision, _) = policy.authorize(&ctx, &request, |_| grant).await;
+        let (decision, _) = policy
+            .authorize(&ctx, &request, None, &Owners::default(), |_| grant)
+            .await;
         assert_eq!(decision, expected, "{command}");
     }
     let scope = |cmd| ShellTopicScope::for_command(&dir.0, &CommandLine::parse(cmd)).unwrap();
@@ -542,9 +544,13 @@ async fn shell_hard_redlines_precede_both_rules_and_topic_approval() {
             timeout: Duration::from_secs(60),
         };
         let (verdict, audit) = policy
-            .authorize(&context("shell", json!({})), &request, |_| {
-                panic!("topic grants must not be consulted for {command}")
-            })
+            .authorize(
+                &context("shell", json!({})),
+                &request,
+                None,
+                &Owners::default(),
+                |_| panic!("topic grants must not be consulted for {command}"),
+            )
             .await;
         assert!(
             matches!(verdict, Verdict::Ask { once: true, .. }),
@@ -561,17 +567,25 @@ async fn shell_hard_redlines_precede_both_rules_and_topic_approval() {
         timeout: Duration::from_secs(60),
     };
     let (verdict, audit) = policy
-        .authorize(&context("shell", json!({})), &request, |_| {
-            panic!("an ask rule must take precedence over a topic grant")
-        })
+        .authorize(
+            &context("shell", json!({})),
+            &request,
+            None,
+            &Owners::default(),
+            |_| panic!("an ask rule must take precedence over a topic grant"),
+        )
         .await;
     assert_eq!(verdict, Verdict::ask("命中 shell.ask 规则", true));
     assert_eq!(audit, None);
     policy.mode = ApprovalMode::Auto;
     let (verdict, audit) = policy
-        .authorize(&context("shell", json!({})), &request, |_| {
-            panic!("an ask rule must take precedence over a topic grant")
-        })
+        .authorize(
+            &context("shell", json!({})),
+            &request,
+            None,
+            &Owners::default(),
+            |_| panic!("an ask rule must take precedence over a topic grant"),
+        )
         .await;
     assert_eq!(verdict, Verdict::ask("命中 shell.ask 规则", true));
     assert_eq!(audit, Some("rule"));
@@ -798,7 +812,9 @@ async fn exhausted_glob_scan_requires_a_judge_before_routine_approval() {
         timeout: Duration::from_secs(1),
     };
     assert_eq!(
-        policy.authorize(&ctx, &request, |_| false).await,
+        policy
+            .authorize(&ctx, &request, None, &Owners::default(), |_| false)
+            .await,
         (Verdict::Allow("auto"), Some("routine"))
     );
     for index in 0..4097 {
@@ -806,7 +822,9 @@ async fn exhausted_glob_scan_requires_a_judge_before_routine_approval() {
     }
     for command in [command, "mkdir missing*/new"] {
         let request = cortana_shell::ApprovalRequest { command, ..request };
-        let (verdict, outcome) = policy.authorize(&ctx, &request, |_| false).await;
+        let (verdict, outcome) = policy
+            .authorize(&ctx, &request, None, &Owners::default(), |_| false)
+            .await;
         assert!(
             matches!(verdict, Verdict::Ask { once: false, .. }),
             "{command}: {verdict:?}"
@@ -967,7 +985,7 @@ async fn browser_judge_allows_routine_actions_at_either_stage() {
             review: review.clone(),
         };
         assert_eq!(
-            review_browser_action(&judge, &ctx, "edge", &target, None).await,
+            review_browser_action(&judge, &ctx, "edge", &target, None, &Owners::default()).await,
             SiteActionReview::Allow
         );
         let fast = fast.requests.lock().unwrap();
@@ -1073,7 +1091,7 @@ async fn shell_judges_check_the_requested_outcome_and_api_target() {
     let fast = Judge::new("allow", 0);
     let judge = AutoJudge::Single(fast.clone());
     assert_eq!(
-        judge::decide(&judge, &ctx, "/tmp", command).await,
+        judge::decide(&judge, &ctx, "/tmp", command, None, &Owners::default()).await,
         ("allow", None)
     );
     let requests = fast.requests.lock().unwrap();
@@ -1128,7 +1146,7 @@ async fn browser_judge_cleans_review_reasons_and_supplies_a_fallback() {
             review: Judge::new(reply, 0),
         };
         assert_eq!(
-            review_browser_action(&judge, &ctx, "edge", &target, None).await,
+            review_browser_action(&judge, &ctx, "edge", &target, None, &Owners::default()).await,
             SiteActionReview::Ask {
                 summary: None,
                 reason: Some(expected.into())
@@ -1157,7 +1175,7 @@ async fn browser_judge_asks_when_the_tape_or_either_stage_fails() {
             review: review.clone(),
         };
         assert_eq!(
-            review_browser_action(&judge, &ctx, "edge", &target, None).await,
+            review_browser_action(&judge, &ctx, "edge", &target, None, &Owners::default()).await,
             failed
         );
         assert!(review.requests.lock().unwrap().is_empty());
@@ -1175,7 +1193,7 @@ async fn browser_judge_asks_when_the_tape_or_either_stage_fails() {
         };
         let start = tokio::time::Instant::now();
         assert_eq!(
-            review_browser_action(&judge, &ctx, "edge", &target, None).await,
+            review_browser_action(&judge, &ctx, "edge", &target, None, &Owners::default()).await,
             failed
         );
         if delayed {
@@ -1198,7 +1216,7 @@ async fn browser_judge_asks_when_the_tape_or_either_stage_fails() {
     let fast = Judge::new("allow", 0);
     let judge = AutoJudge::Single(fast.clone());
     assert_eq!(
-        review_browser_action(&judge, &ctx, "edge", &target, None).await,
+        review_browser_action(&judge, &ctx, "edge", &target, None, &Owners::default()).await,
         failed
     );
     assert!(fast.requests.lock().unwrap().is_empty());
@@ -1241,7 +1259,9 @@ async fn shell_judge_reuses_the_blind_prefix_and_shares_one_deadline() {
         fast: fast.clone(),
         review: review.clone(),
     });
-    let (decision, audit) = policy.authorize(&ctx, &request, |_| false).await;
+    let (decision, audit) = policy
+        .authorize(&ctx, &request, None, &Owners::default(), |_| false)
+        .await;
     assert_eq!(audit, Some("ask"));
     assert_eq!(decision, Verdict::ask("Scope unclear", false));
     {
@@ -1257,7 +1277,10 @@ async fn shell_judge_reuses_the_blind_prefix_and_shares_one_deadline() {
     }
     policy.judge = Some(AutoJudge::Single(fast.clone()));
     assert_eq!(
-        policy.authorize(&ctx, &request, |_| false).await.1,
+        policy
+            .authorize(&ctx, &request, None, &Owners::default(), |_| false)
+            .await
+            .1,
         Some("ask")
     );
     assert_eq!(review.requests.lock().unwrap().len(), 1);
@@ -1267,7 +1290,10 @@ async fn shell_judge_reuses_the_blind_prefix_and_shares_one_deadline() {
     });
     let start = tokio::time::Instant::now();
     assert!(matches!(
-        policy.authorize(&ctx, &request, |_| false).await.0,
+        policy
+            .authorize(&ctx, &request, None, &Owners::default(), |_| false)
+            .await
+            .0,
         Verdict::Ask { .. }
     ));
     assert_eq!(start.elapsed(), Duration::from_secs(60));
@@ -1279,7 +1305,9 @@ async fn shell_judge_reuses_the_blind_prefix_and_shares_one_deadline() {
         ..request
     };
     assert_eq!(
-        policy.authorize(&ctx, &routine, |_| false).await,
+        policy
+            .authorize(&ctx, &routine, None, &Owners::default(), |_| false)
+            .await,
         (Verdict::Allow("auto"), Some("routine"))
     );
     assert!(judge.requests.lock().unwrap().is_empty());
@@ -1491,7 +1519,7 @@ async fn browser_evidence_can_veto_a_permissive_classifier() {
         let SiteActionReview::Ask {
             reason: Some(reason),
             ..
-        } = review_browser_action(&judge, &ctx, "browser", &target, None).await
+        } = review_browser_action(&judge, &ctx, "browser", &target, None, &Owners::default()).await
         else {
             panic!("unverified action ran")
         };
@@ -1519,7 +1547,7 @@ async fn browser_second_stage_describes_script_risks_without_echoing_secrets() {
     let SiteActionReview::Ask {
         reason: Some(reason),
         summary: Some(summary),
-    } = review_browser_action(&judge, &ctx, "browser", &target, None).await
+    } = review_browser_action(&judge, &ctx, "browser", &target, None, &Owners::default()).await
     else {
         panic!("missing structured review")
     };
@@ -1577,13 +1605,13 @@ async fn missing_browser_evidence_blocks_only_inspected_interactions() {
     ] {
         target.name = name;
         assert!(
-            matches!(review_browser_action(&judge,&ctx,"browser",&target,None).await, SiteActionReview::Ask{reason:Some(reason),..} if reason == owner_context::UNKNOWN_CONTROL)
+            matches!(review_browser_action(&judge,&ctx,"browser",&target,None,&Owners::default()).await, SiteActionReview::Ask{reason:Some(reason),..} if reason == owner_context::UNKNOWN_CONTROL)
         );
     }
     assert!(fast.requests.lock().unwrap().is_empty());
     target.name = "browser_request";
     assert_eq!(
-        review_browser_action(&judge, &ctx, "browser", &target, None).await,
+        review_browser_action(&judge, &ctx, "browser", &target, None, &Owners::default()).await,
         SiteActionReview::Allow
     );
     assert_eq!(fast.requests.lock().unwrap().len(), 1);

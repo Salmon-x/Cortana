@@ -359,6 +359,45 @@ pub(super) fn strip_interjection_frame(text: &str) -> &str {
         .unwrap_or(text)
 }
 
+/// Visible assistant text in tape order, paired with the assistant entry ID.
+/// Only a successful result in the same batch proves that a reply was sent.
+/// Tool-step narration, reasoning and result bodies are never returned.
+pub fn visible_replies(entries: &[TapeEntry]) -> Vec<(u64, &str)> {
+    let mut replies = Vec::new();
+    let mut pending = HashMap::new();
+    for entry in entries {
+        match &entry.kind {
+            EntryKind::Message(Message::Assistant(msg)) => {
+                pending.clear();
+                if entry.meta["source"] == "retopic" {
+                    continue;
+                }
+                if msg.tool_calls.is_empty() && !msg.content.trim().is_empty() {
+                    replies.push((entry.id, msg.content.as_str()));
+                }
+                for call in &msg.tool_calls {
+                    if call.name == "reply"
+                        && !call.id.is_empty()
+                        && let Some(text) = call.arguments["text"].as_str()
+                        && !text.trim().is_empty()
+                    {
+                        pending.insert(call.id.as_str(), (entry.id, text));
+                    }
+                }
+            }
+            EntryKind::Message(Message::Tool(result)) if result.name == "reply" => {
+                if let Some(reply) = pending.remove(result.call_id.as_str())
+                    && !result.is_error
+                {
+                    replies.push(reply);
+                }
+            }
+            _ => {}
+        }
+    }
+    replies
+}
+
 pub(super) fn dialogue(entry: &TapeEntry) -> Option<(&'static str, &str)> {
     match &entry.kind {
         EntryKind::Message(Message::User(_)) => real_owner(entry).map(|text| ("Owner", text)),
@@ -367,6 +406,60 @@ pub(super) fn dialogue(entry: &TapeEntry) -> Option<(&'static str, &str)> {
         }
         _ => None,
     }
+}
+
+/// Include the separator in the Unicode character budget.
+pub(super) fn head_tail(text: &str, limit: usize, head: usize) -> Cow<'_, str> {
+    const GAP: &str = "\n...\n";
+    if text.chars().nth(limit).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let tail = limit - head - GAP.len();
+    let start = text.char_indices().rev().nth(tail - 1).unwrap().0;
+    Cow::Owned(format!("{}{GAP}{}", prefix(text, head), &text[start..]))
+}
+
+/// Build the same chronological window for single-tape and multi-topic judges.
+pub(super) fn routing_dialogue(entries: &[TapeEntry], active: Option<&str>) -> String {
+    let entries = topic_entries(entries);
+    let mut messages: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.id, "Owner", real_owner(entry)?)))
+        .filter(|(_, _, text)| !text.trim().is_empty())
+        .collect();
+    let opening = messages.first().copied();
+    messages.extend(
+        visible_replies(entries)
+            .into_iter()
+            .map(|(id, text)| (id, "Cortana", text)),
+    );
+    messages.sort_by_key(|(id, _, _)| *id);
+    if messages.len() == 1 && opening.is_some_and(|(_, _, text)| Some(text) == active) {
+        return String::new();
+    }
+
+    let mut remaining = 10_000;
+    let mut lines = Vec::new();
+    for &(id, role, text) in messages.iter().rev().take(20) {
+        let line = format!("{role}: {}\n", head_tail(text, 1_600, 500));
+        let chars = line.chars().count();
+        if chars > remaining {
+            break;
+        }
+        remaining -= chars;
+        lines.push((id, line));
+    }
+    let mut output = String::new();
+    if let Some((id, _, text)) = opening
+        && Some(text) != active
+        && !lines.iter().any(|(kept, _)| *kept == id)
+    {
+        output = format!("First user message: {}\n", head_tail(text, 1_600, 500));
+    }
+    for (_, line) in lines.into_iter().rev() {
+        output.push_str(&line);
+    }
+    output
 }
 
 pub(super) fn prefix(text: &str, chars: usize) -> &str {

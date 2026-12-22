@@ -50,6 +50,14 @@ struct Record {
 }
 
 impl Record {
+    fn owner_activity_at(&self) -> u64 {
+        if self.last_owner_at == 0 {
+            self.created_at
+        } else {
+            self.last_owner_at
+        }
+    }
+
     fn info(&self, now: u64, dormant_after: Duration) -> TopicInfo {
         TopicInfo {
             id: self.id,
@@ -58,7 +66,8 @@ impl Record {
             has_generated_title: self.title.is_some(),
             created_at: self.created_at,
             last_at: self.last_at,
-            dormant: u128::from(now.saturating_sub(self.last_at)) > dormant_after.as_millis(),
+            dormant: u128::from(now.saturating_sub(self.owner_activity_at()))
+                > dormant_after.as_millis(),
             last_channel: self.last_channel.clone(),
             last_owner_channel: self.last_owner_channel.clone(),
             last_owner_at: self.last_owner_at,
@@ -657,8 +666,13 @@ impl Ledger {
     pub(super) fn list(&self, include_dormant: bool) -> Vec<TopicInfo> {
         let now = now();
         let mut records: Vec<_> = self.state.topics.values().collect();
-        records
-            .sort_unstable_by_key(|record| std::cmp::Reverse((record.last_at, record.last_event)));
+        records.sort_unstable_by_key(|record| {
+            std::cmp::Reverse((
+                record.owner_activity_at(),
+                record.last_at,
+                record.last_event,
+            ))
+        });
         records
             .into_iter()
             .map(|record| record.info(now, self.dormant_after))
@@ -949,15 +963,11 @@ impl Topics {
         let mut topics = Vec::with_capacity(legacy.topics.len());
         for record in legacy.topics.into_values() {
             id_to_tape.insert(record.id, record.tape.clone());
+            let last_owner_at = record.owner_activity_at();
             let last_channel = record.last_channel.or_else(|| Some(source.to_owned()));
             let last_owner_channel = record
                 .last_owner_channel
                 .or_else(|| Some(source.to_owned()));
-            let last_owner_at = if record.last_owner_at > 0 {
-                record.last_owner_at
-            } else {
-                record.last_at
-            };
             topics.push(ImportedTopic {
                 tape: record.tape,
                 title: record.title,
@@ -1048,7 +1058,7 @@ impl Topics {
         Ok(true)
     }
 
-    /// List topics, most recently active first.
+    /// List topics by most recent owner activity, breaking ties by other activity.
     pub async fn list(
         &self,
         conversation: &str,
