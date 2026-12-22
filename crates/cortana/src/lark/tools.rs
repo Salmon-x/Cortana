@@ -3,18 +3,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cortana_channel_lark::{ActionableMessage, LarkArchive, Message, ReplyOutcome, Search};
 use cortana_channel_telegram::escape_html;
-use cortana_core::{BoxError, RunContext, Tool, ToolSource, tool};
+use cortana_core::{BoxError, RunContext, Tool, ToolContext, ToolSource, tool};
 use cortana_live::origin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::LarkService;
 use crate::{
+    approvals::DenialKey,
     channels::chat_id,
     claude_prompts::{
         ApprovalChoice, ApprovalOptions, Destination, Owners, html_approval, terminal_approval,
     },
-    policy::hides_command_text,
+    policy::{LarkReplyReview, LarkReplyTarget, hides_command_text, review_lark_reply},
 };
 
 /// Supplies the Lark tools for current owner conversations and tasks.
@@ -60,6 +61,39 @@ impl ToolSource for LarkToolSource {
 fn private_origin(origin: &str) -> bool {
     matches!(origin, crate::CLI_TAPE | crate::desktop::DESKTOP_TAPE)
         || chat_id(origin).is_some_and(|id| id > 0)
+}
+
+async fn eligible_for_auto_reply(owners: &Owners, run: &RunContext, origin: &str) -> bool {
+    if cortana_live::is_task(run) {
+        return false;
+    }
+    if matches!(origin, crate::CLI_TAPE | crate::desktop::DESKTOP_TAPE) {
+        return true;
+    }
+    let Some(uid) = chat_id(origin).filter(|&uid| uid > 0) else {
+        return false;
+    };
+    if !owners
+        .telegram()
+        .is_some_and(|tg| tg.single_owner() == Some(uid))
+    {
+        return false;
+    }
+    if let Some(app) = owners.app() {
+        let policy = app.owner_scope.policy();
+        if policy.enabled && policy.single_owner() != Some(uid) {
+            return false;
+        }
+        if !app
+            .owner_scope
+            .bound_telegram_id(&app.topics)
+            .await
+            .is_ok_and(|bound| bound.is_none_or(|id| id == uid))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone)]
@@ -283,7 +317,7 @@ impl Access {
         let access = self.clone();
         tool(
             "lark_reply",
-            "Request one-time owner approval to reply to this Lark message. The tool rechecks the chat before sending.",
+            "Reply to a Lark message. In the owner's foreground private chat, the tool can send directly after verifying an explicit request to handle or reply to this message. Otherwise it requests one-time owner approval. It rechecks the chat before sending.",
             json!({"type":"object","required":["message_id","text"],"properties":{
                 "message_id":{"type":"string"},"text":{"type":"string"},
                 "prepend_identity":{"type":"boolean","default":true}
@@ -292,13 +326,14 @@ impl Access {
                 let access = access.clone();
                 async move {
                     let args = serde_json::from_value(args)?;
-                    access.reply_to(&ctx.run, args).await
+                    access.reply_to(&ctx, args).await
                 }
             },
         )
     }
 
-    async fn reply_to(&self, run: &RunContext, args: ReplyArgs) -> Result<String, BoxError> {
+    async fn reply_to(&self, ctx: &ToolContext, args: ReplyArgs) -> Result<String, BoxError> {
+        let run = &ctx.run;
         let Self::Owner {
             service,
             owners: Some(owners),
@@ -306,7 +341,7 @@ impl Access {
         else {
             return Err("当前会话无法请求主人批准飞书回复。".into());
         };
-        let (origin, destination) = owners
+        let (origin, _) = owners
             .resolve_destination_with_channel(run)
             .await
             .filter(|(origin, _)| private_origin(origin))
@@ -335,62 +370,67 @@ impl Access {
         if prepend && final_text.trim() == client.config().identity_prefix.trim() {
             return Err("请在身份前缀后填写回复正文。".into());
         }
-        let prefix = if prepend {
-            "已加身份前缀"
+        let denial_key = DenialKey::LarkReply {
+            message_id: message.message_id.clone(),
+        };
+        if let Some(reason) = owners.active_denial(run, &denial_key).await {
+            return Err(reason.into());
+        }
+        let target = LarkReplyTarget {
+            chat_name: &message.chat_name,
+            chat_id: &message.chat_id,
+            chat_mode: &message.chat_mode,
+            sender_name: &message.sender_name,
+            sender_id: &message.sender_id,
+            message_id: &message.message_id,
+            prepend_identity: prepend,
+            reply_text: &final_text,
+        };
+        let mut review = if let Some(judge) = owners.lark_judge()
+            && eligible_for_auto_reply(owners, run, &origin).await
+        {
+            let verdict = review_lark_reply(judge, ctx, &target).await;
+            if let Some(reason) = owners.active_denial(run, &denial_key).await {
+                return Err(reason.into());
+            }
+            verdict
         } else {
-            "按原文发送"
+            LarkReplyReview::Ask { reason: None }
         };
-        let header = format!(
-            "飞书回复审批\n会话 {}（{}）\n发送者 {}（{}）\n原消息 {}\n> {}\n\n发送正文（{prefix}）",
-            line(&message.chat_name, 120),
-            line(&message.chat_id, 120),
-            line(&message.sender_name, 120),
-            line(&message.sender_id, 120),
-            line(&message.message_id, 120),
-            line(&message.content, 300),
-        );
-        let hint = "仅批准这一次发送。回复文字表示拒绝。";
-        let _wait = owners.blocking_approval_guard(run);
-        let answer = match destination {
-            Destination::Html(surface) => {
-                if origin.starts_with("telegram:")
-                    && header.encode_utf16().count() + final_text.encode_utf16().count() + 200
-                        > 4096
-                {
-                    return Err("完整正文超过 Telegram 审批卡片长度。请在桌面或终端审批。".into());
+        // The active conversation or live allowlist can change during either model call.
+        if review == LarkReplyReview::Allow
+            && (owners.active_origin(run) != origin
+                || !eligible_for_auto_reply(owners, run, &origin).await)
+        {
+            review = LarkReplyReview::Ask { reason: None };
+        }
+        if let LarkReplyReview::Ask { reason } = review {
+            let (origin, destination) = owners
+                .resolve_destination_with_channel(run)
+                .await
+                .filter(|(origin, _)| private_origin(origin))
+                .ok_or("审批期间飞书通道或会话权限已变更，请重新确认。")?;
+            let answer = request_reply_approval(
+                owners,
+                run,
+                &origin,
+                destination,
+                &target,
+                &message.content,
+                reason.as_deref(),
+            )
+            .await?;
+            match answer {
+                ApprovalChoice::Allow => (),
+                ApprovalChoice::Deny(note) => {
+                    owners.record_denial(run, denial_key, note.as_deref()).await;
+                    if let Some(reason) = note {
+                        return Err(format!("主人拒绝了飞书回复。{reason}").into());
+                    }
+                    return Err("主人未批准飞书回复。".into());
                 }
-                let body = format!(
-                    "{}\n<pre>{}</pre>",
-                    escape_html(&header),
-                    escape_html(&final_text)
-                );
-                html_approval(
-                    owners,
-                    run,
-                    surface,
-                    &body,
-                    hint,
-                    ApprovalOptions::Once,
-                    &owners.prompt_context(run).await,
-                )
-                .await?
+                _ => return Err("主人未批准飞书回复。".into()),
             }
-            Destination::Terminal(terminal) => {
-                terminal_approval(
-                    terminal,
-                    format!("{header}\n{final_text}"),
-                    hint,
-                    ApprovalOptions::Once,
-                )
-                .await?
-            }
-        };
-        match answer {
-            ApprovalChoice::Allow => (),
-            ApprovalChoice::Deny(Some(reason)) => {
-                return Err(format!("主人拒绝了飞书回复。{reason}").into());
-            }
-            _ => return Err("主人未批准飞书回复。".into()),
         }
         if !owners.is_run_authorized(run).await || !service.is_current(&active) {
             return Err("审批期间飞书通道或会话权限已变更，请重新确认。".into());
@@ -403,6 +443,68 @@ impl Access {
         match client.send_manual_reply(&item, &final_text).await? {
             ReplyOutcome::Sent(id) => Ok(format!("已发送飞书回复，消息 ID {id}。")),
             ReplyOutcome::Blocked(reason) => Err(format!("已取消飞书回复。{reason}").into()),
+        }
+    }
+}
+
+async fn request_reply_approval(
+    owners: &Owners,
+    run: &RunContext,
+    origin: &str,
+    destination: Destination<'_>,
+    target: &LarkReplyTarget<'_>,
+    original: &str,
+    reason: Option<&str>,
+) -> Result<ApprovalChoice, BoxError> {
+    let final_text = target.reply_text;
+    let prefix = if target.prepend_identity {
+        "已加身份前缀"
+    } else {
+        "按原文发送"
+    };
+    let reason = reason.map_or_else(String::new, |text| format!("\n原因：{text}"));
+    let header = format!(
+        "飞书回复审批{reason}\n会话 {}（{}）\n发送者 {}（{}）\n原消息 {}\n> {}\n\n发送正文（{prefix}）",
+        line(target.chat_name, 120),
+        line(target.chat_id, 120),
+        line(target.sender_name, 120),
+        line(target.sender_id, 120),
+        line(target.message_id, 120),
+        line(original, 300),
+    );
+    let hint = "仅批准这一次发送。回复文字表示拒绝。";
+    let _wait = owners.blocking_approval_guard(run);
+    match destination {
+        Destination::Html(surface) => {
+            if origin.starts_with("telegram:")
+                && header.encode_utf16().count() + final_text.encode_utf16().count() + 200 > 4096
+            {
+                return Err("完整正文超过 Telegram 审批卡片长度。请在桌面或终端审批。".into());
+            }
+            let body = format!(
+                "{}\n<pre>{}</pre>",
+                escape_html(&header),
+                escape_html(final_text)
+            );
+            html_approval(
+                owners,
+                run,
+                surface,
+                &body,
+                hint,
+                ApprovalOptions::Once,
+                &owners.prompt_context(run).await,
+            )
+            .await
+        }
+        Destination::Terminal(terminal) => {
+            terminal_approval(
+                terminal,
+                format!("{header}\n{final_text}"),
+                hint,
+                ApprovalOptions::Once,
+            )
+            .await
         }
     }
 }

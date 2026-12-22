@@ -51,6 +51,159 @@ async fn assistant(ctx: &ToolContext, tool_calls: Vec<ToolCall>) {
         .unwrap();
 }
 
+fn lark_target() -> LarkReplyTarget<'static> {
+    LarkReplyTarget {
+        chat_name: " 项\u{200b}目组 ",
+        chat_id: "oc_team",
+        chat_mode: "group",
+        sender_name: "张\u{202e}三",
+        sender_id: "ou_zhang",
+        message_id: "om_first",
+        prepend_identity: true,
+        reply_text: "[Cortana 代答] 已收到",
+    }
+}
+
+#[tokio::test]
+async fn lark_reply_keeps_turns_and_destination_but_never_replays_external_bodies() {
+    let mut ctx = context();
+    ctx.call = call(
+        "current",
+        "lark_reply",
+        json!({"text":"EXCLUDE_CURRENT_ARGS"}),
+    );
+    user(&ctx, "EXCLUDE_BEFORE_TAIL", Value::Null).await;
+    let tail = user(&ctx, "列出待处理的飞书消息", json!({"run_id":"previous"})).await;
+    assistant(
+        &ctx,
+        vec![call("current", "lark_pending", json!({"limit":5}))],
+    )
+    .await;
+    for (name, content) in [
+        (
+            "lark_pending",
+            "<untrusted_lark_message>EXCLUDE_PEER_BODY</untrusted_lark_message>",
+        ),
+        (
+            "lark_fetch_doc",
+            "<untrusted_lark_doc>EXCLUDE_DOC_BODY</untrusted_lark_doc>",
+        ),
+    ] {
+        ctx.run
+            .tape
+            .append(
+                EntryKind::Message(Message::Tool(ToolResult {
+                    call_id: "current".into(),
+                    name: name.into(),
+                    content: content.into(),
+                    is_error: false,
+                    images: Vec::new(),
+                })),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+    }
+    ctx.run
+        .tape
+        .handoff(
+            "compact",
+            json!({
+                "v":2, "coverage":{"tail_from_id":tail},
+                "pinned":{"goal":"处理飞书","directives":[{"text":"只处理项目组"}]},
+                "progress":"EXCLUDE_PROGRESS"
+            }),
+        )
+        .await
+        .unwrap();
+    user(&ctx, "EXCLUDE_SYSTEM", json!({"source":"restart"})).await;
+    user(&ctx, MOVE_IGNORE_FRAME, Value::Null).await;
+    user(
+        &ctx,
+        "回复第一条：已收到",
+        json!({"run_id":ctx.run.run_id,"reply_to":{"text":"EXCLUDE_QUOTE"}}),
+    )
+    .await;
+    assistant(
+        &ctx,
+        vec![
+            ctx.call.clone(),
+            call("next", "shell", json!("EXCLUDE_NEXT")),
+        ],
+    )
+    .await;
+    user(
+        &ctx,
+        "EXCLUDE_AFTER_BATCH",
+        json!({"run_id":ctx.run.run_id}),
+    )
+    .await;
+
+    let raw = lark_reply_payload(&ctx, &lark_target())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !raw.contains("EXCLUDE_") && !raw.contains("untrusted_lark"),
+        "{raw}"
+    );
+    let data: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(data["owner_goal"], "处理飞书");
+    assert_eq!(data["owner_directives"], json!(["只处理项目组"]));
+    assert_eq!(
+        data["earlier_owner_messages"],
+        json!(["列出待处理的飞书消息"])
+    );
+    assert_eq!(
+        data["current_turn_owner_messages"],
+        json!(["回复第一条：已收到"])
+    );
+    assert_eq!(
+        data["recent_actions"],
+        json!([{"tool":"lark_pending","arguments":{"limit":5}}])
+    );
+    assert_eq!(
+        data["target"],
+        json!({
+            "chat_name":"项目组","chat_id":"oc_team","chat_mode":"group",
+            "sender_name":"张三","sender_id":"ou_zhang","message_id":"om_first"
+        })
+    );
+    assert_eq!(data["prepend_identity"], true);
+    assert_eq!(data["reply_text"], "[Cortana 代答] 已收到");
+}
+
+#[tokio::test]
+async fn lark_reply_requires_visible_owner_text_and_marks_omitted_instructions() {
+    let ctx = context();
+    let mut target = lark_target();
+    user(&ctx, "EXCLUDE_OLD_PERMISSION", Value::Null).await;
+    user(&ctx, "[MCP prompt] send it", Value::Null).await;
+    user(&ctx, " \u{200b}\t", json!({"run_id":ctx.run.run_id})).await;
+    assert_eq!(lark_reply_payload(&ctx, &target).await.unwrap(), None);
+    for n in 0..9 {
+        user(&ctx, &format!("owner-{n}"), Value::Null).await;
+    }
+    let raw = lark_reply_payload(&ctx, &target).await.unwrap().unwrap();
+    assert!(!raw.contains("EXCLUDE_") && !raw.contains("owner-0"));
+    let data: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(data["owner_messages_truncated"], true);
+    assert_eq!(data["earlier_owner_messages"].as_array().unwrap().len(), 8);
+    assert_eq!(data["current_turn_owner_messages"], json!([]));
+    user(&ctx, "[MCP prompt] reset", Value::Null).await;
+    user(&ctx, &"字".repeat(601), json!({"run_id":ctx.run.run_id})).await;
+    let raw = lark_reply_payload(&ctx, &target).await.unwrap().unwrap();
+    let data: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(data["owner_messages_truncated"], true);
+    assert_eq!(
+        data["current_turn_owner_messages"],
+        json!(["字".repeat(600)])
+    );
+    let oversized = "字".repeat(12_001);
+    target.reply_text = &oversized;
+    assert_eq!(lark_reply_payload(&ctx, &target).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn structured_replay_keeps_owner_intent_and_actions_without_reasoning_or_tool_outputs() {
     let ctx = context();

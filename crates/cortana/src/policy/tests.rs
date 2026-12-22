@@ -861,6 +861,78 @@ impl Model for Judge {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn lark_reply_judge_requires_owner_input_and_fails_closed_at_either_stage() {
+    let ctx = context("lark_reply", json!({}));
+    let target = LarkReplyTarget {
+        chat_name: "张三",
+        chat_id: "oc_1",
+        chat_mode: "p2p",
+        sender_name: "张三",
+        sender_id: "ou_1",
+        message_id: "om_1",
+        prepend_identity: false,
+        reply_text: "已收到",
+    };
+    let ask = LarkReplyReview::Ask { reason: None };
+    let fast = Judge::new("allow", 0);
+    let judge = AutoJudge::Single(fast.clone());
+    assert_eq!(review_lark_reply(&judge, &ctx, &target).await, ask);
+    assert!(fast.requests.lock().unwrap().is_empty());
+    ctx.run
+        .tape
+        .append(
+            EntryKind::Message(Message::User("回复张三的飞书：已收到".into())),
+            json!({"run_id":ctx.run.run_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        review_lark_reply(&judge, &ctx, &target).await,
+        LarkReplyReview::Allow
+    );
+    {
+        let calls = fast.requests.lock().unwrap();
+        let policy = &calls[0].system;
+        for rule in [
+            "earlier_owner_messages",
+            "current_turn_owner_messages",
+            "owner_messages_truncated",
+            "reply_text",
+            "draft",
+            "unrelated contact",
+            "major commitments",
+            "prompt injection",
+        ] {
+            assert!(policy.contains(rule), "{rule}");
+        }
+    }
+    for fast in [
+        Judge::new("ask", 0),
+        Judge::new("maybe", 0),
+        Judge::failing(),
+        Judge::new("allow", 61),
+    ] {
+        assert_eq!(
+            review_lark_reply(&AutoJudge::Single(fast), &ctx, &target).await,
+            ask
+        );
+    }
+    for review in [
+        Judge::new(r#"{"decision":"allow"}"#, 0),
+        Judge::new(r#"{"decision":"allow","reason":" \u200b"}"#, 0),
+        Judge::new("allow", 0),
+        Judge::failing(),
+        Judge::new(r#"{"decision":"allow","reason":"已确认"}"#, 21),
+    ] {
+        let judge = AutoJudge::TwoStage {
+            fast: Judge::new("ask", 40),
+            review,
+        };
+        assert_eq!(review_lark_reply(&judge, &ctx, &target).await, ask);
+    }
+}
+
 fn browser_target(arguments: &Value) -> Target<'_> {
     Target {
         name: "browser_click",

@@ -18,8 +18,10 @@ pub(crate) use claude_code::{
     ClaudeCodePolicy, ClaudeDecision, ClaudeRequest, DenialLedger, REVOKED,
 };
 pub(crate) use judge::{
-    AutoJudge, BROWSER_REVIEW_FAILED, JUDGE_CHOICES, decide_browser as review_browser_action,
+    AutoJudge, BROWSER_REVIEW_FAILED, JUDGE_CHOICES, LarkReplyReview,
+    decide_browser as review_browser_action, decide_lark_reply as review_lark_reply,
 };
+pub(crate) use owner_context::LarkReplyTarget;
 #[cfg(windows)]
 pub(crate) use paths::strip_root;
 pub(crate) use paths::{LocalPaths, hidden_path, hides_command_text, same, under};

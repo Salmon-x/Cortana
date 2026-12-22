@@ -46,6 +46,7 @@ pub(super) struct Owners {
     topics: OnceLock<(Topics, Hub)>,
     app: OnceLock<Weak<App>>,
     browser_judge: OnceLock<AutoJudge>,
+    lark_judge: OnceLock<AutoJudge>,
     claude_code: OnceLock<ClaudeCodePolicy>,
     /// Fallback for Claude Code refusals that could not be written to the tape.
     pub(super) claude_denials: DenialLedger,
@@ -89,6 +90,16 @@ impl Owners {
     /// The configured browser action judge, if the application installed one.
     pub(super) fn browser_judge(&self) -> Option<&AutoJudge> {
         self.browser_judge.get()
+    }
+
+    /// Installs the intent judge for owner-requested Lark replies.
+    pub(super) fn set_lark_judge(&self, judge: AutoJudge) {
+        let _ = self.lark_judge.set(judge);
+    }
+
+    /// The configured Lark reply judge, if the application installed one.
+    pub(super) fn lark_judge(&self) -> Option<&AutoJudge> {
+        self.lark_judge.get()
     }
 
     pub(super) fn bind_app(&self, app: &Arc<App>) {

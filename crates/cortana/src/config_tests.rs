@@ -142,7 +142,8 @@ fn browser_judge_prefers_openai_shell_then_topic_then_main_for_enabled_site_serv
             (key == "HOME").then(|| HOME.into())
         })
         .unwrap();
-        let fast = crate::browser_judge_config(&config).unwrap();
+        assert!(crate::browser_judge_enabled(&config));
+        let fast = crate::fast_judge_config(&config);
         assert_eq!(fast.model, expected);
         assert!(!fast.echo_reasoning);
         assert!(!fast.extra.contains_key("reasoning_effort"));
@@ -153,7 +154,7 @@ fn browser_judge_prefers_openai_shell_then_topic_then_main_for_enabled_site_serv
         &format!("{mcp}enabled = false\n"),
     ] {
         let config = parse(&format!("{MINIMAL}{mcp}"), false).unwrap();
-        assert!(crate::browser_judge_config(&config).is_none());
+        assert!(!crate::browser_judge_enabled(&config));
     }
 }
 
@@ -417,7 +418,7 @@ fn data_dir_resolves_relative_to_config_dir() {
 #[test]
 fn claude_code_approval_is_independent_and_never_unconditional() {
     let disabled = parse(MINIMAL, false).unwrap();
-    assert!(crate::claude_code_judge_config(&disabled).is_none());
+    assert!(!crate::claude_code_judge_enabled(&disabled));
     for (settings, expected) in [
         ("", "example-model"),
         ("[topic]\nmodel = 'topic-fast'", "topic-fast"),
@@ -434,13 +435,14 @@ fn claude_code_approval_is_independent_and_never_unconditional() {
         })
         .unwrap();
         assert_eq!(config.claude_code_approval, ClaudeCodeApproval::Auto);
-        let fast = crate::claude_code_judge_config(&config).unwrap();
+        assert!(crate::claude_code_judge_enabled(&config));
+        let fast = crate::fast_judge_config(&config);
         assert_eq!(fast.model, expected);
         assert!(!fast.echo_reasoning && !fast.extra.contains_key("reasoning_effort"));
     }
     let ask = parse(&format!("{MINIMAL}[claude_code]\napproval='ask'"), false).unwrap();
     assert_eq!(ask.claude_code_approval, ClaudeCodeApproval::Ask);
-    assert!(crate::claude_code_judge_config(&ask).is_none());
+    assert!(!crate::claude_code_judge_enabled(&ask));
     assert!(
         parse_error(&format!("{MINIMAL}[claude_code]\napproval='allow'"), false).contains("allow")
     );

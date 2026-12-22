@@ -4469,3 +4469,142 @@ async fn lark_reply_displays_exact_text_requires_approval_and_rechecks_the_chat_
     );
     gui.close().await;
 }
+
+#[tokio::test]
+async fn lark_reply_shows_review_reason_and_respects_denial_until_the_next_owner_turn() {
+    let temp = Temp::new();
+    let fake = LarkFixture::new(&temp);
+    fs::write(
+        temp.0.join("config.toml"),
+        format!(
+            "{BASE_CONFIG}[lark]\ncommand = {}\nauto_reply = false\n",
+            json!(fake.command())
+        ),
+    )
+    .unwrap();
+    fake.response(
+        "chats",
+        json!({"ok":true,"data":{"chats":[
+            {"chat_id":"oc_1","name":"张三","chat_mode":"p2p"},
+            {"chat_id":"oc_2","name":"李四","chat_mode":"p2p"}
+        ]}}),
+    );
+    for id in ["1", "2"] {
+        fake.messages(
+            &format!("oc_{id}"),
+            vec![lark_message(id, "ou_peer", "原文 <仅供主人查看>")],
+        );
+    }
+    let reply = |id: &str, text: &str| {
+        Step::Calls(vec![call(
+            "lark_reply",
+            json!({"message_id":id,"text":text}),
+        )])
+    };
+    let script = Script::new([
+        reply("lark:1", "收到"),
+        reply("1", "改写"),
+        reply("lark:1", "再次改写"),
+        Step::Reply("已停止"),
+        reply("1", "收到"),
+        Step::Reply("已发送"),
+        reply("2", "收到"),
+        Step::Reply("已确认发送"),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, script, false).await;
+    let fast = Script::new([Step::Reply("ask"), Step::Reply("allow"), Step::Reply("ask")]);
+    let review = Script::new([
+        Step::Reply(r#"{"decision":"ask","reason":"只要求起草，\n请\u200b确认发送。"}"#),
+        Step::Reply(r#"{"decision":"ask","reason":"仅要求总结，未授权发送。"}"#),
+    ]);
+    gui.server.outbox.0.set_lark_judge(AutoJudge::TwoStage {
+        fast: fast.clone(),
+        review: review.clone(),
+    });
+    let archive = cortana_channel_lark::LarkArchive::open(temp.0.join("lark"))
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(20), async {
+        for id in ["1", "2"] {
+            while archive.show_context(id, 0, 0).await.unwrap().is_none() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    gui.send("draft", "只给张三的飞书起草回复，先给我看").await;
+    let prompt = gui.event("prompt").await;
+    let html = prompt["html"].as_str().unwrap();
+    assert!(html.contains("原因：只要求起草， 请确认发送。"));
+    assert!(html.contains("原文 &lt;仅供主人查看&gt;"));
+    assert!(html.contains("<pre>[Cortana 代答] 收到</pre>"));
+    assert_eq!(
+        prompt["buttons"],
+        json!([[{"label":"允许","data":"allow"},{"label":"拒绝","data":"deny"}]])
+    );
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id":prompt["prompt_id"],"text":"先别发"})),
+    )
+    .await;
+    assert_eq!(gui.event("tool_finished").await["is_error"], true);
+    for _ in 0..2 {
+        let result = gui
+            .find(|frame| matches!(frame["event"].as_str(), Some("prompt" | "tool_finished")))
+            .await;
+        assert_eq!(result["is_error"], true, "{result}");
+        let output = result["output"].as_str().unwrap();
+        assert!(output.contains("主人已拒绝同一操作") && output.contains("先别发"));
+    }
+    gui.event("turn_finished").await;
+    assert_eq!(fast.requests.lock().unwrap().len(), 1);
+    assert_eq!(fake.calls("reply"), 0);
+
+    gui.send("send", "现在回复张三的飞书：收到").await;
+    assert_eq!(gui.event("tool_finished").await["is_error"], false);
+    gui.event("turn_finished").await;
+    assert!(gui.saved.iter().all(|frame| frame["event"] != "prompt"));
+    assert_eq!(fake.calls("reply"), 1);
+    assert_eq!(fast.requests.lock().unwrap().len(), 2);
+
+    gui.send("summary", "看看李四的飞书，只总结一下").await;
+    let prompt = gui.event("prompt").await;
+    assert!(
+        prompt["html"]
+            .as_str()
+            .unwrap()
+            .contains("原因：仅要求总结，未授权发送。")
+    );
+    assert_eq!(fake.calls("reply"), 1);
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id":prompt["prompt_id"],"button":"allow"})),
+    )
+    .await;
+    assert_eq!(gui.event("tool_finished").await["is_error"], false);
+    gui.event("turn_finished").await;
+    assert_eq!(fake.calls("reply"), 2);
+    assert_eq!(review.requests.lock().unwrap().len(), 2);
+    {
+        let requests = fast.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            let [Message::User(raw)] = request.messages.as_slice() else {
+                panic!("missing payload")
+            };
+            assert!(!raw.contains("仅供主人查看"));
+            let data: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(data["reply_text"], "[Cortana 代答] 收到");
+            assert_eq!(
+                data["current_turn_owner_messages"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+    gui.close().await;
+}

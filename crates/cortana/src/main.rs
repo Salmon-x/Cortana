@@ -161,12 +161,9 @@ async fn run_command(
     } else {
         JudgeKind::OpenAi
     };
-    let claude_fast = (command != Command::Dream)
-        .then(|| claude_code_judge_config(&config))
-        .flatten();
-    let browser_fast = (command != Command::Dream)
-        .then(|| browser_judge_config(&config))
-        .flatten();
+    let action_fast = fast_judge_config(&config);
+    let judge_claude = claude_code_judge_enabled(&config);
+    let judge_browser = browser_judge_enabled(&config);
     let resources = async {
         let judge = (command != Command::Dream).then(|| build_judge(config.judge, &config.openai));
         let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai.clone())?);
@@ -234,6 +231,15 @@ async fn run_command(
     };
     let terminal = (command == Command::Chat).then(Terminal::default);
     let owners = Arc::new(Owners::new(desktop.clone(), terminal.clone()));
+    // Desktop can enable Lark after startup. All three policies use the same model pair.
+    let action_judge = AutoJudge::TwoStage {
+        fast: Arc::new(OpenAiModel::new(action_fast)?),
+        review: model.clone(),
+    };
+    owners.set_lark_judge(action_judge.clone());
+    if judge_browser {
+        owners.set_browser_judge(action_judge.clone());
+    }
     let outbox = Arc::new(RouterOutbox(owners.clone()));
     let configured_shell_mode = config.shell.as_ref().map(|shell| shell.approval.mode());
     let configured_claude_code = config.claude_code.is_some();
@@ -246,7 +252,6 @@ async fn run_command(
         {
             local.paths.set_shell_home(std::path::Path::new(home));
         }
-        let fast = claude_fast.map(OpenAiModel::new).transpose()?;
         owners.set_claude_code_policy(ClaudeCodePolicy {
             local,
             shell_rules: config
@@ -256,10 +261,7 @@ async fn run_command(
                 .unwrap_or_default(),
             shell_mode: configured_shell_mode.unwrap_or(crate::policy::ApprovalMode::Auto),
             approval: config.claude_code_approval,
-            judge: fast.map(|fast| AutoJudge::TwoStage {
-                fast: Arc::new(fast),
-                review: model.clone(),
-            }),
+            judge: judge_claude.then_some(action_judge),
         });
     }
     let claude_code = config
@@ -290,12 +292,6 @@ async fn run_command(
                 }),
             )
         });
-    if let Some(fast) = browser_fast {
-        owners.set_browser_judge(AutoJudge::TwoStage {
-            fast: Arc::new(OpenAiModel::new(fast)?),
-            review: model.clone(),
-        });
-    }
     let mcp = config
         .mcp
         .map(|settings| Mcp::open(settings, owners.clone()))
@@ -452,17 +448,15 @@ fn build_configured_judge(config: JudgeConfig) -> Result<Arc<dyn Model>, BoxErro
     })
 }
 
-fn browser_judge_config(config: &Config) -> Option<OpenAiConfig> {
-    let mcp = config.mcp.as_ref()?;
-    if !mcp.servers.iter().any(|server| server.sites) {
-        return None;
-    }
-    Some(fast_judge_config(config))
+fn browser_judge_enabled(config: &Config) -> bool {
+    config
+        .mcp
+        .as_ref()
+        .is_some_and(|mcp| mcp.servers.iter().any(|server| server.sites))
 }
 
-fn claude_code_judge_config(config: &Config) -> Option<OpenAiConfig> {
-    (config.claude_code.is_some() && config.claude_code_approval == ClaudeCodeApproval::Auto)
-        .then(|| fast_judge_config(config))
+fn claude_code_judge_enabled(config: &Config) -> bool {
+    config.claude_code.is_some() && config.claude_code_approval == ClaudeCodeApproval::Auto
 }
 
 fn fast_judge_config(config: &Config) -> OpenAiConfig {

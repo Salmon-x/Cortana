@@ -50,7 +50,9 @@ pub(super) enum Host {
     Legacy,
 }
 
-type Observer = Box<dyn Fn(PollStatus) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+/// Reports transport polling state to the channel host.
+pub(super) type Observer =
+    Box<dyn Fn(PollStatus) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// A channel that can run under either application host.
 #[async_trait]
@@ -59,6 +61,10 @@ pub(super) trait Channel: Send + Sync {
     fn name(&self) -> &'static str;
     /// Whether the channel serves this conversation tape.
     fn owns(&self, tape: &str) -> bool;
+    /// The single owner verified by the channel's live allowlist, if any.
+    fn single_owner(&self) -> Option<i64> {
+        None
+    }
     /// Owner prompt surface for this conversation, when it belongs to this channel.
     fn html_surface(&self, tape: &str) -> Option<HtmlSurface<'static>>;
     /// Deliver Markdown to an origin this channel serves.
@@ -100,6 +106,10 @@ impl Channel for Telegram {
 
     fn owns(&self, tape: &str) -> bool {
         chat_id(tape).is_some_and(|id| self.client.allows_chat(id))
+    }
+
+    fn single_owner(&self) -> Option<i64> {
+        self.client.single_allowed_user()
     }
 
     fn html_surface(&self, tape: &str) -> Option<HtmlSurface<'static>> {

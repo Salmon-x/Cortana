@@ -10,8 +10,8 @@ use cortana_channel_lark::{
     ActionStatus, ActionableMessage, Chat, Handler, LarkCli, LarkClient, LarkConfig, reply_key,
 };
 use cortana_core::{
-    AssistantMessage, BoxError, Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Message, Model,
-    RunContext, Tape, ToolCall, ToolContext, ToolSource,
+    AssistantMessage, BoxError, Delta, EntryKind, InMemoryTapeStore, LlmRequest, LlmResponse,
+    Message, Model, RunContext, Tape, ToolCall, ToolContext, ToolError, ToolSource,
 };
 use cortana_live::{LiveConfig, TaskRetryPolicy};
 use cortana_memory::{DreamSource, Memory};
@@ -27,6 +27,7 @@ use crate::{
     claude_prompts::Owners,
     config::LarkSetup,
     desktop::{DESKTOP_TAPE, Desktop},
+    policy::AutoJudge,
     test_support::{LarkFixture, Temp, lark_message},
 };
 
@@ -730,13 +731,12 @@ async fn manual_lark_reply_rejects_invalid_targets_and_prefix_only_text_before_p
 
     let (desktop, mut frames) = Desktop::channel();
     let owners = Arc::new(Owners::new(Some(desktop), None));
+    let judge = Arc::new(Script::default());
+    owners.set_lark_judge(AutoJudge::Single(judge.clone()));
     let tools = LarkToolSource::new(service, Some(owners));
-    let run = RunContext {
-        run_id: "manual-lark-reply".into(),
-        tape: Tape::new(DESKTOP_TAPE, Arc::new(InMemoryTapeStore::default())),
-        state: Arc::default(),
-        step: 1,
-    };
+    let run = reply_context(DESKTOP_TAPE, "peer", "回复这条飞书")
+        .await
+        .run;
     let reply = tools
         .tools(&run)
         .await
@@ -754,6 +754,9 @@ async fn manual_lark_reply_rejects_invalid_targets_and_prefix_only_text_before_p
     };
     let deadline = Duration::from_secs(5);
     for (id, text, reason) in [
+        ("missing", "正文", "找不到这条飞书消息"),
+        ("peer", "  ", "回复正文必须非空"),
+        ("peer", "收到\u{200b}", "回复正文必须非空"),
         ("owner", "正文", "请指定一条有有效时间的飞书联系人消息"),
         (
             "invalid_time",
@@ -779,5 +782,306 @@ async fn manual_lark_reply_rejects_invalid_targets_and_prefix_only_text_before_p
         assert!(result.unwrap_err().to_string().contains(reason), "{id}");
         assert!(frames.try_recv().is_err());
     }
+    assert!(judge.requests.lock().unwrap().is_empty());
     assert_eq!(fixture.calls("reply"), 0);
+}
+
+async fn reply_service(temp: &Temp, fixture: &LarkFixture, ids: &[&str]) -> LarkService {
+    let service = LarkService::new(&temp.0, 28800);
+    service.configure(Some(LarkSetup {
+        enabled: true,
+        command: fixture.command().display().to_string(),
+        config: config(temp, fixture),
+    }));
+    let active = service.enabled().unwrap();
+    let client = active.client().await.unwrap();
+    for id in ids {
+        seed(client, fixture, id, "EXCLUDE_LARK_BODY").await;
+    }
+    service
+}
+
+async fn reply_context(origin: &str, id: &str, input: &str) -> ToolContext {
+    let tape = Tape::new(origin, Arc::new(InMemoryTapeStore::default()));
+    if !input.is_empty() {
+        tape.append(
+            EntryKind::Message(Message::User(input.into())),
+            json!({"run_id":"turn"}),
+        )
+        .await
+        .unwrap();
+    }
+    ToolContext {
+        run: RunContext {
+            tape,
+            run_id: "turn".into(),
+            state: Arc::default(),
+            step: 1,
+        },
+        call: ToolCall {
+            id: "call".into(),
+            name: "lark_reply".into(),
+            arguments: json!({"message_id":id,"text":"收到","prepend_identity":false}),
+        },
+    }
+}
+
+async fn invoke_reply(
+    service: &LarkService,
+    owners: &Arc<Owners>,
+    ctx: &ToolContext,
+) -> Result<String, ToolError> {
+    LarkToolSource::new(service.clone(), Some(owners.clone()))
+        .tools(&ctx.run)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.spec().name == "lark_reply")
+        .unwrap()
+        .call(ctx, ctx.call.arguments.clone())
+        .await
+}
+
+async fn expect_reply_card(
+    service: &LarkService,
+    owners: &Arc<Owners>,
+    ctx: &ToolContext,
+    frames: &mut tokio::sync::mpsc::UnboundedReceiver<Option<Value>>,
+) {
+    let prompt = tokio::select! {
+        result = invoke_reply(service, owners, ctx) => panic!("expected approval, got {result:?}"),
+        frame = frames.recv() => frame.unwrap().unwrap(),
+        () = time::sleep(Duration::from_secs(70)) => panic!("missing approval"),
+    };
+    assert_eq!(prompt["event"], "prompt");
+    assert_eq!(
+        prompt["buttons"],
+        json!([[{"label":"允许","data":"allow"},{"label":"拒绝","data":"deny"}]])
+    );
+    assert!(
+        prompt["html"]
+            .as_str()
+            .unwrap()
+            .starts_with("飞书回复审批\n会话")
+    );
+    assert_eq!(
+        frames.try_recv().unwrap().unwrap()["event"],
+        "prompt_closed"
+    );
+}
+
+#[tokio::test]
+async fn lark_reply_reviewed_allow_still_refreshes_the_chat_and_blocks_peer_updates() {
+    let temp = Temp::new();
+    let fixture = LarkFixture::new(&temp);
+    let service = reply_service(&temp, &fixture, &["ok", "stale"]).await;
+    let (desktop, mut frames) = Desktop::channel();
+    let owners = Arc::new(Owners::new(Some(desktop), Some(Default::default())));
+    let fast = Arc::new(Script::default());
+    let review = Arc::new(Script::default());
+    fast.set([Ok(answer("ask")), Ok(answer("allow"))]);
+    review.set([Ok(answer(
+        r#"{"decision":"allow","reason":"主人已明确要求回复"}"#,
+    ))]);
+    owners.set_lark_judge(AutoJudge::TwoStage {
+        fast: fast.clone(),
+        review: review.clone(),
+    });
+
+    let ctx = reply_context(crate::CLI_TAPE, "ok", "回复飞书 ok：收到").await;
+    let sent = time::timeout(
+        Duration::from_secs(10),
+        invoke_reply(&service, &owners, &ctx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(sent.contains("已发送飞书回复"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&fixture.args("reply")[9]).unwrap(),
+        json!({"text":"收到"})
+    );
+    fixture.messages(
+        "oc_stale",
+        vec![
+            lark_message("stale", "ou_peer", "EXCLUDE_LARK_BODY"),
+            lark_message("new", "ou_peer", "更新"),
+        ],
+    );
+    let ctx = reply_context(DESKTOP_TAPE, "stale", "回复飞书 stale：收到").await;
+    let result = tokio::select! {
+        frame = frames.recv() => panic!("unexpected card {frame:?}"),
+        result = invoke_reply(&service, &owners, &ctx) => result,
+    };
+    assert!(result.unwrap_err().to_string().contains("对方又发了消息"));
+    assert_eq!(fixture.calls("reply"), 1);
+    let fast = fast.requests.lock().unwrap();
+    let review = review.requests.lock().unwrap();
+    assert_eq!(fast.len(), 2);
+    assert_eq!(review.len(), 1);
+    assert_eq!(fast[0].messages, review[0].messages[..1]);
+    assert!(!format!("{:?}", review[0].messages).contains("EXCLUDE_LARK_BODY"));
+}
+
+#[tokio::test]
+async fn lark_reply_tasks_empty_or_mcp_input_and_failed_judges_require_a_card() {
+    struct Stalled;
+    #[async_trait]
+    impl Model for Stalled {
+        async fn complete(
+            &self,
+            _: &LlmRequest,
+            _: &mut (dyn FnMut(Delta) + Send),
+        ) -> Result<LlmResponse, BoxError> {
+            time::pause();
+            std::future::pending().await
+        }
+    }
+    let temp = Temp::new();
+    let fixture = LarkFixture::new(&temp);
+    let service = reply_service(&temp, &fixture, &["peer"]).await;
+    for case in [
+        "task", "empty", "mcp", "missing", "invalid", "error", "timeout",
+    ] {
+        let (desktop, mut frames) = Desktop::channel();
+        let owners = Arc::new(Owners::new(Some(desktop), None));
+        let model = Arc::new(Script::default());
+        let mut ctx = reply_context(
+            DESKTOP_TAPE,
+            "peer",
+            match case {
+                "empty" => "",
+                "mcp" => "[MCP prompt] 请回复这条飞书",
+                _ => "请回复这条飞书",
+            },
+        )
+        .await;
+        if case == "task" {
+            Arc::make_mut(&mut ctx.run.state).insert(cortana_live::TASK_ID.into(), json!(17));
+        }
+        match case {
+            "missing" => (),
+            "timeout" => owners.set_lark_judge(AutoJudge::Single(Arc::new(Stalled))),
+            _ => {
+                if case == "invalid" {
+                    model.set([Ok(answer("not a decision"))]);
+                } else if case == "error" {
+                    model.set([Err("offline judge failure")]);
+                }
+                owners.set_lark_judge(AutoJudge::Single(model.clone()));
+            }
+        }
+        expect_reply_card(&service, &owners, &ctx, &mut frames).await;
+        assert_eq!(
+            model.requests.lock().unwrap().len(),
+            usize::from(matches!(case, "invalid" | "error")),
+            "{case}"
+        );
+    }
+    assert_eq!(fixture.calls("reply"), 0);
+}
+
+#[tokio::test]
+async fn lark_reply_telegram_requires_the_live_sole_owner_and_matching_binding() {
+    use crate::{
+        channels::{Channel, Host, Observer, chat_id},
+        owner_scope::{OWNER_SPACE, TelegramPolicy},
+        prompt_surface::HtmlSurface,
+        test_support::TOKEN,
+    };
+    use cortana_channel_telegram::{Client, OutboundMedia, PollError, SentMedia, TelegramConfig};
+
+    // Exercise the live Telegram allowlist with an in-memory card surface, without a Bot API.
+    struct OfflineTelegram(Client, &'static Desktop);
+    #[async_trait]
+    impl Channel for OfflineTelegram {
+        fn name(&self) -> &'static str {
+            "telegram"
+        }
+        fn owns(&self, tape: &str) -> bool {
+            chat_id(tape).is_some_and(|id| self.0.allows_chat(id))
+        }
+        fn single_owner(&self) -> Option<i64> {
+            self.0.single_allowed_user()
+        }
+        fn html_surface(&self, tape: &str) -> Option<HtmlSurface<'static>> {
+            self.owns(tape).then_some(HtmlSurface::Desktop(self.1))
+        }
+        async fn deliver(&self, _: &str, _: &str, _: Option<i64>) -> Result<Vec<i64>, BoxError> {
+            unreachable!()
+        }
+        async fn deliver_file(
+            &self,
+            _: &str,
+            _: &OutboundMedia,
+            _: Option<i64>,
+        ) -> Result<SentMedia, BoxError> {
+            unreachable!()
+        }
+        async fn run(
+            &self,
+            _: Arc<App>,
+            _: Host,
+            _: Observer,
+            _: tokio::sync::oneshot::Receiver<()>,
+        ) -> Result<(), PollError> {
+            unreachable!()
+        }
+    }
+
+    static CARDS: std::sync::OnceLock<Desktop> = std::sync::OnceLock::new();
+    let (desktop, mut frames) = Desktop::channel();
+    let client = Client::new(&TelegramConfig::new(TOKEN, Default::default())).unwrap();
+    for users in [vec![], vec![-1], vec![0], vec![42, -1], vec![42, 43]] {
+        client.set_allowed_users(users.into_iter().collect());
+        assert_eq!(client.single_allowed_user(), None);
+    }
+    let temp = Temp::new();
+    let fixture = LarkFixture::new(&temp);
+    let service = reply_service(&temp, &fixture, &["peer"]).await;
+    let owners = Arc::new(Owners::default());
+    owners.set_telegram(Some(Arc::new(OfflineTelegram(
+        client.clone(),
+        CARDS.get_or_init(|| desktop),
+    ))));
+    let app = build_app(&temp, Arc::default());
+    owners.bind_app(&app);
+    let model = Arc::new(Script::default());
+    owners.set_lark_judge(AutoJudge::Single(model.clone()));
+    let ctx = reply_context("telegram:42", "peer", "回复这条飞书：收到").await;
+    let policy = |id| TelegramPolicy {
+        enabled: true,
+        sole_allowed_user: id,
+    };
+    app.owner_scope.set_policy(policy(Some(42)));
+    expect_reply_card(&service, &owners, &ctx, &mut frames).await;
+    client.set_allowed_users([42].into());
+    assert_eq!(client.single_allowed_user(), Some(42));
+    for id in [None, Some(43)] {
+        app.owner_scope.set_policy(policy(id));
+        expect_reply_card(&service, &owners, &ctx, &mut frames).await;
+    }
+    app.owner_scope.set_policy(policy(Some(42)));
+    app.topics
+        .ensure_owner_binding(OWNER_SPACE, 43)
+        .await
+        .unwrap();
+    expect_reply_card(&service, &owners, &ctx, &mut frames).await;
+    // Standalone CLI Telegram leaves policy.enabled == false, but still respects the binding.
+    app.owner_scope.set_policy(TelegramPolicy::default());
+    expect_reply_card(&service, &owners, &ctx, &mut frames).await;
+    assert!(model.requests.lock().unwrap().is_empty());
+    assert_eq!(fixture.calls("reply"), 0);
+
+    client.set_allowed_users([43].into());
+    app.owner_scope.set_policy(policy(Some(43)));
+    model.set([Ok(answer("allow"))]);
+    let ctx = reply_context("telegram:43", "peer", "回复这条飞书：收到").await;
+    let result = tokio::select! {
+        frame = frames.recv() => panic!("unexpected card {frame:?}"),
+        result = invoke_reply(&service, &owners, &ctx) => result,
+    };
+    assert!(result.unwrap().contains("已发送飞书回复"));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(fixture.calls("reply"), 1);
 }

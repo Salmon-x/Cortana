@@ -180,6 +180,14 @@ impl Client {
         !self.0.allowed_users.read().unwrap().is_empty()
     }
 
+    /// The sole user in the live allowlist, if it contains exactly one positive ID.
+    pub fn single_allowed_user(&self) -> Option<i64> {
+        let users = self.0.allowed_users.read().unwrap();
+        let mut ids = users.iter().copied();
+        let id = ids.next()?;
+        (id > 0 && ids.next().is_none()).then_some(id)
+    }
+
     /// Whether `user` is currently in the allowlist.
     pub fn is_allowed(&self, user: i64) -> bool {
         self.allows(user)

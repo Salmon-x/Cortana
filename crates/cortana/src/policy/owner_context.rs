@@ -54,6 +54,26 @@ struct BrowserPayload<'a> {
     arguments_truncated: bool,
 }
 
+/// The proposed outbound reply and its destination. Excludes incoming message content.
+pub(crate) struct LarkReplyTarget<'a> {
+    /// Display name of the destination conversation.
+    pub chat_name: &'a str,
+    /// Lark conversation ID.
+    pub chat_id: &'a str,
+    /// Conversation type, such as a group or direct chat.
+    pub chat_mode: &'a str,
+    /// Display name of the original sender.
+    pub sender_name: &'a str,
+    /// Lark ID of the original sender.
+    pub sender_id: &'a str,
+    /// Archived message ID without a source prefix.
+    pub message_id: &'a str,
+    /// Whether the configured identity prefix was requested.
+    pub prepend_identity: bool,
+    /// Final text to send, including any identity prefix.
+    pub reply_text: &'a str,
+}
+
 /// Collects the shared context sent to approval judges.
 async fn collect(ctx: &ToolContext, task_origin: Option<&Tape>) -> Result<OwnerContext, BoxError> {
     let entries = ctx.run.tape.entries().await?;
@@ -125,6 +145,67 @@ pub(super) async fn browser_payload(
         arguments,
         arguments_truncated,
     })?)
+}
+
+/// Builds a blind review request only when the replay contains real owner instructions.
+pub(super) async fn lark_reply_payload(
+    ctx: &ToolContext,
+    target: &LarkReplyTarget<'_>,
+) -> Result<Option<String>, BoxError> {
+    let entries = ctx.run.tape.entries().await?;
+    let mut context = OwnerContext::default();
+    let history = history_before_call(&mut context, &entries, &ctx.call.id);
+    let mut messages = VecDeque::new();
+    for (entry, text) in owner_entries(history, false) {
+        let (text, shortened) = bounded_excerpt(text, 600);
+        if text.is_empty() {
+            continue;
+        }
+        let current = entry.meta["run_id"].as_str() == Some(ctx.run.run_id.as_str());
+        let chars = text.chars().count();
+        let previous = messages.len();
+        push_recent(&mut messages, (current, text), chars, 8);
+        context.owner_messages_truncated |= shortened || messages.len() <= previous;
+    }
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let mut earlier = Vec::new();
+    let mut current_turn = Vec::new();
+    for ((current, text), _) in messages {
+        if current {
+            current_turn.push(text);
+        } else {
+            earlier.push(text);
+        }
+    }
+
+    // Never authorize a preview that could hide part of the recipient or the outbound text.
+    let mut destination = Map::new();
+    for (key, value) in [
+        ("chat_name", target.chat_name),
+        ("chat_id", target.chat_id),
+        ("chat_mode", target.chat_mode),
+        ("sender_name", target.sender_name),
+        ("sender_id", target.sender_id),
+        ("message_id", target.message_id),
+    ] {
+        if value.chars().nth(ARG_CHARS).is_some() {
+            return Ok(None);
+        }
+        destination.insert(key.into(), Value::String(visible_excerpt(value, ARG_CHARS)));
+    }
+    let (reply_text, shortened) = bounded_excerpt(target.reply_text, 12_000);
+    if shortened || reply_text.is_empty() {
+        return Ok(None);
+    }
+    let mut payload = serde_json::to_value(context)?;
+    payload["earlier_owner_messages"] = json!(earlier);
+    payload["current_turn_owner_messages"] = json!(current_turn);
+    payload["target"] = Value::Object(destination);
+    payload["prepend_identity"] = json!(target.prepend_identity);
+    payload["reply_text"] = Value::String(reply_text);
+    Ok(Some(payload.to_string()))
 }
 
 fn clean_browser_arguments(value: &Value, truncated: &mut bool) -> Value {
@@ -208,13 +289,7 @@ fn enrich(
     task_request: &[TapeEntry],
     later_request: &[TapeEntry],
 ) {
-    let replay = replay_window(context, entries);
-    // Providers can reuse call IDs in later steps. The current call is in the latest batch.
-    let current_batch = replay.iter().rposition(|entry| {
-        matches!(&entry.kind, EntryKind::Message(Message::Assistant(message))
-            if message.tool_calls.iter().any(|call| call.id == current_call_id))
-    });
-    let history = &replay[..current_batch.unwrap_or(replay.len())];
+    let history = history_before_call(context, entries, current_call_id);
     let mut recent_later = VecDeque::new();
     for text in owner_messages(later_request, false) {
         let (text, truncated) = bounded_excerpt(text, 600);
@@ -243,7 +318,19 @@ fn enrich(
         context.owner_messages.push(text);
         context.owner_messages_truncated |= truncated;
     }
+}
 
+fn history_before_call<'a>(
+    context: &mut OwnerContext,
+    entries: &'a [TapeEntry],
+    current_call_id: &str,
+) -> &'a [TapeEntry] {
+    let replay = replay_window(context, entries);
+    // Providers can reuse call IDs in later steps. The current call is in the latest batch.
+    let current_batch = replay.iter().rposition(|entry| {
+        matches!(&entry.kind, EntryKind::Message(Message::Assistant(message))
+            if message.tool_calls.iter().any(|call| call.id == current_call_id))
+    });
     let mut recent_actions = VecDeque::new();
     'entries: for (index, entry) in replay.iter().enumerate() {
         let EntryKind::Message(Message::Assistant(message)) = &entry.kind else {
@@ -274,6 +361,7 @@ fn enrich(
         .into_iter()
         .map(|(action, _)| action)
         .collect();
+    &replay[..current_batch.unwrap_or(replay.len())]
 }
 
 fn replay_window<'a>(context: &mut OwnerContext, entries: &'a [TapeEntry]) -> &'a [TapeEntry] {

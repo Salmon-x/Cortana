@@ -82,6 +82,11 @@ pub(super) enum DenialKey {
         resolved_path: PathBuf,
         as_document: bool,
     },
+    /// A reply to the same archived message, regardless of draft or prefix changes.
+    LarkReply {
+        /// The archive ID without the `lark:` source prefix.
+        message_id: String,
+    },
     McpTool {
         server: String,
         tool: String,

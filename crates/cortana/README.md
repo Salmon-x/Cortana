@@ -159,7 +159,7 @@ Live consolidates memory once you have been idle for the configured time and no 
 
 `cortana desktop` hosts the enabled Lark channel. `cortana lark` runs it independently. Both use the `lark.lock` lease in the data directory.
 
-Set up the local `lark-cli` user login, then add `[lark]` or open the Lark card in Desktop Channels. For archive-only operation, set `auto_reply = false`.
+Set up the local `lark-cli` user login, then add `[lark]` or open the Lark card in Desktop Channels. Set `auto_reply = false` to disable proactive replies while keeping archiving and owner-requested replies available.
 
 ```toml
 [lark]
@@ -167,7 +167,9 @@ command = "lark-cli"
 auto_reply = false
 ```
 
-Omitting the section or setting `enabled = false` disables polling. `command` accepts environment expansion and paths beginning with `~/`. Fast polls default to 30 seconds and full sweeps to 180 seconds. The data directory's `lark/archive.db` holds archived messages and cached documents. Downloaded resources are under `lark/attachments/`. Owner conversations can search the archive with `lark_search` and request a one-time approved response with `lark_reply`.
+Omitting the section or setting `enabled = false` disables polling. `command` accepts environment expansion and paths beginning with `~/`. Fast polls default to 30 seconds and full sweeps to 180 seconds. The data directory's `lark/archive.db` holds archived messages and cached documents. Downloaded resources are under `lark/attachments/`.
+
+Use `lark_search` to search the archive and `lark_reply` to reply to a specific message. In a foreground desktop or terminal conversation, or a private Telegram chat with the sole allowlisted owner, an explicit request to handle or reply to that message can authorize sending directly. The intent check uses the owner's instructions, recent action summaries, recipient metadata and final reply text. Other requests, including background tasks and inconclusive checks, require one-time approval. A denial blocks retries for the same message until the owner gives new instructions. Both paths recheck the chat before sending.
 
 ## Local files
 
