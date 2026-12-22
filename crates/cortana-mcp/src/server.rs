@@ -1,6 +1,7 @@
 //! Per-server connection state: lazy connect, backoff, idle close, and a status for `/mcp`.
 
 use std::{
+    collections::HashMap,
     future::Future,
     mem,
     ops::Deref,
@@ -15,7 +16,7 @@ use rmcp::model::{
 };
 use serde_json::{Map, Value};
 use tokio::{
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, OwnedMutexGuard},
     time::{self, Instant},
 };
 
@@ -26,7 +27,7 @@ use crate::{
     glob,
     inspect::Snapshot,
     sites, stdio,
-    tabs::{self, Call, CloseTarget, TabOwner, TabState},
+    tabs::{self, Call, CloseTarget, MultiCall, Reuse, TabOwner, TabState},
     tools,
 };
 
@@ -115,42 +116,137 @@ pub(crate) struct Guard {
 
 /// Serializes page-sensitive calls and pins a ready connection from the time a call arrives.
 pub(crate) struct SiteCall<'a> {
-    _serial: MutexGuard<'a, ()>,
+    _serial: Option<MutexGuard<'a, ()>>,
+    _tab: Option<TabLock<'a>>,
     _activity: Option<Guard>,
+}
+
+/// One tab stripe. Remove it only after releasing the guard, and only if
+/// no waiter or new caller has retained its Arc.
+pub(crate) struct TabLock<'a> {
+    server: &'a Server,
+    id: String,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for TabLock<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let mut locks = self.server.tab_locks.lock().unwrap();
+        if locks
+            .get(&self.id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            locks.remove(&self.id);
+        }
+    }
 }
 
 /// Weak identity keeps a reconnect from passing a stale page check without pinning the server.
 pub(crate) struct PageStamp {
     conn: std::sync::Weak<StdMutex<Usage>>,
     epoch: u64,
+    tab_id: Option<String>,
     page: Option<String>,
 }
 
 impl Guard {
-    pub(crate) fn page_epoch(&self) -> u64 {
-        self.usage.lock().unwrap().page_epoch
+    /// Whether this connection uses stable tab IDs.
+    pub(crate) fn supports_tab_id(&self) -> bool {
+        self.usage.lock().unwrap().tabs.multi.is_some()
     }
 
-    pub(crate) fn page(&self) -> Option<String> {
-        self.usage.lock().unwrap().page.clone()
+    /// The reported URL for this tab, or the legacy current page.
+    pub(crate) fn page_for(&self, tab_id: Option<&str>) -> Option<String> {
+        let usage = self.usage.lock().unwrap();
+        match &usage.tabs.multi {
+            Some(tabs) => tabs
+                .slot(tab_id)
+                .filter(|t| !t.uncertain && !t.url.is_empty())
+                .map(|t| t.url.clone()),
+            None => usage.page.clone(),
+        }
     }
 
-    pub(crate) fn snapshot(&self) -> Snapshot {
-        self.usage.lock().unwrap().snapshot.clone()
+    /// Cached inspection evidence never crosses tab boundaries.
+    pub(crate) fn snapshot_for(&self, tab_id: Option<&str>) -> Snapshot {
+        let usage = self.usage.lock().unwrap();
+        match &usage.tabs.multi {
+            Some(tabs) => tabs
+                .slot(tab_id)
+                .map(|t| t.snapshot.clone())
+                .unwrap_or_default(),
+            None => usage.snapshot.clone(),
+        }
     }
 
-    pub(crate) fn stamp(&self) -> PageStamp {
+    /// Capture the connection, epoch and URL together before leaving the lock.
+    pub(crate) fn stamp_for(&self, tab_id: Option<&str>) -> PageStamp {
+        let usage = self.usage.lock().unwrap();
+        let (epoch, page) = match (&usage.tabs.multi, tab_id) {
+            (Some(tabs), Some(id)) => tabs
+                .slot(Some(id))
+                .map_or((0, None), |tab| (tab.page_epoch, Some(tab.url.clone()))),
+            _ => (usage.page_epoch, usage.page.clone()),
+        };
         PageStamp {
             conn: Arc::downgrade(&self.usage),
-            epoch: self.page_epoch(),
-            page: self.page(),
+            epoch,
+            page,
+            tab_id: tab_id
+                .filter(|_| usage.tabs.multi.is_some())
+                .map(str::to_owned),
         }
     }
 
     pub(crate) fn unchanged(&self, stamp: &PageStamp) -> bool {
-        stamp.conn.ptr_eq(&Arc::downgrade(&self.usage))
-            && stamp.epoch == self.page_epoch()
-            && stamp.page == self.page()
+        if !stamp.conn.ptr_eq(&Arc::downgrade(&self.usage)) {
+            return false;
+        }
+        let usage = self.usage.lock().unwrap();
+        if let Some(id) = &stamp.tab_id {
+            let Some(tabs) = &usage.tabs.multi else {
+                return false;
+            };
+            if tabs.detached_tab_ids.contains(id) {
+                return false;
+            }
+            return match tabs.tabs_by_id.get(id) {
+                Some(tab) => tab.page_epoch == stamp.epoch && stamp.page.as_ref() == Some(&tab.url),
+                None => stamp.page.is_none(),
+            };
+        }
+        stamp.epoch == usage.page_epoch && stamp.page == usage.page
+    }
+
+    /// A detach remains attributable to the original tab across sibling calls.
+    pub(crate) fn just_detached_tab(&self, id: Option<&str>) -> bool {
+        let usage = self.usage.lock().unwrap();
+        match &usage.tabs.multi {
+            Some(tabs) => id.is_some_and(|id| tabs.detached_tab_ids.contains(id)),
+            None => usage.tabs.just_detached,
+        }
+    }
+
+    /// Start tracking a stable-ID request, including internal inspection and cleanup.
+    pub(crate) fn begin_multi<'a>(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+        owner: Option<&'a TabOwner>,
+    ) -> Option<MultiCall<'a>> {
+        self.usage
+            .lock()
+            .unwrap()
+            .tabs
+            .multi
+            .as_mut()
+            .map(|tabs| tabs.begin(name, args, owner))
+    }
+
+    /// Merge a completed stable-ID response atomically with any ownership changes.
+    pub(crate) fn observe_multi(&self, call: &MultiCall<'_>, result: &CallToolResult) -> bool {
+        call.observe(&mut self.usage.lock().unwrap().tabs, result)
     }
 
     /// Takes the authorized page while a browser call may change it.
@@ -233,6 +329,11 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let mut usage = self.usage.lock().unwrap();
         usage.in_flight -= 1;
+        if usage.in_flight == 0
+            && let Some(tabs) = &mut usage.tabs.multi
+        {
+            tabs.removed.clear();
+        }
         if !self.preserve_idle {
             usage.last_used = Instant::now();
         }
@@ -292,6 +393,7 @@ enum Request<'a> {
 struct Status {
     state: &'static str,
     tools: usize,
+    supports_tab_id: bool,
     protocol: Option<String>,
     last_error: Option<String>,
     denied: bool,
@@ -311,6 +413,10 @@ pub(crate) struct Server {
     /// With `sites`, keeps another tool call from changing the page between the decision and
     /// the dispatch of a call.
     site_calls: Option<Mutex<()>>,
+    // Only new_tab_reuse_lock -> one tab lock is allowed. A page call never
+    // takes the creation lock, and lists never take either lock.
+    tab_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    new_tab_reuse_lock: Mutex<()>,
     pub(crate) tab_runs: tabs::Runs,
     catalog: Arc<CatalogStore>,
     connector: Arc<dyn Connector>,
@@ -326,6 +432,16 @@ pub(crate) struct Server {
     refreshing: Mutex<()>,
 }
 
+fn declares_tab_id(config: &ServerConfig, entry: &ServerEntry) -> bool {
+    config.sites
+        && entry.tools.iter().any(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("browser_"))
+                && tool["inputSchema"]["properties"].get("tabId").is_some()
+        })
+}
+
 impl Server {
     /// A server that has not connected. Only reads the catalog cache.
     pub(crate) fn new(
@@ -339,6 +455,9 @@ impl Server {
             .filter(|entry| entry.config_hash == hash);
         let status = Status {
             state: "idle",
+            supports_tab_id: cached
+                .as_ref()
+                .is_some_and(|entry| declares_tab_id(&config, entry)),
             tools: cached.as_ref().map_or(0, |entry| entry.tools.len()),
             protocol: None,
             last_error: None,
@@ -353,6 +472,8 @@ impl Server {
         };
         Self {
             tab_runs: tabs::Runs::default(),
+            tab_locks: StdMutex::default(),
+            new_tab_reuse_lock: Mutex::new(()),
             site_calls: config.sites.then(|| Mutex::new(())),
             config,
             catalog,
@@ -424,7 +545,7 @@ impl Server {
                         in_flight: 0,
                         last_used: Instant::now(),
                         page: None,
-                        tabs: TabState::default(),
+                        tabs: TabState::new(declares_tab_id(&self.config, &entry)),
                         page_epoch: 0,
                         snapshot: Snapshot::default(),
                     })),
@@ -541,45 +662,61 @@ impl Server {
         }
     }
 
-    /// Serializes a real site tool call, counting its wait for the lock as activity.
-    pub(crate) async fn serialize_tool_call(&self) -> Option<SiteCall<'_>> {
+    /// The most recent live listing takes precedence over the startup cache.
+    pub(crate) fn supports_tab_id(&self) -> bool {
+        self.status.lock().unwrap().supports_tab_id
+    }
+
+    /// Pin a stripe before waiting for it, without holding the map across await.
+    pub(crate) async fn lock_tab(&self, id: &str) -> TabLock<'_> {
+        let lock = self
+            .tab_locks
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_default()
+            .clone();
+        TabLock {
+            server: self,
+            id: id.into(),
+            guard: Some(lock.lock_owned().await),
+        }
+    }
+
+    /// Serialize a legacy page, one stable tab, or the creation/reuse decision.
+    pub(crate) async fn serialize_tool_call_for(
+        &self,
+        tool: &str,
+        args: &Map<String, Value>,
+    ) -> Option<SiteCall<'_>> {
         let calls = self.site_calls.as_ref()?;
-        let activity = match &*self.state.lock().await {
-            State::Ready(ready) => Some(ready.guard()),
-            _ => None,
+        let activity = self.ready_browser().await;
+        let (serial, tab) = if !self.supports_tab_id() {
+            (Some(calls.lock().await), None)
+        } else if matches!(Call::new(tool, args), Call::New) {
+            (Some(self.new_tab_reuse_lock.lock().await), None)
+        } else {
+            (
+                None,
+                Some(self.lock_tab(tabs::target_tab_id(tool, args)?).await),
+            )
         };
         Some(SiteCall {
-            _serial: calls.lock().await,
+            _serial: serial,
+            _tab: tab,
             _activity: activity,
         })
     }
 
-    /// Checks whether this is routine tab housekeeping for the tape. Call under the site lock.
+    /// Checks tab housekeeping for one tape.
+    #[cfg(test)]
     pub(crate) fn is_safe_tab_call(
         &self,
         tool: &str,
         args: &Map<String, Value>,
         tape: &str,
     ) -> bool {
-        if !self.config.sites || tool != tabs::BROWSER_TABS {
-            return false;
-        }
-        match Call::new(tool, args) {
-            Call::List | Call::Select(Some(_)) => true,
-            Call::New => tabs::url_argument(args).is_none(),
-            Call::Close(target) => {
-                let status = self.status.lock().unwrap();
-                status.state == "ready"
-                    && status.usage.as_ref().is_some_and(|usage| {
-                        usage
-                            .lock()
-                            .unwrap()
-                            .tabs
-                            .owns_for_close(target, tape, None)
-                    })
-            }
-            _ => false,
-        }
+        self.is_safe_tab_call_for_owner(tool, args, &TabOwner::new(tape, None))
     }
 
     /// Checks a tab housekeeping call for a tape or its logical conversation thread.
@@ -593,18 +730,27 @@ impl Server {
             return false;
         }
         match Call::new(tool, args) {
+            Call::List => true,
+            Call::Select(Some(_)) => !self.supports_tab_id(),
+            Call::New => tabs::url_argument(args).is_none(),
             Call::Close(target) => {
                 let status = self.status.lock().unwrap();
                 status.state == "ready"
                     && status.usage.as_ref().is_some_and(|usage| {
-                        usage.lock().unwrap().tabs.owns_for_close(
-                            target,
-                            &owner.tape,
-                            owner.thread.as_deref(),
-                        )
+                        let usage = usage.lock().unwrap();
+                        match &usage.tabs.multi {
+                            Some(tabs) => tabs
+                                .slot(tabs::target_tab_id(tool, args))
+                                .is_some_and(|tab| tab.owned_by(owner)),
+                            None => usage.tabs.owns_for_close(
+                                target,
+                                &owner.tape,
+                                owner.thread.as_deref(),
+                            ),
+                        }
                     })
             }
-            _ => self.is_safe_tab_call(tool, args, &owner.tape),
+            _ => false,
         }
     }
 
@@ -738,6 +884,7 @@ impl Server {
         on_connection: Option<Guard>,
         owner_tape: Option<&TabOwner>,
     ) -> Result<CallToolResponse, BoxError> {
+        let stable_ids = self.supports_tab_id();
         let conn = if let Some(conn) = on_connection {
             let open = matches!(&*self.state.lock().await, State::Ready(ready)
                 if Arc::ptr_eq(&ready.usage, &conn.usage));
@@ -758,6 +905,25 @@ impl Server {
                 .await;
         }
 
+        if stable_ids != conn.supports_tab_id() {
+            return Err("Browser tab protocol changed. Check the current tools with mcp_search before retrying.".into());
+        }
+        if stable_ids {
+            if matches!(Call::new(name, &arguments), Call::New)
+                && tabs::url_argument(&arguments).is_none_or(Value::is_string)
+                && let Some(owner) = owner_tape
+            {
+                let url = tabs::url_argument(&arguments).and_then(Value::as_str);
+                if tabs::has_isolated_context(&arguments) {
+                    if url.is_some_and(|url| conn.tabs().blocked(url, Some(owner))) {
+                        return Err(DETACH_NOTE.into());
+                    }
+                } else if let Some(reused) = self.reuse_by_id(&conn, url, owner).await? {
+                    return Ok(reused);
+                }
+            }
+            return self.call_by_id(&conn, name, arguments, owner_tape).await;
+        }
         let call = Call::new(name, &arguments);
         let url = tabs::url_argument(&arguments);
         if matches!(call, Call::New)
@@ -810,6 +976,139 @@ impl Server {
             }
         }
         Ok(response)
+    }
+
+    /// Dispatch with the caller's stripe held. Register a created tab even when
+    /// its initial navigation failed, before releasing the creation lock.
+    async fn call_by_id(
+        &self,
+        conn: &Guard,
+        name: &str,
+        args: Map<String, Value>,
+        owner: Option<&TabOwner>,
+    ) -> Result<CallToolResponse, BoxError> {
+        let mut call = conn
+            .begin_multi(name, &args, owner)
+            .ok_or("browser tab protocol changed")?;
+        let mut response = self
+            .bounded(conn, Request::Call(name), conn.call_tool(name, args))
+            .await?;
+        if let CallToolResponse::Complete(result) = &mut response {
+            if conn.observe_multi(&call, result) {
+                result.content.push(ContentBlock::text(DETACH_NOTE));
+            } else if call.needs_probe(result) {
+                let args = Map::from_iter([("action".into(), Value::from("list"))]);
+                call.probe();
+                if let Ok(Ok(CallToolResponse::Complete(list))) = time::timeout(
+                    tabs::CLEANUP_TIMEOUT.min(self.config.call_timeout),
+                    conn.call_tool(tabs::BROWSER_TABS, args),
+                )
+                .await
+                {
+                    conn.observe_multi(&call, &list);
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    /// Refresh under the creation lock. Only navigation needs a second lock,
+    /// and the candidate must still be eligible after waiting for its stripe.
+    async fn reuse_by_id(
+        &self,
+        conn: &Guard,
+        url: Option<&str>,
+        owner: &TabOwner,
+    ) -> Result<Option<CallToolResponse>, BoxError> {
+        let list = self
+            .call_by_id(
+                conn,
+                tabs::BROWSER_TABS,
+                Map::from_iter([("action".into(), Value::from("list"))]),
+                Some(owner),
+            )
+            .await?;
+        let CallToolResponse::Complete(mut result) = list else {
+            return Ok(Some(list));
+        };
+        let candidate = {
+            let usage = conn.usage.lock().unwrap();
+            if url.is_some_and(|url| usage.tabs.blocked(url, Some(owner))) {
+                return Err(
+                    format!("已拦截重复开页，禁止再次新开同站点标签页。{DETACH_NOTE}").into(),
+                );
+            }
+            if result.is_error == Some(true) {
+                return Ok(Some(CallToolResponse::Complete(result)));
+            }
+            if !usage.tabs.last_reported() {
+                return Err("标签页已变化，请先核对标签页列表。".into());
+            }
+            usage
+                .tabs
+                .multi
+                .as_ref()
+                .and_then(|tabs| tabs.reuse(url, owner))
+        };
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        let id = match &candidate {
+            Reuse::Exact(id, reused_url) => {
+                result.content.push(ContentBlock::text(format!(
+                    "\n### Note\n已复用已有标签页 {id}（{reused_url}），后续请直接传入 tabId=\"{id}\" 操作，未新开标签页。"
+                )));
+                return Ok(Some(CallToolResponse::Complete(result)));
+            }
+            Reuse::Blank(id) | Reuse::SameSite(id) => id,
+        };
+        if url.is_some() && !self.can_call_internally(tabs::BROWSER_NAVIGATE) {
+            return Ok(None);
+        }
+        let _stripe = self.lock_tab(id).await;
+        {
+            let mut usage = conn.usage.lock().unwrap();
+            if url.is_some_and(|url| usage.tabs.blocked(url, Some(owner))) {
+                return Err(DETACH_NOTE.into());
+            }
+            let tabs = usage
+                .tabs
+                .multi
+                .as_mut()
+                .ok_or("browser tab protocol changed")?;
+            if tabs.reuse(url, owner).as_ref() != Some(&candidate) {
+                return Err("标签页已变化，请先核对标签页列表。".into());
+            }
+            if matches!(candidate, Reuse::Blank(_)) {
+                tabs.tabs_by_id.get_mut(id).unwrap().owner = Some(owner.clone());
+            }
+        }
+        let Some(url) = url else {
+            result.content.push(ContentBlock::text(format!(
+                "\n### Note\n已复用空白标签页 {id}，未新开标签页。"
+            )));
+            return Ok(Some(CallToolResponse::Complete(result)));
+        };
+        let mut response = self
+            .call_by_id(
+                conn,
+                tabs::BROWSER_NAVIGATE,
+                Map::from_iter([
+                    ("url".into(), Value::from(url)),
+                    ("tabId".into(), Value::from(id.clone())),
+                ]),
+                Some(owner),
+            )
+            .await?;
+        if matches!(candidate, Reuse::SameSite(_))
+            && let CallToolResponse::Complete(result) = &mut response
+            && result.is_error != Some(true)
+        {
+            result.content.push(ContentBlock::text(format!(
+                "\n### Note\n已复用本任务自建的同站点标签页 {id}，未新开标签页。"
+            )));
+        }
+        Ok(Some(response))
     }
 
     async fn call_browser_tool(
@@ -1194,14 +1493,43 @@ impl Server {
         ready.conn.terminate(grace).await;
     }
 
+    /// Defer disconnect until the last real call, run and approval have released the session.
+    pub(crate) async fn close_empty_if_idle(&self) {
+        if !self.uses_extension_window() || self.tab_runs.has_live_work() {
+            return;
+        }
+        let conn = {
+            let state = self.state.lock().await;
+            let State::Ready(ready) = &*state else { return };
+            let empty = {
+                let usage = ready.usage.lock().unwrap();
+                usage.in_flight == 0
+                    && !usage.tabs.just_detached
+                    && usage.tabs.is_known_empty()
+                    && usage
+                        .tabs
+                        .multi
+                        .as_ref()
+                        .is_some_and(|tabs| tabs.empty_after_close)
+            };
+            if !empty {
+                return;
+            }
+            ready.housekeeping_guard()
+        };
+        self.close_empty(&conn).await;
+    }
+
     /// Disconnects an extension session once its current connection reports no tabs.
     pub(crate) async fn close_empty(&self, conn: &Guard) {
         let mut state = self.state.lock().await;
+        let live = self.tab_runs.has_live_work();
         let empty = matches!(&*state, State::Ready(ready)
         if Arc::ptr_eq(&ready.usage, &conn.usage)
             && {
                 let usage = ready.usage.lock().unwrap();
                 usage.tabs.is_known_empty() && !usage.tabs.just_detached
+                    && (usage.tabs.multi.is_none() || !live && usage.in_flight == 1)
             });
         if !empty {
             return;
@@ -1451,6 +1779,7 @@ impl Server {
     fn show_ready(&self, entry: &ServerEntry, usage: &Arc<StdMutex<Usage>>, generation: u64) {
         *self.status.lock().unwrap() = Status {
             state: "ready",
+            supports_tab_id: declares_tab_id(&self.config, entry),
             tools: entry.tools.len(),
             protocol: entry.protocol.clone(),
             last_error: None,
@@ -1466,6 +1795,17 @@ impl Server {
     /// Shows a listing of the open connection that started at `generation` of the changes.
     fn show_listed(&self, entry: &ServerEntry, generation: u64) {
         let mut status = self.status.lock().unwrap();
+        let supports = declares_tab_id(&self.config, entry);
+        if status.supports_tab_id != supports
+            && let Some(usage) = &status.usage
+        {
+            let mut usage = usage.lock().unwrap();
+            usage.tabs = TabState::new(supports);
+            usage.page = None;
+            usage.snapshot = Snapshot::default();
+            usage.page_epoch += 1;
+        }
+        status.supports_tab_id = supports;
         status.tools = entry.tools.len();
         status.fetched_at = Some(entry.fetched_at);
         status.seen = generation;

@@ -487,6 +487,12 @@ fn website_access_cards_show_the_destination_and_never_raw_arguments() {
     let url = "https://example.test/?a=<value>&b=2";
     for (tool, arguments, pure) in [
         ("browser_navigate", json!({"url":url}), true),
+        ("browser_navigate", json!({"tabId":"t1", "url":url}), true),
+        (
+            "browser_tabs",
+            json!({"action":"new", "url":url, "background":true}),
+            true,
+        ),
         ("browser_tabs", json!({"action":"new", "url":url}), true),
         (
             "browser_tabs",
@@ -536,6 +542,20 @@ fn website_access_cards_show_the_destination_and_never_raw_arguments() {
     assert!(html.contains("当前页面：https://example.test/home?x=1&amp;y=2"));
     assert!(!html.contains("目标地址："));
     assert!(html.contains("执行脚本") && !html.contains("&lt;table&gt;"));
+}
+
+#[test]
+fn browser_focus_card_warns_about_foreground_without_claiming_a_visit() {
+    let args = json!({"action":"focus","tabId":"t2","url":"https://ignored.test/"});
+    let mut req = request(None, target("browser_tabs", "", &args));
+    req.sites = true;
+    for format in [Format::Html, Format::Plain] {
+        let body = card(format, &req);
+        assert!(body.contains("浏览器操作确认"), "{body}");
+        assert!(body.contains("前置显示标签页"), "{body}");
+        assert!(body.contains("该标签页将被切到浏览器前台"), "{body}");
+        assert!(!body.contains("ignored.test"), "{body}");
+    }
 }
 
 #[test]

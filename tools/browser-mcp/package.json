@@ -1,0 +1,23 @@
+{
+  "name": "@cortana/browser-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "cortana-browser-mcp": "dist/cli.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "node --test test/protocol.test.mjs test/concurrency.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "playwright-core": "1.66.0-alpha-2026-12-10",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.8",
+    "typescript": "6.0.3"
+  }
+}

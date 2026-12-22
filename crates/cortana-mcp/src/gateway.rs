@@ -961,3 +961,7 @@ fn cached(now: u64, at: u64) -> String {
 #[cfg(test)]
 #[path = "gateway_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "multi_tests.rs"]
+mod multi_tests;

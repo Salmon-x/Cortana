@@ -14,6 +14,10 @@ use tokio::time;
 
 use crate::{gateway::Inner, server::Server, sites, tools::listing};
 
+mod multi;
+use multi::MultiTabs;
+pub(crate) use multi::{MultiCall, Reuse, target_tab_id};
+
 /// Playwright's tab management tool.
 pub(crate) const BROWSER_TABS: &str = "browser_tabs";
 /// Playwright's page navigation tool.
@@ -113,6 +117,8 @@ impl DetachedTab {
 /// The last known tabs and active index of one site-enabled connection.
 #[derive(Clone, Default)]
 pub(crate) struct TabState {
+    /// Present only on connections advertising stable tab IDs.
+    pub(crate) multi: Option<MultiTabs>,
     tabs: Option<Vec<TrackedTab>>,
     current_index: Option<usize>,
     last_tab_by_owner: HashMap<String, usize>,
@@ -489,6 +495,14 @@ fn owner_matches(owner: Option<&TabOwner>, requested: Option<&TabOwner>) -> bool
 }
 
 impl TabState {
+    /// Start a new browser session with the protocol advertised by its catalog.
+    pub(crate) fn new(stable_ids: bool) -> Self {
+        Self {
+            multi: stable_ids.then(MultiTabs::default),
+            ..Default::default()
+        }
+    }
+
     /// Returns the updated approval page and whether a tab list was reported.
     #[cfg(test)]
     pub(crate) fn observe(
@@ -959,6 +973,9 @@ impl TabState {
 
     /// Whether the browser has reported that no tabs remain.
     pub(crate) fn is_known_empty(&self) -> bool {
+        if let Some(multi) = &self.multi {
+            return multi.reported && multi.tabs_by_id.is_empty();
+        }
         self.tabs.as_deref() == Some(&[])
     }
 
@@ -969,7 +986,9 @@ impl TabState {
 
     /// Whether the last browser response included a complete tab list.
     pub(crate) fn last_reported(&self) -> bool {
-        self.tabs.is_some()
+        self.multi
+            .as_ref()
+            .map_or_else(|| self.tabs.is_some(), |m| m.reported)
     }
 
     /// The reported URL of a tab at this index, if known.
@@ -1120,11 +1139,22 @@ impl TabState {
 
     /// Whether the connection has any tabs belonging to the cleanup target.
     pub(crate) fn has_owned(&self, target: Option<&str>) -> bool {
+        if let Some(multi) = &self.multi {
+            return multi
+                .owners()
+                .any(|owner| target.is_none_or(|t| t == owner.tape));
+        }
         self.tabs.iter().flatten().any(|tab| owned_by(tab, target))
     }
 
     /// Whether any tab belongs to the supplied logical conversation thread.
     pub(crate) fn has_owned_thread(&self, thread: Option<&str>) -> bool {
+        if let Some(multi) = &self.multi {
+            return thread.is_some()
+                && multi
+                    .owners()
+                    .any(|owner| owner.thread.as_deref() == thread);
+        }
         thread.is_some_and(|thread| {
             self.tabs.iter().flatten().any(|tab| {
                 tab.owner.as_ref().and_then(|owner| owner.thread.as_deref()) == Some(thread)
@@ -1138,6 +1168,16 @@ impl TabState {
             if lost.owner.tape == from {
                 lost.owner.tape = to.into();
             }
+        }
+        if let Some(multi) = &mut self.multi {
+            for tab in multi.tabs_by_id.values_mut() {
+                if let Some(owner) = &mut tab.owner
+                    && owner.tape == from
+                {
+                    owner.tape = to.to_owned();
+                }
+            }
+            return;
         }
         for tab in self.tabs.iter_mut().flatten() {
             if owned_by(tab, Some(from))
@@ -1398,6 +1438,21 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
         Cleanup::Tape(tape) => Some(tape),
         _ => None,
     };
+    if server.supports_tab_id() {
+        if mode.due(inner, server) {
+            let limit = timeout.min(server.config.call_timeout);
+            if time::timeout(limit, cleanup_multi(inner, server, mode))
+                .await
+                .is_err()
+            {
+                tracing::warn!(server = %server.config.name, ?target, "timed out cleaning up browser tabs");
+            }
+            if !matches!(mode, Cleanup::Shutdown) {
+                server.close_empty_if_idle().await;
+            }
+        }
+        return;
+    }
     if !mode.due(inner, server) || !server.has_owned_tabs(target) || !visible(inner, server) {
         return;
     }
@@ -1515,18 +1570,87 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
     tracing::warn!(server = %server.config.name, ?target, %error, "cannot clean up browser tabs");
 }
 
+/// Each idle tape may clean its own tabs while other tapes are still using
+/// the same connection. Never wait for a sibling's live stripe.
+async fn cleanup_multi(inner: &Inner, server: &Server, mode: Cleanup<'_>) {
+    let target = match mode {
+        Cleanup::Tape(tape) => Some(tape),
+        _ => None,
+    };
+    let shutdown = matches!(mode, Cleanup::Shutdown);
+    if !server.has_owned_tabs(target) || !visible(inner, server) {
+        return;
+    }
+    let Some(conn) = server.ready_with_owned_tabs(target).await else {
+        return;
+    };
+    if !conn.tabs().last_reported() && conn.supports_tab_id() {
+        let _ = cleanup_call(&conn, Call::List, json!({"action":"list"})).await;
+    }
+    let Some(tabs) = conn.tabs().multi else {
+        return;
+    };
+    let mut eligible: Vec<_> = tabs
+        .tabs_by_id
+        .into_values()
+        .filter_map(|tab| {
+            let owner = tab.owner?;
+            (target.is_none_or(|t| t == owner.tape)
+                && (shutdown || inner.tab_runs.idle(&owner.tape)))
+            .then_some((tab.tab_id, owner.tape))
+        })
+        .collect();
+    eligible.sort_unstable();
+    for (id, tape) in eligible {
+        let _stripe = server.lock_tab(&id).await;
+        // Handoff moves holds and ownership under this same run-state lock.
+        let still_eligible = {
+            let runs = inner
+                .tab_runs
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (shutdown || runs.idle(&tape))
+                && conn
+                    .tabs()
+                    .multi
+                    .as_ref()
+                    .and_then(|tabs| tabs.tabs_by_id.get(&id))
+                    .and_then(|tab| tab.owner.as_deref())
+                    == Some(tape.as_str())
+        };
+        if !still_eligible || !visible(inner, server) {
+            continue;
+        }
+        if let Err(error) = cleanup_call(
+            &conn,
+            Call::Close(CloseTarget::Current),
+            json!({"action":"close","tabId":id}),
+        )
+        .await
+        {
+            tracing::warn!(server = %server.config.name, %id, %error, "cannot close browser tab");
+        }
+    }
+}
+
 async fn cleanup_call(
     conn: &crate::server::Guard,
     call: Call,
     arguments: Value,
 ) -> Result<(), BoxError> {
+    let args = arguments.as_object().unwrap().clone();
+    let multi = conn.begin_multi(BROWSER_TABS, &args, None);
     let previous = conn.take_page();
-    let CallToolResponse::Complete(result) = conn
-        .call_tool(BROWSER_TABS, arguments.as_object().unwrap().clone())
-        .await?
-    else {
+    let CallToolResponse::Complete(result) = conn.call_tool(BROWSER_TABS, args).await? else {
         return Err("browser_tabs did not return a complete result".into());
     };
+    if let Some(request) = multi {
+        if conn.observe_multi(&request, &result) || result.is_error != Some(true) {
+            return Ok(());
+        }
+        return Err("browser_tabs returned an error".into());
+    }
     let reported_tabs = conn.observe_tabs(BROWSER_TABS, call, &result, None, None, previous);
     if conn.just_detached() {
         return Ok(());

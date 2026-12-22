@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+import { parseArgs } from 'node:util';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { BrowserSession } from './browser.js';
+import { registerTools } from './tools.js';
+
+const usage = `Usage: cortana-browser-mcp (--extension | --headless) [options]
+  --browser <name>             Extension browser (msedge)
+  --profile <name>             Browser profile (Default)
+  --executable-path <path>     Browser executable
+  --tab-group-title <title>    Extension tab group (Cortana)
+  --tab-group-color <color>
+  --[no-]background            Default on in extension mode
+  --[no-]resume-session        Default on in extension mode
+  --close-tabs-on-disconnect   Default off
+  --output-dir <dir>           Directory for named screenshots and snapshots
+  --timeout-action <ms>        Default 15000
+  --timeout-navigation <ms>    Default 30000
+  --headless                   Run isolated headless Chromium for testing
+  --help`;
+
+function timeout(value: string): number {
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
+    throw new Error('Timeout must be a non-negative integer in milliseconds.');
+  return Number(value);
+}
+
+export function parseOptions(args: string[], env: NodeJS.ProcessEnv) {
+  const flag = { type: 'boolean' } as const;
+  const text = { type: 'string' } as const;
+  const { values } = parseArgs({
+    args, allowNegative: true,
+    options: {
+      help: flag, headless: flag, extension: flag, browser: text, profile: text,
+      'executable-path': text, 'tab-group-title': text, 'tab-group-color': text,
+      background: flag, 'resume-session': flag, 'close-tabs-on-disconnect': flag,
+      'output-dir': text, 'timeout-action': text, 'timeout-navigation': text,
+    },
+  });
+  const headless = values.headless ?? false;
+  const extension = !headless && (values.extension ?? /^(1|true|yes)$/i.test(env.PLAYWRIGHT_MCP_EXTENSION ?? ''));
+  return {
+    help: values.help ?? false, headless, extension,
+    browser: values.browser ?? env.PLAYWRIGHT_MCP_BROWSER ?? 'msedge',
+    profile: values.profile ?? env.PLAYWRIGHT_MCP_PROFILE ?? 'Default',
+    executablePath: values['executable-path'] ?? env.PLAYWRIGHT_MCP_EXECUTABLE_PATH,
+    tabGroupTitle: values['tab-group-title'] ?? 'Cortana',
+    tabGroupColor: values['tab-group-color'],
+    background: values.background ?? extension,
+    resumeSession: values['resume-session'] ?? extension,
+    closeTabsOnDisconnect: values['close-tabs-on-disconnect'] ?? false,
+    outputDir: values['output-dir'] ?? process.cwd(),
+    actionTimeout: timeout(values['timeout-action'] ?? '15000'),
+    navigationTimeout: timeout(values['timeout-navigation'] ?? '30000'),
+  };
+}
+
+export type Options = ReturnType<typeof parseOptions>;
+
+export function redact(text: string, secret?: string): string {
+  if (!secret) return text;
+  const encoded = encodeURIComponent(secret);
+  const form = encoded.replaceAll('%20', '+').replace(/[!'()~]/g,
+    ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+  for (const value of new Set([secret, encoded, form]))
+    text = text.replaceAll(value, '[redacted]');
+  return text;
+}
+
+async function main(secret?: string) {
+  const options = parseOptions(process.argv.slice(2), process.env);
+  if (options.help) {
+    process.stdout.write(usage + '\n');
+    return;
+  }
+  if (!options.extension && !options.headless) throw new Error('Specify --extension or --headless.');
+  const { chromium } = await import('playwright-core');
+  const browser = new BrowserSession(options, chromium, options.extension ? secret : undefined);
+  const server = new McpServer({ name: 'cortana-browser-mcp', version: '0.1.0' });
+  registerTools(server, browser, options.outputDir, text => redact(text, secret));
+
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    const results = await Promise.allSettled([server.close(), browser.close()]);
+    if (results.some(result => result.status === 'rejected')) process.exitCode = 1;
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  process.stdin.once('end', shutdown);
+  process.stdin.once('close', shutdown);
+  server.server.onclose = shutdown;
+  await server.connect(new StdioServerTransport());
+}
+
+if (import.meta.main) {
+  const secret = process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
+  // Keep credentials out of child environments and Playwright debug output.
+  delete process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
+  delete process.env.DEBUG;
+  delete process.env.PWDEBUG;
+  await main(secret).catch(error => {
+    process.stderr.write(redact(error.message, secret) + '\n');
+    process.exitCode = 1;
+  });
+}

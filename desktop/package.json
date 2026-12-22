@@ -44,6 +44,14 @@
         {
           "from": "${env.CORTANA_PACKAGE_BIN}",
           "to": "bin/cortana"
+        },
+        {
+          "from": "${env.CORTANA_PACKAGE_BROWSER_MCP}",
+          "to": "mcp/browser-mcp"
+        },
+        {
+          "from": "${env.CORTANA_PACKAGE_BROWSER_MCP}/node_modules",
+          "to": "mcp/browser-mcp/node_modules"
         }
       ],
       "target": [

@@ -21,6 +21,7 @@ const MAX_TARGETED: usize = 6;
 pub(crate) struct Snapshot {
     pub(crate) page: Option<String>,
     pub(crate) index: Option<usize>,
+    pub(crate) tab_id: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) yaml: Option<Arc<str>>,
     modal: Vec<String>,
@@ -385,28 +386,51 @@ fn references<'a>(tool: &str, args: &'a Value) -> Option<Vec<&'a str>> {
     })
 }
 
-async fn read(conn: &Guard, owner: &TabOwner, args: Value) -> Option<Snapshot> {
-    let stamp = conn.stamp();
-    let CallToolResponse::Complete(result) = conn
-        .call_tool(SNAPSHOT, args.as_object()?.clone())
-        .await
-        .ok()?
-    else {
+async fn read(
+    conn: &Guard,
+    owner: &TabOwner,
+    tab_id: Option<&str>,
+    mut args: Value,
+) -> Option<Snapshot> {
+    if let Some(id) = tab_id {
+        args["tabId"] = Value::from(id);
+    }
+    let stamp = conn.stamp_for(tab_id);
+    let args = args.as_object()?.clone();
+    let multi = conn.begin_multi(SNAPSHOT, &args, Some(owner));
+    let CallToolResponse::Complete(result) = conn.call_tool(SNAPSHOT, args).await.ok()? else {
         return None;
     };
-    let previous = conn.page();
-    conn.observe_tabs(SNAPSHOT, Call::Other, &result, Some(owner), None, previous);
+    if let Some(call) = multi {
+        conn.observe_multi(&call, &result);
+        if sites::page_tab_id(&result.content) != tab_id {
+            return None;
+        }
+    } else {
+        conn.observe_tabs(
+            SNAPSHOT,
+            Call::Other,
+            &result,
+            Some(owner),
+            None,
+            conn.page_for(None),
+        );
+    }
     if result.is_error == Some(true) || !conn.unchanged(&stamp) {
         return None;
     }
     let mut fresh = Snapshot::default();
     fresh.update(
         &result.content,
-        conn.page(),
-        conn.tabs().current_index(),
+        conn.page_for(tab_id),
+        tab_id
+            .is_none()
+            .then(|| conn.tabs().current_index())
+            .flatten(),
         false,
     );
-    fresh.title = fresh.title.or_else(|| conn.snapshot().title);
+    fresh.tab_id = tab_id.map(str::to_owned);
+    fresh.title = fresh.title.or_else(|| conn.snapshot_for(tab_id).title);
     Some(fresh)
 }
 
@@ -416,10 +440,11 @@ pub(crate) async fn inspect(
     conn: Option<&Guard>,
     target: &Target<'_>,
     owner: &TabOwner,
+    tab_id: Option<&str>,
     available: bool,
 ) -> Option<BrowserPageContext> {
     let refs = references(target.name, target.arguments)?;
-    let cached = conn.map(Guard::snapshot).unwrap_or_default();
+    let cached = conn.map(|c| c.snapshot_for(tab_id)).unwrap_or_default();
     let unavailable = || {
         bounded(parse(
             &Snapshot {
@@ -438,8 +463,9 @@ pub(crate) async fn inspect(
     }
     if !matches!(target.name, "browser_press_key" | "browser_handle_dialog")
         && cached.page.is_some()
-        && cached.page == conn.page()
-        && cached.index == conn.tabs().current_index()
+        && cached.tab_id.as_deref() == tab_id
+        && cached.page == conn.page_for(tab_id)
+        && (tab_id.is_some() || cached.index == conn.tabs().current_index())
         && cached.yaml.is_some()
     {
         let ctx = parse(&cached, &refs, "cache");
@@ -447,17 +473,20 @@ pub(crate) async fn inspect(
             return Some(bounded(ctx));
         }
     }
-    if !available || conn.page().is_none() || conn.tabs().is_known_empty() {
+    if !available
+        || conn.page_for(tab_id).is_none()
+        || tab_id.is_none() && conn.tabs().is_known_empty()
+    {
         return Some(unavailable());
     }
     let inspect = async {
-        let full = read(conn, owner, json!({})).await?;
+        let full = read(conn, owner, tab_id, json!({})).await?;
         let mut ctx = parse(&full, &refs, "snapshot");
         // A native dialog alone cannot establish the page behind it.
         if full.yaml.is_none() && target.name != "browser_handle_dialog" {
             ctx.source = "unavailable".into();
         }
-        let stamp = conn.stamp();
+        let stamp = conn.stamp_for(tab_id);
         let mut attempted = Vec::new();
         for (i, &id) in refs.iter().enumerate() {
             if attempted.len() == MAX_TARGETED {
@@ -467,7 +496,8 @@ pub(crate) async fn inspect(
                 continue;
             }
             attempted.push(id);
-            let Some(targeted) = read(conn, owner, json!({"target":id, "depth":3})).await else {
+            let Some(targeted) = read(conn, owner, tab_id, json!({"target":id, "depth":3})).await
+            else {
                 if !conn.unchanged(&stamp) {
                     return None;
                 }

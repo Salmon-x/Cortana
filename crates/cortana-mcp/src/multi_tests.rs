@@ -1,0 +1,845 @@
+//! Offline end-to-end checks through the gateway, including the real approval and run lifetimes.
+
+use std::{sync::Arc, time::Duration};
+
+use cortana_core::{InMemoryTapeStore, Tape, ToolContext};
+use rmcp::model::{CallToolResult, ContentBlock, Tool, ToolAnnotations};
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+use crate::{
+    Approval, ApprovalDefault, DeferredDecision, ServerConfig, SiteActionReview, TabHold,
+    server::{DETACH_NOTE, Guard, Server},
+    tabs::{self, BROWSER_NAVIGATE as NAV, BROWSER_TABS as TABS},
+    testing::{FakeConnector, Harness, server, settle, transport},
+};
+
+const SNAP: &str = "browser_snapshot";
+const CLICK: &str = "browser_click";
+const UPLOAD: &str = "browser_file_upload";
+const DIALOG: &str = "browser_handle_dialog";
+const DROP: &str = "browser_drop";
+const EVAL: &str = "browser_evaluate";
+const A: &str = "https://one.test/";
+const B: &str = "https://two.test/";
+const EMPTY: &str = "### Open tabs\nNo open tabs.";
+const WAIT: Duration = Duration::from_secs(3);
+
+fn listing(tabs: &[(&str, &str)]) -> String {
+    if tabs.is_empty() {
+        return EMPTY.into();
+    }
+    let mut text = "### Open tabs".to_string();
+    for (id, url) in tabs {
+        text.push_str(&format!("\n- {id}: [Title]({url})"));
+    }
+    text
+}
+
+fn page(id: &str, url: &str, rows: &str) -> String {
+    format!("### Page\n- Tab ID: {id}\n- Page URL: {url}\n- Page Title: {id}\n\n{rows}")
+}
+
+fn snapshot(id: &str, url: &str, label: &str, rows: &str) -> String {
+    let yaml = format!("### Snapshot r7\n```yaml\n- button \"{label}\" [ref=e1]\n```\n\n{rows}");
+    page(id, url, &yaml)
+}
+
+fn args(tool: &str, arguments: Value) -> Value {
+    json!({"name":format!("edge__{tool}"), "arguments":arguments})
+}
+
+fn list() -> Value {
+    json!({"action":"list"})
+}
+fn new(url: &str) -> Value {
+    json!({"action":"new", "url":url})
+}
+fn close(id: &str) -> Value {
+    json!({"action":"close", "tabId":id})
+}
+fn tab(id: &str) -> Value {
+    json!({"tabId":id})
+}
+fn nav(id: &str, url: &str) -> Value {
+    json!({"tabId":id,"url":url})
+}
+
+fn config() -> ServerConfig {
+    let mut cfg = server("edge");
+    cfg.sites = true;
+    cfg.policy.approval = ApprovalDefault::Allow;
+    cfg
+}
+
+struct Browser {
+    h: Harness,
+    fake: Arc<FakeConnector>,
+    other: ToolContext,
+}
+
+impl Browser {
+    fn new(edit: impl FnOnce(&mut ServerConfig)) -> Self {
+        let fake = FakeConnector::with_tools(
+            [TABS, NAV, SNAP, CLICK, DIALOG, UPLOAD, DROP, EVAL]
+                .into_iter()
+                .map(|name| {
+                    let schema = json!({"type":"object","properties":{"tabId":{"type":"string"}},
+                    "required":if name == TABS {vec!["action"]} else {vec!["tabId"]}});
+                    Tool::new(name, name, schema.as_object().unwrap().clone()).with_annotations(
+                        ToolAnnotations::new()
+                            .open_world(true)
+                            .read_only(name == SNAP),
+                    )
+                })
+                .collect(),
+        );
+        let mut cfg = config();
+        edit(&mut cfg);
+        let h = Harness::new(vec![cfg], fake.clone());
+        let mut other = h.ctx.clone();
+        other.run.tape = Tape::new("other", Arc::new(InMemoryTapeStore::default()));
+        Self { h, fake, other }
+    }
+
+    fn server(&self) -> &Server {
+        &self.h.mcp.0.servers[0]
+    }
+    async fn conn(&self) -> Guard {
+        self.server().ready_browser().await.unwrap()
+    }
+
+    fn reply(&self, tool: &str, arguments: Value, text: impl Into<String>) {
+        self.fake.offer(|o| {
+            o.scripted_calls.push_back((
+                tool.into(),
+                arguments,
+                CallToolResult::success(vec![ContentBlock::text(text.into())]),
+            ))
+        });
+    }
+
+    fn fail(&self, tool: &str, arguments: Value, text: impl Into<String>) {
+        self.fake.offer(|o| {
+            o.scripted_calls.push_back((
+                tool.into(),
+                arguments,
+                CallToolResult::error(vec![ContentBlock::text(text.into())]),
+            ))
+        });
+    }
+
+    async fn call(&self, tool: &str, arguments: Value) -> String {
+        self.h.call(args(tool, arguments)).await.unwrap()
+    }
+
+    async fn other(&self, tool: &str, arguments: Value) -> String {
+        self.h.mcp.tools()[1]
+            .call(&self.other, args(tool, arguments))
+            .await
+            .unwrap()
+    }
+
+    async fn sync(&self, rows: &str) {
+        self.reply(TABS, list(), rows);
+        self.call(TABS, list()).await;
+    }
+
+    async fn open_pair(&self) {
+        self.reply(TABS, list(), EMPTY);
+        self.reply(TABS, new(A), page("t1", A, &listing(&[("t1", A)])));
+        self.call(TABS, new(A)).await;
+        self.reply(TABS, list(), listing(&[("t1", A)]));
+        self.reply(
+            TABS,
+            new(B),
+            page("t2", B, &listing(&[("t1", A), ("t2", B)])),
+        );
+        self.other(TABS, new(B)).await;
+    }
+
+    fn owns(&self, tape: &str, id: &str) -> bool {
+        self.server()
+            .is_safe_tab_call(TABS, close(id).as_object().unwrap(), tape)
+    }
+
+    async fn wait_for_calls(&self, count: usize) {
+        while self.fake.link(0).calls().len() < count {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn detects_cached_browser_schema_and_excludes_non_site_servers() {
+    let b = Browser::new(|_| {});
+    b.sync(EMPTY).await;
+    assert!(b.server().supports_tab_id());
+    let h = b.h.reopen(vec![config()], b.fake.clone());
+    assert!(h.mcp.0.servers[0].supports_tab_id());
+    assert_eq!(b.fake.connects(), 1);
+    let mut cfg = config();
+    cfg.sites = false;
+    let h = h.reopen(vec![cfg], b.fake);
+    assert!(!h.mcp.0.servers[0].supports_tab_id());
+}
+
+#[tokio::test]
+async fn independent_stripes_complete_while_a_page_is_in_flight_and_late_lists_cannot_roll_back() {
+    let b = Browser::new(|_| {});
+    let both = listing(&[("t1", A), ("t2", B)]);
+    b.sync(&both).await;
+    let next = "https://two.test/next";
+    b.reply(SNAP, tab("t1"), snapshot("t1", A, "First", &both));
+    b.reply(
+        NAV,
+        nav("t2", next),
+        snapshot("t2", next, "Second", &listing(&[("t1", A), ("t2", next)])),
+    );
+    let link = b.fake.link(0);
+    let release = link.hold_next_call();
+    timeout(WAIT, async {
+        tokio::join!(b.call(SNAP, tab("t1")), async {
+            b.wait_for_calls(2).await;
+            b.other(NAV, nav("t2", next)).await;
+            assert!(
+                timeout(Duration::from_millis(20), b.server().lock_tab("t1"))
+                    .await
+                    .is_err()
+            );
+            release.notify_one();
+        });
+    })
+    .await
+    .unwrap();
+    let conn = b.conn().await;
+    assert_eq!(conn.page_for(Some("t2")).as_deref(), Some(next));
+    assert!(
+        conn.snapshot_for(Some("t2"))
+            .yaml
+            .unwrap()
+            .contains("Second")
+    );
+}
+
+#[tokio::test]
+async fn other_tab_work_during_both_review_and_deferred_approval_keeps_the_original_page() {
+    let b = Browser::new(|_| {});
+    b.open_pair().await;
+    b.h.owner.grant_site("test", "edge", "one.test");
+    let both = listing(&[("t1", A), ("t2", B)]);
+    b.reply(SNAP, tab("t1"), snapshot("t1", A, "First", &both));
+    let hold = b.h.owner.hold_review().await;
+    b.h.owner.answer_review(SiteActionReview::Ask {
+        reason: None,
+        summary: None,
+    });
+    let (answer, receipt) = b.h.owner.defer("pending");
+    let click = json!({"tabId":"t1","target":"e1"});
+    let next = "https://two.test/next";
+    let after = listing(&[("t1", A), ("t2", next)]);
+    let (pending, ()) = timeout(WAIT, async {
+        tokio::join!(b.call(CLICK, click.clone()), async {
+            while b.h.owner.reviewed().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            b.reply(NAV, nav("t2", next), page("t2", next, &after));
+            b.other(NAV, nav("t2", next)).await;
+            b.reply(CLICK, tab("t2"), page("t2", next, &after));
+            b.other(CLICK, tab("t2")).await;
+            drop(hold);
+        })
+    })
+    .await
+    .unwrap();
+    assert!(pending.contains("Approval pending"));
+    assert_eq!(b.h.owner.reviewed()[0].page.as_deref(), Some(A));
+    assert_eq!(b.h.owner.requests()[0].site.as_deref(), Some("one.test"));
+    b.reply(SNAP, tab("t2"), snapshot("t2", next, "Other", &after));
+    b.other(SNAP, tab("t2")).await;
+    b.reply(TABS, close("t2"), listing(&[("t1", A)]));
+    b.other(TABS, close("t2")).await;
+    b.reply(TABS, list(), listing(&[("t1", A)]));
+    b.reply(
+        TABS,
+        new(B),
+        page("t3", B, &listing(&[("t1", A), ("t3", B)])),
+    );
+    b.other(TABS, new(B)).await;
+    b.reply(CLICK, click, page("t1", A, ""));
+    answer.send(DeferredDecision::Allow).unwrap();
+    let result = timeout(WAIT, receipt).await.unwrap().unwrap();
+    assert!(
+        !result.is_error && result.output.contains("Tab ID: t1"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn same_tab_navigation_even_to_the_same_url_close_and_detach_cancel_approved_actions() {
+    for (tool, change) in [
+        (DIALOG, "reload"),
+        (UPLOAD, "close"),
+        (DROP, "detach"),
+        (CLICK, "reload"),
+        (EVAL, "detach"),
+    ] {
+        let b = Browser::new(|cfg| cfg.policy.ask = vec![tool.into()]);
+        let rows = listing(&[("t1", A), ("t2", B)]);
+        b.sync(&rows).await;
+        let (answer, receipt) = b.h.owner.defer("pending");
+        b.reply(SNAP, tab("t1"), snapshot("t1", A, "Confirm", &rows));
+        let request = json!({"tabId":"t1","accept":true,"target":"e1","paths":["file"]});
+        assert!(b.call(tool, request).await.contains("Approval pending"));
+        match change {
+            "reload" => {
+                b.reply(NAV, nav("t1", A), page("t1", A, &rows));
+                b.other(NAV, nav("t1", A)).await;
+            }
+            "close" => {
+                b.reply(TABS, close("t1"), listing(&[("t2", B)]));
+                b.other(TABS, close("t1")).await;
+            }
+            _ => {
+                b.fail(SNAP, tab("t1"), format!("### Error\nTab t1 was closed/detached: {A}. Chrome may have detached the debugger."));
+                assert!(
+                    b.h.call(args(SNAP, tab("t1")))
+                        .await
+                        .unwrap_err()
+                        .contains("调试器已脱离")
+                );
+                b.sync(&listing(&[("t2", B)])).await;
+            }
+        }
+        answer.send(DeferredDecision::Allow).unwrap();
+        let result = timeout(WAIT, receipt).await.unwrap().unwrap();
+        let expected = if change == "detach" {
+            DETACH_NOTE
+        } else {
+            "page_changed"
+        };
+        assert!(
+            result.is_error && result.output.contains(expected),
+            "{tool} {result:?}"
+        );
+        assert!(b.fake.link(0).calls().iter().all(|(name, _)| name != tool));
+    }
+}
+
+#[tokio::test]
+async fn full_and_targeted_inspection_and_cache_are_bound_to_tab_even_at_identical_urls() {
+    let b = Browser::new(|cfg| cfg.policy.ask = vec![CLICK.into()]);
+    let rows = listing(&[("t1", A), ("t2", A)]);
+    b.sync(&rows).await;
+    b.reply(SNAP, tab("t2"), snapshot("t2", A, "Second", &rows));
+    b.call(SNAP, tab("t2")).await;
+    b.reply(SNAP, tab("t1"), page("t1", A, &rows));
+    b.reply(
+        SNAP,
+        json!({"tabId":"t1","target":"e1","depth":3}),
+        snapshot("t1", A, "First", &rows),
+    );
+    for id in ["t1", "t2", "t1"] {
+        assert!(
+            b.h.call(args(CLICK, json!({"tabId":id,"target":"e1"})))
+                .await
+                .is_err()
+        );
+    }
+    let seen: Vec<_> =
+        b.h.owner
+            .requests()
+            .into_iter()
+            .map(|req| {
+                let ctx = req.context.unwrap();
+                (ctx.source, ctx.elements[0].name.clone())
+            })
+            .collect();
+    assert_eq!(
+        seen,
+        [
+            ("targeted".into(), "First".into()),
+            ("cache".into(), "Second".into()),
+            ("cache".into(), "First".into())
+        ]
+    );
+    assert_eq!(b.fake.link(0).calls().len(), 4);
+}
+
+#[tokio::test]
+async fn focus_and_protected_closes_never_borrow_an_approved_site_or_a_stray_url() {
+    let b = Browser::new(|cfg| cfg.policy.approval = ApprovalDefault::Ask);
+    b.h.owner.grant_site("test", "edge", "one.test");
+    b.sync(&listing(&[("t0", A)])).await;
+    for action in ["focus", "close"] {
+        let arguments = json!({"action":action,"tabId":"t0","url":A,"index":0});
+        assert!(
+            !b.server()
+                .is_safe_tab_call(TABS, arguments.as_object().unwrap(), "test")
+        );
+        assert!(b.h.call(args(TABS, arguments)).await.is_err());
+    }
+    assert!(!b.server().is_safe_tab_call(
+        TABS,
+        json!({"action":"select","index":0}).as_object().unwrap(),
+        "test"
+    ));
+    assert_eq!(b.h.owner.asked(), [TABS, TABS]);
+    assert!(
+        b.h.owner
+            .requests()
+            .iter()
+            .all(|r| r.site.is_none() && r.page.is_none())
+    );
+    assert_eq!(b.fake.link(0).calls().len(), 1);
+}
+
+#[tokio::test]
+async fn new_is_atomic_even_on_goto_error_and_only_the_creator_can_reuse_a_redirect() {
+    for with_id in [true, false] {
+        let b = Browser::new(|_| {});
+        b.sync(EMPTY).await;
+        let actual = "https://one.test/redirect";
+        let first = listing(&[("t1", actual)]);
+        b.reply(TABS, list(), EMPTY);
+        let error = if with_id {
+            format!(
+                "### Error\nNavigation failed\n\n{}",
+                page("t1", actual, &first)
+            )
+        } else {
+            "### Error\nNavigation failed".into()
+        };
+        b.fail(TABS, new(A), error);
+        if !with_id {
+            b.reply(TABS, list(), &first);
+        }
+        b.reply(TABS, list(), &first);
+        b.reply(
+            TABS,
+            new(A),
+            page("t2", A, &listing(&[("t1", actual), ("t2", A)])),
+        );
+        let release = b.fake.link(0).hold_next_call();
+        timeout(WAIT, async {
+            let first_call = b.h.call(args(TABS, new(A)));
+            tokio::join!(
+                async {
+                    assert!(first_call.await.unwrap_err().contains("Navigation failed"));
+                },
+                async {
+                    b.wait_for_calls(2).await;
+                    let other = b.other(TABS, new(A));
+                    tokio::pin!(other);
+                    assert!(
+                        timeout(Duration::from_millis(20), &mut other)
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(b.fake.link(0).calls().len(), 2);
+                    release.notify_one();
+                    other.await;
+                }
+            );
+        })
+        .await
+        .unwrap();
+        assert!(b.owns("test", "t1") && b.owns("other", "t2"));
+        assert!(!b.owns("other", "t1") && !b.owns("test", "t2"));
+        b.reply(TABS, list(), listing(&[("t1", actual), ("t2", A)]));
+        let reused = b.call(TABS, new(A)).await;
+        assert!(
+            reused.contains("已复用已有标签页 t1（https://one.test/redirect）")
+                && reused.contains("tabId=\"t1\""),
+            "{reused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reuse_never_focuses_or_overwrites_user_or_sibling_tabs() {
+    let b = Browser::new(|_| {});
+    let user = listing(&[("t0", A)]);
+    b.reply(TABS, list(), &user);
+    let reused = b.call(TABS, new(A)).await;
+    assert!(reused.contains(&user) && reused.contains("已复用已有标签页 t0"));
+    assert!(!b.owns("test", "t0"));
+    let next = "https://one.test/next";
+    b.reply(TABS, list(), &user);
+    let pair = listing(&[("t0", A), ("t1", next)]);
+    b.reply(TABS, new(next), page("t1", next, &pair));
+    b.call(TABS, new(next)).await;
+    b.reply(TABS, list(), &pair);
+    let three = listing(&[("t0", A), ("t1", next), ("t2", next)]);
+    b.reply(TABS, new(next), page("t2", next, &three));
+    b.other(TABS, new(next)).await;
+    let final_url = "https://one.test/final";
+    b.reply(TABS, list(), &three);
+    b.reply(
+        NAV,
+        nav("t1", final_url),
+        page(
+            "t1",
+            final_url,
+            &listing(&[("t0", A), ("t1", final_url), ("t2", next)]),
+        ),
+    );
+    assert!(
+        b.call(TABS, new(final_url))
+            .await
+            .contains("同站点标签页 t1")
+    );
+    assert_eq!(b.conn().await.page_for(Some("t2")).as_deref(), Some(next));
+    assert!(b.owns("test", "t1") && b.owns("other", "t2") && !b.owns("test", "t0"));
+    assert_eq!(b.fake.link(0).calls().len(), 7);
+
+    let b = Browser::new(|_| {});
+    b.reply(TABS, list(), listing(&[("t4", "about:blank")]));
+    b.reply(NAV, nav("t4", A), page("t4", A, &listing(&[("t4", A)])));
+    b.call(TABS, new(A)).await;
+    assert!(b.owns("test", "t4"));
+    assert_eq!(b.fake.link(0).calls().len(), 2);
+}
+
+#[tokio::test]
+async fn opening_a_popup_inherits_only_the_explicit_opener_even_after_a_missing_list() {
+    let b = Browser::new(|cfg| cfg.policy.approval = ApprovalDefault::Ask);
+    b.h.owner.answer(Approval::Allow);
+    b.reply(TABS, list(), EMPTY);
+    b.reply(TABS, new(A), page("t1", A, &listing(&[("t1", A)])));
+    b.call(TABS, new(A)).await;
+    b.reply(SNAP, tab("t1"), page("t1", A, ""));
+    b.call(SNAP, tab("t1")).await;
+    let rows = format!(
+        "{}\n- t3: [User](https://owner.test/)\n- t2: [Child \\[x\\]](https://two.test/(x)) [opener: t1] [crashed]",
+        listing(&[("t1", A)])
+    );
+    b.reply(TABS, list(), rows);
+    let two = listing(&[("t1", A), ("t3", "https://owner.test/")]);
+    b.reply(TABS, close("t2"), &two);
+    b.call(TABS, close("t2")).await;
+    assert!(!b.owns("test", "t3"));
+    assert!(b.h.call(args(TABS, close("t3"))).await.is_err());
+    assert_eq!(b.h.owner.asked(), [TABS, TABS]);
+    b.reply(TABS, close("t1"), listing(&[("t3", "https://owner.test/")]));
+    b.h.mcp.cleanup_tabs("test").await;
+    assert_eq!(b.fake.link(0).calls().len(), 6);
+    assert_eq!(
+        b.conn().await.page_for(Some("t3")).as_deref(),
+        Some("https://owner.test/")
+    );
+}
+
+#[tokio::test]
+async fn detach_is_local_and_blocks_only_that_tapes_repeated_site_until_a_new_instruction() {
+    let b = Browser::new(|cfg| cfg.transport = transport(&["--extension"]));
+    b.open_pair().await;
+    let both = listing(&[("t1", A), ("t2", B)]);
+    b.reply(SNAP, tab("t1"), snapshot("t1", A, "Alive", &both));
+    b.call(SNAP, tab("t1")).await;
+    let stamp = b.conn().await.stamp_for(Some("t1"));
+    b.fail(
+        SNAP,
+        tab("t2"),
+        format!("### Events\n- Tab t2 was closed: {B}\n- Chrome may have detached the debugger."),
+    );
+    let result = b.h.mcp.tools()[1]
+        .call(&b.other, args(SNAP, tab("t2")))
+        .await
+        .unwrap_err();
+    assert!(result.to_string().contains("调试器已脱离"));
+    let one = listing(&[("t1", A)]);
+    for url in [B, "two.test/again"] {
+        b.reply(TABS, list(), &one);
+        let error = b.h.mcp.tools()[1]
+            .call(&b.other, args(TABS, new(url)))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("已拦截重复开页"));
+    }
+    assert!(!b.fake.link(0).terminated());
+    assert_eq!(b.fake.link(0).calls().len(), 8);
+    let conn = b.conn().await;
+    assert!(conn.unchanged(&stamp));
+    assert!(
+        conn.snapshot_for(Some("t1"))
+            .yaml
+            .unwrap()
+            .contains("Alive")
+    );
+    assert!(conn.just_detached_tab(Some("t2")) && !conn.just_detached_tab(Some("t1")));
+    b.reply(TABS, list(), &one);
+    let new_pair = listing(&[("t1", A), ("t3", B)]);
+    b.reply(TABS, new(B), page("t3", B, &new_pair));
+    b.call(TABS, new(B)).await;
+    b.h.mcp.clear_detached_tabs("other", None);
+    b.reply(TABS, list(), &new_pair);
+    b.reply(
+        TABS,
+        new(B),
+        page("t4", B, &listing(&[("t1", A), ("t3", B), ("t4", B)])),
+    );
+    b.other(TABS, new(B)).await;
+    assert!(b.owns("test", "t3") && b.owns("other", "t4"));
+}
+
+#[tokio::test]
+async fn last_tab_detaching_during_inspection_never_disconnects_an_empty_extension() {
+    let b = Browser::new(|cfg| {
+        cfg.transport = transport(&["--extension"]);
+        cfg.policy.ask = vec![CLICK.into()];
+    });
+    b.sync(&listing(&[("t1", A)])).await;
+    b.fail(
+        SNAP,
+        tab("t1"),
+        format!("### Events\n- Tab t1 was closed: {A}\n- Chrome may have detached the debugger."),
+    );
+    let error =
+        b.h.call(args(CLICK, json!({"tabId":"t1","target":"e1"})))
+            .await
+            .unwrap_err();
+    assert!(error.contains(DETACH_NOTE));
+    assert!(b.h.owner.asked().is_empty());
+    b.sync(EMPTY).await;
+    b.h.mcp.cleanup_tabs("test").await;
+    assert!(!b.fake.link(0).terminated());
+}
+
+#[tokio::test]
+async fn detach_while_the_judge_waits_keeps_its_warning_after_a_sibling_snapshot() {
+    let b = Browser::new(|_| {});
+    b.h.owner.grant_site("test", "edge", "one.test");
+    let rows = listing(&[("t1", A), ("t2", B)]);
+    b.sync(&rows).await;
+    b.reply(SNAP, tab("t1"), snapshot("t1", A, "First", &rows));
+    let hold = b.h.owner.hold_review().await;
+    let (result, ()) = timeout(WAIT, async {
+        tokio::join!(b.h.call(args(CLICK, json!({"tabId":"t1","target":"e1"}))), async {
+            while b.h.owner.reviewed().is_empty() { tokio::task::yield_now().await; }
+            b.fail(SNAP, tab("t1"), format!("### Error\nTab t1 was closed/detached: {A}. Chrome may have detached the debugger."));
+            assert!(b.h.call(args(SNAP, tab("t1"))).await.is_err());
+            b.reply(SNAP, tab("t2"), page("t2", B, &listing(&[("t2", B)])));
+            b.other(SNAP, tab("t2")).await;
+            drop(hold);
+        })
+    }).await.unwrap();
+    assert!(result.unwrap_err().contains(DETACH_NOTE));
+}
+
+#[tokio::test]
+async fn hold_handoff_and_cleanup_only_lock_the_idle_tapes_tab() {
+    let b = Browser::new(|_| {});
+    b.open_pair().await;
+    let rows = listing(&[("t0", A), ("t1", A), ("t2", B)]);
+    b.sync(&rows).await;
+    let inner = &b.h.mcp.0;
+    let holds = [TabHold::new(inner, "test")];
+    inner.tab_runs.start(&b.other.run);
+    b.h.mcp.transfer_tabs_with_holds("test", "follow", &holds);
+    assert!(b.owns("follow", "t1") && !b.owns("test", "t1"));
+    b.h.mcp.cleanup_tabs("follow").await;
+    tabs::cleanup_idle(inner, b.server(), WAIT).await;
+    assert_eq!(b.fake.link(0).calls().len(), 5);
+    let remaining = listing(&[("t0", A), ("t2", B)]);
+    b.reply(SNAP, tab("t2"), snapshot("t2", B, "Second", &rows));
+    b.reply(TABS, close("t1"), &remaining);
+    let link = b.fake.link(0);
+    let release = link.hold_next_call();
+    timeout(WAIT, async {
+        tokio::join!(b.other(SNAP, tab("t2")), async {
+            b.wait_for_calls(6).await;
+            drop(holds);
+            b.wait_for_calls(7).await;
+            while b.owns("follow", "t1") {
+                tokio::task::yield_now().await;
+            }
+            release.notify_one();
+        });
+    })
+    .await
+    .unwrap();
+    settle().await;
+    assert!(b.owns("other", "t2") && !b.owns("other", "t0"));
+    assert_eq!(b.conn().await.page_for(Some("t0")).as_deref(), Some(A));
+    assert_eq!(link.calls().len(), 7);
+    // Shutdown closes even active runs' owned tabs, while leaving unowned tabs intact.
+    b.reply(TABS, close("t2"), listing(&[("t0", A)]));
+    tabs::cleanup_all(inner, b.server(), WAIT).await;
+    assert!(!b.owns("other", "t2"));
+    assert_eq!(b.conn().await.page_for(Some("t0")).as_deref(), Some(A));
+    assert_eq!(link.calls().len(), 8);
+}
+
+#[tokio::test]
+async fn clean_last_close_disconnects_only_after_live_work_finishes() {
+    let b = Browser::new(|cfg| cfg.transport = transport(&["--extension"]));
+    b.h.mcp.0.tab_runs.start(&b.h.ctx.run);
+    b.reply(TABS, list(), EMPTY);
+    b.reply(TABS, new(A), page("t1", A, &listing(&[("t1", A)])));
+    b.call(TABS, new(A)).await;
+    b.reply(TABS, close("t1"), EMPTY);
+    b.call(TABS, close("t1")).await;
+    assert!(!b.fake.link(0).terminated());
+    assert!(b.h.mcp.0.tab_runs.finish(&b.h.ctx.run));
+    b.h.mcp.cleanup_tabs("test").await;
+    assert!(b.fake.link(0).terminated());
+}
+
+#[tokio::test]
+async fn wrong_tab_and_unknown_fields_cannot_borrow_the_approved_site() {
+    let b = Browser::new(|cfg| cfg.policy.approval = ApprovalDefault::Ask);
+    b.h.owner.grant_site("test", "edge", "one.test");
+    let rows = listing(&[("t1", A), ("t2", B)]);
+    b.sync(&rows).await;
+    b.reply(SNAP, tab("t2"), snapshot("t2", B, "Second", &rows));
+    for id in [json!("t2"), Value::Null, json!(17), json!("")] {
+        let request = json!({"target":"e1","tabId":id,"url":A});
+        assert!(b.h.call(args(CLICK, request)).await.is_err());
+    }
+    let asked = b.h.owner.requests();
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[0].page.as_deref(), Some(B));
+    assert_eq!(asked[0].site.as_deref(), Some("two.test"));
+    assert!(
+        asked[1..]
+            .iter()
+            .all(|r| r.page.is_none() && r.site.is_none())
+    );
+    assert!(b.h.owner.reviewed().is_empty());
+    assert_eq!(b.fake.link(0).calls().len(), 2);
+}
+
+#[tokio::test]
+async fn stale_list_cannot_restore_a_closed_tab_or_change_a_siblings_newer_page() {
+    let b = Browser::new(|_| {});
+    let rows = listing(&[("t1", A), ("t2", B)]);
+    b.sync(&rows).await;
+    let after = "https://one.test/new";
+    b.reply(TABS, list(), &rows);
+    b.reply(
+        NAV,
+        nav("t1", after),
+        snapshot("t1", after, "Updated", &rows),
+    );
+    b.reply(TABS, close("t2"), listing(&[("t1", after)]));
+    let release = b.fake.link(0).hold_next_call();
+    timeout(WAIT, async {
+        tokio::join!(b.call(TABS, list()), async {
+            b.wait_for_calls(2).await;
+            b.other(NAV, nav("t1", after)).await;
+            b.other(TABS, close("t2")).await;
+            release.notify_one();
+        });
+    })
+    .await
+    .unwrap();
+    let conn = b.conn().await;
+    assert_eq!(conn.page_for(Some("t1")).as_deref(), Some(after));
+    assert!(
+        conn.snapshot_for(Some("t1"))
+            .yaml
+            .unwrap()
+            .contains("Updated")
+    );
+    assert_eq!(conn.page_for(Some("t2")), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_creation_detach_blocks_its_site_for_ten_minutes() {
+    let b = Browser::new(|cfg| cfg.idle_timeout = None);
+    b.reply(TABS, list(), EMPTY);
+    b.fail(
+        TABS,
+        new(A),
+        format!("### Events\n- Tab t1 was closed: {A}\n- Chrome may have detached the debugger."),
+    );
+    let result = b.h.call(args(TABS, new(A))).await.unwrap_err();
+    assert!(result.contains("调试器已脱离"));
+    tokio::time::advance(Duration::from_secs(599)).await;
+    b.reply(TABS, list(), EMPTY);
+    assert!(
+        b.h.call(args(TABS, new(A)))
+            .await
+            .unwrap_err()
+            .contains("已拦截重复开页")
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    b.reply(TABS, list(), EMPTY);
+    b.reply(TABS, new(A), page("t2", A, &listing(&[("t2", A)])));
+    b.call(TABS, new(A)).await;
+    assert!(b.owns("test", "t2"));
+}
+
+#[tokio::test]
+async fn reuse_rechecks_ownership_after_waiting_for_the_destination_tab_lock() {
+    let b = Browser::new(|_| {});
+    b.open_pair().await;
+    b.reply(TABS, list(), listing(&[("t1", A), ("t2", B)]));
+    let lock = b.server().lock_tab("t1").await;
+    let (result, ()) = timeout(WAIT, async {
+        tokio::join!(b.h.call(args(TABS, new("https://one.test/next"))), async {
+            b.wait_for_calls(5).await;
+            b.h.mcp.transfer_tabs("test", "other");
+            drop(lock);
+        })
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().contains("标签页已变化"));
+    assert_eq!(b.fake.link(0).calls().len(), 5);
+    assert!(b.owns("other", "t1"));
+}
+
+#[tokio::test]
+async fn overlapping_close_does_not_hide_a_new_popup_in_a_late_page_report() {
+    let b = Browser::new(|_| {});
+    b.open_pair().await;
+    let rows = format!(
+        "{}\n- t3: [Popup](https://one.test/popup) [opener: t1]",
+        listing(&[("t1", A), ("t2", B)])
+    );
+    b.reply(CLICK, tab("t1"), page("t1", A, &rows));
+    b.reply(TABS, close("t2"), listing(&[("t1", A)]));
+    let release = b.fake.link(0).hold_next_call();
+    timeout(WAIT, async {
+        tokio::join!(b.call(CLICK, tab("t1")), async {
+            b.wait_for_calls(5).await;
+            b.other(TABS, close("t2")).await;
+            release.notify_one();
+        });
+    })
+    .await
+    .unwrap();
+    assert!(b.owns("test", "t3"));
+    assert_eq!(b.conn().await.page_for(Some("t2")), None);
+}
+
+#[tokio::test]
+async fn approving_untracked_tab_id_runs_without_false_page_changed() {
+    let b = Browser::new(|cfg| cfg.policy.approval = ApprovalDefault::Ask);
+    b.server().ensure_ready().await.unwrap();
+    let focus = json!({"action": "focus", "tabId": "t0"});
+    b.reply(TABS, focus.clone(), page("t0", A, &listing(&[("t0", A)])));
+    let (answer, receipt) = b.h.owner.defer("focus-untracked");
+    b.call(TABS, focus).await;
+    answer.send(DeferredDecision::Allow).unwrap();
+    let result = timeout(WAIT, receipt).await.unwrap().unwrap();
+    assert!(
+        !result.is_error && result.output.contains("Tab ID: t0"),
+        "{result:?}"
+    );
+    assert_eq!(b.conn().await.page_for(Some("t0")).as_deref(), Some(A));
+
+    // If an untracked tab appears while approval is pending, fail closed instead of acting blindly.
+    let (answer2, receipt2) = b.h.owner.defer("focus-discovered");
+    b.call(TABS, json!({"action": "focus", "tabId": "t9"}))
+        .await;
+    b.sync(&listing(&[("t0", A), ("t9", B)])).await;
+    answer2.send(DeferredDecision::Allow).unwrap();
+    let result2 = timeout(WAIT, receipt2).await.unwrap().unwrap();
+    assert!(
+        result2.is_error && result2.output.contains("page_changed"),
+        "{result2:?}"
+    );
+}

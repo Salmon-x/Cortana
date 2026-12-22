@@ -27,7 +27,7 @@ use crate::{
     },
     render::{self, clip, one_line},
     resources,
-    server::{Guard, Server, SiteCall},
+    server::{Guard, PageStamp, Server, SiteCall},
     sites, tabs,
 };
 
@@ -786,11 +786,14 @@ async fn run(
     gateway::start_reaper(inner);
     let tool = resolve(inner, server, id, via).await?;
     let config = &server.config;
-    // Decide on the page and dispatch before another call on this server can change it.
-    let serial = server.serialize_tool_call().await;
+    // Serialize only the page on which this decision depends.
+    let serial = server.serialize_tool_call_for(&tool.name, &arguments).await;
+    let multi = server.supports_tab_id();
+    let tab_id = tabs::target_tab_id(&tool.name, &arguments).filter(|_| multi);
     let tape = ctx.run.tape.name();
     let tab_owner = tabs::TabOwner::new(tape, inner.owner.tab_thread(&ctx.run));
     if config.sites
+        && !multi
         && tool.name != tabs::BROWSER_TABS
         && let Err(error) = server.switch_back(&tab_owner).await
     {
@@ -809,31 +812,31 @@ async fn run(
     }
     let mut place = locate(server, &tool.name, &arguments).await;
     let tab_call = tabs::Call::new(&tool.name, &arguments);
-    let mut safe_tab_call = if matches!(tab_call, tabs::Call::Close(_)) {
-        server.is_safe_tab_call_for_owner(&tool.name, &arguments, &tab_owner)
-    } else {
-        server.is_safe_tab_call(&tool.name, &arguments, tape)
-    };
-    if matches!(tab_call, tabs::Call::Close(_)) && !safe_tab_call {
-        // A close of the current tab may arrive after a response omitted its tab list. Refresh
-        // only an already-ready connection that has an assistant-owned tab. This call is an
-        // internal read-only list and never enters the approval policy.
-        if let Some(connection) = server.ready_with_owner_tabs(&tab_owner).await {
-            let state = connection.tabs();
-            let missing_current = matches!(tab_call, tabs::Call::Close(tabs::CloseTarget::Current))
-                && state.current_index().is_none();
-            if missing_current || !state.last_reported() {
-                let _ = server
-                    .call_tool(
-                        tabs::BROWSER_TABS,
-                        Map::from_iter([("action".into(), Value::from("list"))]),
-                        Some(connection),
-                        Some(&tab_owner),
-                    )
-                    .await;
-            }
-            safe_tab_call = server.is_safe_tab_call_for_owner(&tool.name, &arguments, &tab_owner);
+    let mut safe_tab_call = server.is_safe_tab_call_for_owner(&tool.name, &arguments, &tab_owner);
+    if matches!(tab_call, tabs::Call::Close(_))
+        && (multi || !safe_tab_call)
+        && let Some(connection) = server.ready_with_owner_tabs(&tab_owner).await
+    {
+        // A popup can appear between reports. Only probe an already-ready browser
+        // where the caller has tabs. Never start a browser to authorize a close.
+        let state = connection.tabs();
+        let missing = if let Some(tabs) = &state.multi {
+            tab_id.is_some() && tabs.slot(tab_id).is_none()
+        } else {
+            matches!(tab_call, tabs::Call::Close(tabs::CloseTarget::Current))
+                && state.current_index().is_none()
+        };
+        if missing || !state.last_reported() {
+            let _ = server
+                .call_tool(
+                    tabs::BROWSER_TABS,
+                    Map::from_iter([("action".into(), Value::from("list"))]),
+                    Some(connection),
+                    Some(&tab_owner),
+                )
+                .await;
         }
+        safe_tab_call = server.is_safe_tab_call_for_owner(&tool.name, &arguments, &tab_owner);
     }
     if safe_tab_call && matches!(tab_call, tabs::Call::Close(_)) {
         place.tab_conn = server.ready_with_owner_tabs(&tab_owner).await;
@@ -848,18 +851,20 @@ async fn run(
     let mut stamp = None;
     let context = if config.sites && (review || matches!(decision, Decision::Ask { .. })) {
         let conn = server.ready_browser().await;
-        stamp = conn.as_ref().map(Guard::stamp);
+        stamp = conn.as_ref().map(|c| c.stamp_for(tab_id));
         let context = inspect::inspect(
             conn.as_ref(),
             &target,
             &tab_owner,
+            tab_id,
             server.can_call_internally(inspect::SNAPSHOT),
         )
         .await;
         if let (Some(conn), Some(stamp)) = (&conn, &stamp)
+            && (!multi || context.is_some() || conn.just_detached_tab(tab_id))
             && !conn.unchanged(stamp)
         {
-            let error = if conn.just_detached() {
+            let error = if conn.just_detached_tab(tab_id) {
                 crate::server::DETACH_NOTE.to_owned()
             } else {
                 page_changed(config.name.as_ref(), "page inspection")
@@ -902,7 +907,7 @@ async fn run(
                 .await
             {
                 SiteActionReview::Allow => {
-                    let serial = server.serialize_tool_call().await;
+                    let serial = server.serialize_tool_call_for(&tool.name, &arguments).await;
                     let mut now = locate(server, &tool.name, &arguments).await;
                     let current = server.ready_browser().await;
                     let same = match (&current, &stamp) {
@@ -910,13 +915,24 @@ async fn run(
                         (None, None) if from_argument => true,
                         _ => false,
                     };
+                    let detached = multi
+                        && current
+                            .as_ref()
+                            .is_some_and(|c| c.just_detached_tab(tab_id));
                     if now.current.is_none() {
                         now.tab_conn = current;
                     }
                     let (rechecked_basis, error) = if !same
                         || now.page() != observed_page.as_deref()
                     {
-                        (basis, Some(page_changed(name, "the browser action review")))
+                        (
+                            basis,
+                            Some(if detached {
+                                crate::server::DETACH_NOTE.to_owned()
+                            } else {
+                                page_changed(name, "the browser action review")
+                            }),
+                        )
                     } else {
                         inner.approvals.refresh();
                         match site_for_recheck.as_deref().and_then(|site| {
@@ -971,6 +987,31 @@ async fn run(
                     .map_err(Into::into);
                 }
                 SiteActionReview::Ask { reason, summary } => {
+                    // Do not show a confirmation for evidence invalidated during review.
+                    if multi && let Some(stamp) = &stamp {
+                        let current = server.ready_browser().await;
+                        if !current.as_ref().is_some_and(|conn| conn.unchanged(stamp)) {
+                            let error = if current
+                                .as_ref()
+                                .is_some_and(|c| c.just_detached_tab(tab_id))
+                            {
+                                crate::server::DETACH_NOTE.to_owned()
+                            } else {
+                                page_changed(name, "the browser action review")
+                            };
+                            audit(
+                                ctx,
+                                config,
+                                &tool.name,
+                                target.site,
+                                "page_changed",
+                                Duration::ZERO,
+                                true,
+                            )
+                            .await;
+                            return Err(error.into());
+                        }
+                    }
                     (false, reason, summary, observed_page)
                 }
             }
@@ -1020,6 +1061,10 @@ async fn run(
     )
     .await;
     let snapshot = ApprovalSnapshot {
+        // Legacy servers may switch away and back while the card is open.
+        // They retain the original current-URL check after restoring focus.
+        stamp: stamp.filter(|_| tab_id.is_some()),
+        tab_id: tab_id.map(str::to_owned),
         site: place.site,
         page,
         hash,
@@ -1103,6 +1148,8 @@ struct Invocation {
 }
 
 struct ApprovalSnapshot {
+    stamp: Option<PageStamp>,
+    tab_id: Option<String>,
     site: Option<String>,
     page: Option<String>,
     hash: String,
@@ -1147,10 +1194,12 @@ impl Invocation {
                 return DeferredResult::denied(note, "call");
             }
         };
-        let serial = server.serialize_tool_call().await;
+        let serial = server
+            .serialize_tool_call_for(&self.tool.name, &self.arguments)
+            .await;
         // The card may have been open while a sibling task took focus, even
         // on a page at the very same URL.
-        if config.sites && self.tool.name != tabs::BROWSER_TABS {
+        if config.sites && !server.supports_tab_id() && self.tool.name != tabs::BROWSER_TABS {
             let caller = tabs::TabOwner::new(ctx.run.tape.name(), inner.owner.tab_thread(&ctx.run));
             if let Err(error) = server.switch_back(&caller).await {
                 drop(serial);
@@ -1167,10 +1216,32 @@ impl Invocation {
                 return DeferredResult::from_output(Err(error.to_string()));
             }
         }
-        let place = if let Some(page) = snapshot.page.as_deref() {
-            // The owner approved a call on the page shown. Another page requires a new call.
-            let now = locate(server, &self.tool.name, &self.arguments).await;
-            if now.page() != Some(page) {
+        let place = if snapshot.page.is_some() || snapshot.tab_id.is_some() {
+            let mut now = locate(server, &self.tool.name, &self.arguments).await;
+            if snapshot.stamp.is_some() && now.current.is_none() {
+                now.tab_conn = server.ready_browser().await;
+            }
+            let conn = now
+                .current
+                .as_ref()
+                .map(|(c, _)| c)
+                .or(now.tab_conn.as_ref());
+            let changed = snapshot
+                .stamp
+                .as_ref()
+                .is_some_and(|stamp| !conn.is_some_and(|c| c.unchanged(stamp)))
+                || snapshot
+                    .page
+                    .as_deref()
+                    .is_some_and(|page| now.page() != Some(page));
+            if changed {
+                let error = if conn.is_some_and(|c| c.just_detached_tab(snapshot.tab_id.as_deref()))
+                {
+                    crate::server::DETACH_NOTE.to_owned()
+                } else {
+                    page_changed(config.name.as_ref(), "the owner's approval")
+                };
+                drop(serial);
                 audit(
                     ctx,
                     config,
@@ -1181,10 +1252,7 @@ impl Invocation {
                     true,
                 )
                 .await;
-                return DeferredResult::from_output(Err(page_changed(
-                    config.name.as_ref(),
-                    "the owner's approval",
-                )));
+                return DeferredResult::from_output(Err(error));
             }
             now
         } else {
@@ -1217,9 +1285,14 @@ impl Invocation {
         let site = place.site.as_deref();
         let connection = place
             .current
-            .filter(|_| site.is_some())
+            .filter(|_| site.is_some() || server.supports_tab_id())
             .map(|(conn, _)| conn)
             .or(place.tab_conn);
+        let closing_tab = server.supports_tab_id()
+            && matches!(
+                tabs::Call::new(&tool.name, &arguments),
+                tabs::Call::Close(_)
+            );
         let started = Instant::now();
         let response = server
             .call_tool(
@@ -1234,6 +1307,9 @@ impl Invocation {
             .await;
         let duration = started.elapsed();
         drop(serial);
+        if closing_tab {
+            server.close_empty_if_idle().await;
+        }
         // A tool result or a JSON-RPC error shows the server took the request. A timeout or a
         // lost connection does not, and a tool asking for input or answering with a task cannot
         // be used natively either.
@@ -1393,9 +1469,14 @@ async fn locate(server: &Server, tool: &str, arguments: &Map<String, Value>) -> 
     }
     let tab_call = tool == tabs::BROWSER_TABS;
     // Playwright only uses the URL for new tabs. No other tab action can inherit site approval.
-    if (!tab_call || matches!(tabs::Call::new(tool, arguments), tabs::Call::New))
-        && let Some(url) = tabs::url_argument(arguments)
-    {
+    let uses_url = if tab_call {
+        matches!(tabs::Call::new(tool, arguments), tabs::Call::New)
+    } else {
+        // The stable-ID server strips unknown fields. A stray URL on a click
+        // or evaluation must not authorize it under a different site's grant.
+        !server.supports_tab_id() || !tool.starts_with("browser_") || tool == tabs::BROWSER_NAVIGATE
+    };
+    if uses_url && let Some(url) = tabs::url_argument(arguments) {
         return Place {
             site: url.as_str().and_then(sites::from_argument),
             from_argument: true,
@@ -1405,7 +1486,15 @@ async fn locate(server: &Server, tool: &str, arguments: &Map<String, Value>) -> 
     if tab_call {
         return Place::default();
     }
-    let current = server.current_page().await;
+    let current = if server.supports_tab_id() {
+        let id = tabs::target_tab_id(tool, arguments);
+        server
+            .ready_browser()
+            .await
+            .and_then(|conn| conn.page_for(id).map(|page| (conn, page)))
+    } else {
+        server.current_page().await
+    };
     let site = current.as_ref().and_then(|(_, page)| sites::from_url(page));
     Place {
         current,

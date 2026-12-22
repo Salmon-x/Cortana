@@ -538,6 +538,9 @@ fn browser_action(target: &Target<'_>) -> (String, String) {
             );
         }
         "browser_tabs" if args["action"] == "close" => ("关闭标签页", "未保存的页面内容可能丢失"),
+        "browser_tabs" if args["action"] == "focus" => {
+            ("前置显示标签页", "该标签页将被切到浏览器前台")
+        }
         "browser_tabs" if args["action"] == "select" => ("切换标签页", "后续操作将作用于所选页面"),
         "browser_tabs" | "browser_navigate" | "browser_navigate_back" => {
             ("打开网页", "浏览器将访问目标页面")
@@ -551,6 +554,14 @@ fn browser_action(target: &Target<'_>) -> (String, String) {
 }
 
 fn target_url<'a>(target: &Target<'a>) -> Option<&'a str> {
+    if target.name == "browser_tabs"
+        && matches!(
+            target.arguments["action"].as_str(),
+            Some("focus" | "close" | "list")
+        )
+    {
+        return None;
+    }
     target
         .arguments
         .get("url")?
@@ -566,7 +577,7 @@ fn is_pure_url_visit(target: &Target<'_>) -> bool {
         && target_url(target).is_some()
         && target.arguments.as_object().is_some_and(|args| {
             args.iter().all(|(key, value)| {
-                matches!(key.as_str(), "url" | "action")
+                matches!(key.as_str(), "url" | "action" | "tabId" | "background")
                     || match value {
                         Value::Null => true,
                         Value::String(value) => value.is_empty(),

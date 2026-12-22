@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, cpSync, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { updateLocalApp } from './update.mjs';
@@ -11,6 +12,51 @@ import {
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const binary = resolve(process.env.CORTANA_BIN || join(desktop, '../target/desktop/release/cortana'));
 const outDir = resolve(process.env.CORTANA_PACKAGE_OUT || join(desktop, 'release'));
+
+function requireBrowserMcpFile(path) {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error('browser-mcp 缺少所需文件或路径不是普通文件 ' + path);
+  }
+}
+
+function verifyBrowserMcp(dir) {
+  requireBrowserMcpFile(join(dir, 'dist/cli.js'));
+  requireBrowserMcpFile(join(dir, 'node_modules/playwright-core/package.json'));
+}
+
+function runNpm(cwd, args) {
+  const { status, signal, error } = spawnSync('npm', args, { cwd, stdio: 'inherit' });
+  if (status !== 0) {
+    throw new Error(`browser-mcp 在 ${cwd} 执行 npm ${args.join(' ')} 失败（${error?.message ?? signal ?? status}）`);
+  }
+}
+
+/** Build the browser server and return a production-only directory for the caller to remove. */
+export function stageBrowserMcp(sourceDir = resolve(desktop, '../tools/browser-mcp'), run = runNpm) {
+  const manifests = ['package.json', 'package-lock.json'];
+  for (const name of manifests) requireBrowserMcpFile(join(sourceDir, name));
+  const flags = ['--no-audit', '--no-fund', '--prefer-offline'];
+  if (!existsSync(join(sourceDir, 'node_modules'))) run(sourceDir, ['ci', ...flags]);
+  run(sourceDir, ['run', 'build']);
+  requireBrowserMcpFile(join(sourceDir, 'dist/cli.js'));
+
+  const staged = mkdtempSync(join(tmpdir(), 'cortana-browser-mcp-'));
+  try {
+    for (const name of [...manifests, 'dist']) {
+      cpSync(join(sourceDir, name), join(staged, name), { recursive: true });
+    }
+    run(staged, ['ci', '--omit=dev', '--ignore-scripts', ...flags]);
+    // Keep npm metadata and executable symlinks out of the signed bundle.
+    for (const name of ['package-lock.json', 'node_modules/.package-lock.json', 'node_modules/.bin']) {
+      rmSync(join(staged, name), { recursive: true, force: true });
+    }
+    verifyBrowserMcp(staged);
+    return staged;
+  } catch (error) {
+    rmSync(staged, { recursive: true, force: true });
+    throw error;
+  }
+}
 
 export async function packageApp(plan, keychainPath) {
   const identityLabel = plan.mode === 'adhoc' ? plan.label : plan.label + '（SHA-1 ' + plan.identityArg + '）';
@@ -27,7 +73,7 @@ export async function packageApp(plan, keychainPath) {
   const { build } = await import('electron-builder');
   const { signAsync } = await import('@electron/osx-sign');
   process.env.CORTANA_PACKAGE_BIN = relative(desktop, binary);
-  await build({
+  const buildOptions = {
     projectDir: desktop,
     mac: ['dir'],
     publish: 'never',
@@ -61,11 +107,23 @@ export async function packageApp(plan, keychainPath) {
         },
       },
     },
-  });
+  };
+  const previous = process.env.CORTANA_PACKAGE_BROWSER_MCP;
+  const staged = stageBrowserMcp();
+  try {
+    // FileMatcher resolves from against projectDir before expanding environment macros.
+    process.env.CORTANA_PACKAGE_BROWSER_MCP = relative(desktop, staged);
+    await build(buildOptions);
+  } finally {
+    if (previous === undefined) delete process.env.CORTANA_PACKAGE_BROWSER_MCP;
+    else process.env.CORTANA_PACKAGE_BROWSER_MCP = previous;
+    rmSync(staged, { recursive: true, force: true });
+  }
 
   const platformDir = process.arch === 'x64' ? 'mac' : 'mac-' + process.arch;
   const appPath = join(outDir, platformDir, 'Cortana.app');
   verifySignedBundle(appPath, { allowAdhoc: plan.mode === 'adhoc', expectedCertHash: plan.expectedCertHash });
+  verifyBrowserMcp(join(appPath, 'Contents/Resources/mcp/browser-mcp'));
   if (plan.mode === 'adhoc') {
     console.log('临时 ad-hoc 签名校验通过（仅适用于临时测试，更新后 macOS 系统授权会失效）。');
   } else {

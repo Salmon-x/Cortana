@@ -112,23 +112,32 @@ pub(crate) fn report_lines<'a>(
 
 /// The URL in the last unfenced `### Page` section of the server's text content.
 pub(crate) fn page_url(blocks: &[ContentBlock]) -> Option<&str> {
+    page_field(blocks, "- Page URL: ")
+}
+
+/// The stable tab identifier in the last unfenced page report.
+pub(crate) fn page_tab_id(blocks: &[ContentBlock]) -> Option<&str> {
+    page_field(blocks, "- Tab ID: ").filter(|id| !id.is_empty())
+}
+
+fn page_field<'a>(blocks: &'a [ContentBlock], prefix: &str) -> Option<&'a str> {
     let lines = blocks
         .iter()
         .filter_map(ContentBlock::as_text)
         .flat_map(|text| text.text.lines());
     let mut in_page = false;
-    let mut url = None;
+    let mut value = None;
     for line in report_lines(lines).filter_map(|(_, text)| text) {
         if let Some(heading) = line.strip_prefix("### ") {
             in_page = heading == "Page";
             if in_page {
-                url = None;
+                value = None;
             }
-        } else if in_page && url.is_none() {
-            url = line.strip_prefix("- Page URL: ");
+        } else if in_page && value.is_none() {
+            value = line.strip_prefix(prefix);
         }
     }
-    url
+    value
 }
 
 #[cfg(test)]

@@ -216,14 +216,17 @@ fn guidance(
              owner's signed-in session. In the browser, use UI tools such as `browser_snapshot`, \
              `browser_click`, and `browser_type` to read and interact with the page. Do not use \
              `browser_evaluate` or other scripts for any step the UI can handle. \
-             After a failure or disconnect, list tabs first. If you see `Chrome may have detached the debugger` \
-             or `Current tab was closed`, the page and dialogs may still be open in Edge. Never loop on \
-             `browser_tabs` (action `new`). Check with `list` or tell the owner. \
-             When unsure, check open tabs with `browser_tabs` (action \
-             `list`). Select a tab already open at the same URL with `browser_tabs` (action `select`), \
-             or navigate your existing tab with `browser_navigate`. Use `browser_tabs` (action `new`) \
-             only when you need a separate tab. Close the tabs you opened with `browser_tabs` (action \
-             `close`) as soon as you finish — closing tabs Cortana opened is already authorized without \
+             Check open tabs with `browser_tabs` (action `list`) first and reuse a tab already open at \
+             the same URL, or navigate your existing tab with `browser_navigate`. When tools accept \
+             `tabId`, pass it on every page tool to work on separate tabs in parallel without switching \
+             focus. Avoid `browser_tabs` (action `focus`) unless the owner or page strictly requires the \
+             foreground. On legacy servers without `tabId`, use `browser_tabs` (action `select`) by index. \
+             Use `browser_tabs` (action `new`) only when you need a separate tab. After a failure or \
+             disconnect, list tabs first. If you see `Chrome may have detached the debugger`, `Current \
+             tab was closed`, or `Tab ... was closed`, the page and dialogs may still be open in Edge. \
+             Never loop on `browser_tabs` (action `new`). Check with `list` or tell the owner. \
+             Close the tabs you opened with `browser_tabs` (action `close`) as soon as you finish, passing \
+             `tabId` when supported. Closing tabs Cortana opened is already authorized without \
              extra approval. Never close tabs you did not open, and never call `browser_close`.",
         );
     }
@@ -534,7 +537,7 @@ mod tests {
         assert!(prompt.contains("basis `allow_all`"));
         assert!(prompt.contains("[files].approval = \"allow\""));
         assert!(prompt.contains("Claude Code is configured for explicit owner approval"));
-        assert!(prompt.contains("closing tabs Cortana opened is already authorized"));
+        assert!(prompt.contains("Closing tabs Cortana opened is already authorized"));
         assert!(prompt.contains("Never close tabs you did not open"));
         assert!(
             prompt
