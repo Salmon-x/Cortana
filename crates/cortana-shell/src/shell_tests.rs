@@ -221,12 +221,48 @@ async fn denied_audit_keeps_only_a_normalized_command_hash() {
     assert!(data.get("command").is_none());
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn the_selected_powershell_matches_the_tool_and_ignores_the_command_environment() {
+    let dir = Temp::new();
+    fs::write(dir.0.join("pwsh.exe"), b"not an interpreter").unwrap();
+    for (version, name, major) in [
+        (PowerShellVersion::Windows, "Windows PowerShell 5.1", "5"),
+        (PowerShellVersion::Seven, "PowerShell 7", "7"),
+    ] {
+        let mut config = dir.config();
+        config
+            .env
+            .insert("PATH".into(), dir.0.display().to_string());
+        let tool = Shell::with_powershell(config, Arc::new(Owner::default()), version).tool();
+        assert!(tool.spec().description.contains(name));
+        let ctx = context(json!({"command":"$PSVersionTable.PSVersion.Major"}));
+        let output = invoke(&*tool, &ctx).await;
+        if version == PowerShellVersion::Seven
+            && powershell::PowerShell::resolve(version)
+                .executable()
+                .is_err()
+        {
+            assert!(
+                output
+                    .unwrap_err()
+                    .to_string()
+                    .contains("PowerShell 7 was not found")
+            );
+        } else {
+            assert!(output.unwrap().contains(&format!("stdout:\n{major}")));
+        }
+    }
+}
+
 #[test]
 fn the_description_names_the_configured_shell_and_explains_code_mode() {
     let dir = Temp::new();
     #[cfg(windows)]
     let check_description = |description: &str| {
-        assert!(description.contains("PowerShell 5.1"));
+        assert!(
+            description.contains(powershell::PowerShell::resolve(PowerShellVersion::Auto).name)
+        );
         assert!(description.contains("Background processes end with the command"));
     };
     #[cfg(unix)]

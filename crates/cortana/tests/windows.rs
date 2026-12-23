@@ -356,7 +356,7 @@ async fn cancelling_powershell_releases_its_descendants_file_handles() {
     // opening it so cancellation cannot race process creation.
     let command = r#"
 $child = "`$f = [IO.File]::Open('held', 'Create', 'ReadWrite', 'None'); [IO.File]::WriteAllText('ready', 'ready'); Start-Sleep -Seconds 20"
-$p = Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-Command',$child -PassThru
+$p = Start-Process -FilePath ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-Command',$child -PassThru
 $p.WaitForExit()
 "#;
     let mut running = Box::pin(invoke(&*shell, json!({"command":command})));
