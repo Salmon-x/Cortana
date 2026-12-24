@@ -2,7 +2,7 @@
 #![warn(missing_docs)]
 
 mod capture;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod powershell;
 mod process;
 
