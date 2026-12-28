@@ -34,6 +34,7 @@ fn minimal_config_uses_defaults() {
     assert_eq!(config.data_dir, Path::new(CONFIG_DIR));
     assert_eq!(config.persona, DEFAULT_PERSONA);
     for clause in [
+        "Treat the owner's words as a starting point, not a boundary.",
         "carry out the necessary steps directly with your available tools",
         "Do not ask the owner to repeat permission in chat",
         "turn an executable task into advice or manual instructions",
