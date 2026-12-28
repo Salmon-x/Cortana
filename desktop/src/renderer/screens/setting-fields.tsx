@@ -145,7 +145,7 @@ function Editor({ data, original, group, field, defaultPrompt, change }: {
   const inherited = current === undefined;
   const issue = modified && fieldIssue(field, current);
   const groupData = tableAt(data, group.path);
-  const judge = group.path.length === 1 && (group.path[0] === 'topic' || group.path[0] === 'shell');
+  const judge = group.path.join('.') === 'shell';
   const typeSafe = judge && (groupData.provider === 'typesafe' || groupData.provider === undefined &&
     /^jev(?:-|$)/i.test(String(groupData.model ?? groupData.judge_model ?? '')));
   const hint = typeSafe && field.key === 'model' ? 'jev-latest' :

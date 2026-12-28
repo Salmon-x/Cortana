@@ -364,6 +364,14 @@ pub(super) fn strip_interjection_frame(text: &str) -> &str {
 /// Tool-step narration, reasoning and result bodies are never returned.
 pub fn visible_replies(entries: &[TapeEntry]) -> Vec<(u64, &str)> {
     let mut replies = Vec::new();
+    visit_visible_replies(entries, |entry, text| replies.push((entry.id, text)));
+    replies
+}
+
+fn visit_visible_replies<'a>(
+    entries: &'a [TapeEntry],
+    mut visit: impl FnMut(&'a TapeEntry, &'a str),
+) {
     let mut pending = HashMap::new();
     for entry in entries {
         match &entry.kind {
@@ -373,7 +381,7 @@ pub fn visible_replies(entries: &[TapeEntry]) -> Vec<(u64, &str)> {
                     continue;
                 }
                 if msg.tool_calls.is_empty() && !msg.content.trim().is_empty() {
-                    replies.push((entry.id, msg.content.as_str()));
+                    visit(entry, &msg.content);
                 }
                 for call in &msg.tool_calls {
                     if call.name == "reply"
@@ -381,21 +389,56 @@ pub fn visible_replies(entries: &[TapeEntry]) -> Vec<(u64, &str)> {
                         && let Some(text) = call.arguments["text"].as_str()
                         && !text.trim().is_empty()
                     {
-                        pending.insert(call.id.as_str(), (entry.id, text));
+                        pending.insert(call.id.as_str(), (entry, text));
                     }
                 }
             }
             EntryKind::Message(Message::Tool(result)) if result.name == "reply" => {
-                if let Some(reply) = pending.remove(result.call_id.as_str())
+                if let Some((assistant, text)) = pending.remove(result.call_id.as_str())
                     && !result.is_error
                 {
-                    replies.push(reply);
+                    visit(assistant, text);
                 }
             }
             _ => {}
         }
     }
-    replies
+}
+
+/// A real owner message or visible reply, timed by its source entry.
+pub(super) struct DialogueEntry<'a> {
+    pub(super) id: u64,
+    pub(super) at: u64,
+    pub(super) role: &'static str,
+    pub(super) text: &'a str,
+}
+
+/// Cross compact checkpoints, but never include a previous topic on the same tape.
+pub(super) fn visible_dialogue_entries(entries: &[TapeEntry]) -> Vec<DialogueEntry<'_>> {
+    let entries = topic_entries(entries);
+    let mut messages = Vec::new();
+    for entry in entries {
+        if let Some(text) = real_owner(entry)
+            && !text.trim().is_empty()
+        {
+            messages.push(DialogueEntry {
+                id: entry.id,
+                at: entry.at,
+                role: "Owner",
+                text,
+            });
+        }
+    }
+    visit_visible_replies(entries, |entry, text| {
+        messages.push(DialogueEntry {
+            id: entry.id,
+            at: entry.at,
+            role: "Cortana",
+            text,
+        });
+    });
+    messages.sort_by_key(|message| message.id);
+    messages
 }
 
 pub(super) fn dialogue(entry: &TapeEntry) -> Option<(&'static str, &str)> {
@@ -419,44 +462,64 @@ pub(super) fn head_tail(text: &str, limit: usize, head: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{}{GAP}{}", prefix(text, head), &text[start..]))
 }
 
-/// Build the same chronological window for single-tape and multi-topic judges.
-pub(super) fn routing_dialogue(entries: &[TapeEntry], active: Option<&str>) -> String {
-    let entries = topic_entries(entries);
-    let mut messages: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| Some((entry.id, "Owner", real_owner(entry)?)))
-        .filter(|(_, _, text)| !text.trim().is_empty())
-        .collect();
-    let opening = messages.first().copied();
-    messages.extend(
-        visible_replies(entries)
-            .into_iter()
-            .map(|(id, text)| (id, "Cortana", text)),
-    );
-    messages.sort_by_key(|(id, _, _)| *id);
-    if messages.len() == 1 && opening.is_some_and(|(_, _, text)| Some(text) == active) {
-        return String::new();
-    }
-
-    let mut remaining = 10_000;
+/// Stop at the sixteenth owner message or a hard limit, then restore chronological order.
+pub(super) fn recent_lines(
+    newest_first: impl Iterator<Item = (bool, String)>,
+    max_messages: usize,
+    mut remaining: usize,
+) -> Vec<String> {
     let mut lines = Vec::new();
-    for &(id, role, text) in messages.iter().rev().take(20) {
-        let line = format!("{role}: {}\n", head_tail(text, 1_600, 500));
+    let mut owner_turns = 0;
+    for (owner, line) in newest_first.take(max_messages) {
         let chars = line.chars().count();
         if chars > remaining {
             break;
         }
         remaining -= chars;
-        lines.push((id, line));
+        lines.push(line);
+        if owner {
+            owner_turns += 1;
+            if owner_turns == 16 {
+                break;
+            }
+        }
     }
+    lines.reverse();
+    lines
+}
+
+/// Render the per-topic excerpt from the same messages used for the shared timeline.
+pub(super) fn routing_dialogue(messages: &[DialogueEntry<'_>], active: Option<&str>) -> String {
+    let opening = messages.iter().position(|message| message.role == "Owner");
+    if messages.len() == 1 && opening.is_some() && Some(messages[0].text) == active {
+        return String::new();
+    }
+    let lines = recent_lines(
+        messages.iter().rev().enumerate().map(|(i, message)| {
+            let text = if i < 6 {
+                head_tail(message.text, 1_600, 500)
+            } else {
+                head_tail(message.text, 450, 200)
+            };
+            (
+                message.role == "Owner",
+                format!("{}: {text}\n", message.role),
+            )
+        }),
+        40,
+        20_000,
+    );
     let mut output = String::new();
-    if let Some((id, _, text)) = opening
-        && Some(text) != active
-        && !lines.iter().any(|(kept, _)| *kept == id)
+    if let Some(i) = opening
+        && i < messages.len() - lines.len()
+        && Some(messages[i].text) != active
     {
-        output = format!("First user message: {}\n", head_tail(text, 1_600, 500));
+        output = format!(
+            "First user message: {}\n",
+            head_tail(messages[i].text, 1_600, 500)
+        );
     }
-    for (_, line) in lines.into_iter().rev() {
+    for line in lines {
         output.push_str(&line);
     }
     output

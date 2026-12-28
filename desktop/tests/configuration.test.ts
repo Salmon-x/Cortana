@@ -12,13 +12,14 @@ import type { ConfigTable } from '../src/shared/desktop';
 it('keeps untouched secrets and nested parameters out of targeted edits', () => {
   const source = {
     model: { name: 'a', api_key: null, extra: { reasoning: { enabled: true } } },
-    shell: { env: { 'A.B': null, KEEP: null } },
+    shell: { env: { 'A.B': null, KEEP: null }, judge_model: 'legacy' },
     topic: { judge_model: 'legacy' },
     mcp: { servers: { notes: { command: 'start', env: { SECRET: null } } } },
   };
-  const section = groups.topic.find((item) => item.title === '话题判断')!;
+  const section = groups.shell.find((item) => item.title === '自动审批模型')
+    ?? { title: '自动审批模型', path: ['shell'], fields: [{ key: 'model', label: '模型名称', kind: 'text' as const }] };
   const path = fieldPath(section, section.fields.find((item) => item.key === 'model')!, source);
-  expect(path).toEqual(['topic', 'judge_model']);
+  expect(path).toEqual(['shell', 'judge_model']);
   const one = withField(source, path, 'next');
   const two = withField(one, ['shell', 'env', 'A.B'], undefined);
   const three = withField(two, ['model', 'extra', 'reasoning'], { enabled: false, extra: [1, 2] });
@@ -32,6 +33,16 @@ it('keeps untouched secrets and nested parameters out of targeted edits', () => 
     .toEqual([{ path: ['model', 'api_key'], value: null }]);
   expect(settingsChanges(source, withField(source, ['mcp', 'servers', 'notes'], undefined)))
     .toEqual([{ path: ['mcp', 'servers', 'notes'], value: null }]);
+});
+
+it('offers only the budget and compaction settings for topics, even with a legacy judge', () => {
+  const source = { topic: { provider: 'typesafe', judge_model: 'jev-latest', api_key: null } };
+  expect(groups.topic.some((group) => group.title === '话题判断')).toBe(false);
+  expect(groups.topic[0].detail).toContain('始终复用主模型');
+  expect(groups.topic.flatMap((group) => group.fields.map((field) => fieldPath(group, field, source).join('.'))))
+    .toEqual(['topic.context_tokens', 'topic.compact.model', 'topic.compact.base_url',
+      'topic.compact.api_key', 'topic.compact.timeout_secs', 'topic.compact.extra']);
+  expect(matchingSettings('TypeSafe', source).some((hit) => hit.page === 'topic')).toBe(false);
 });
 
 it('can add explicitly empty tools and discard untouched implicit defaults', () => {

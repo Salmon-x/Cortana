@@ -23,7 +23,7 @@ use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
 use cortana_shell::Shell;
 use cortana_skills::Skills;
-use cortana_topic::{CompactContext, Compactor, JudgeKind, Topics, TopicsConfig, run_topic};
+use cortana_topic::{CompactContext, Compactor, Topics, TopicsConfig, run_topic};
 use serde_json::{Map, Value, json};
 use tokio::{task::AbortHandle, time};
 
@@ -101,7 +101,6 @@ pub(super) struct AppSettings {
     pub compact_model: Arc<dyn Model>,
     /// Deadline for each summary request.
     pub compact_timeout: Duration,
-    pub judge_kind: JudgeKind,
     /// Optional step limit per conversation reply or task run.
     pub max_steps: Option<usize>,
     pub persona: String,
@@ -231,17 +230,10 @@ impl App {
                 compact_timeout: settings.compact_timeout,
             }),
         )?;
-        let title_model = match settings.judge_kind {
-            JudgeKind::OpenAi => judge.clone(),
-            JudgeKind::TypeSafe => model.clone(),
-        };
-        let learn_judge = match settings.judge_kind {
-            JudgeKind::OpenAi => title_model.clone(),
-            JudgeKind::TypeSafe => settings.compact_model.clone(),
-        };
+        let title_model = judge.clone();
+        let learn_judge = judge.clone();
         let mut topic_config = TopicsConfig::new(
             judge,
-            settings.judge_kind,
             title_model,
             settings.compact_model.clone(),
             settings.context_tokens,

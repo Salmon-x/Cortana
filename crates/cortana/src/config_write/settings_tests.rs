@@ -95,6 +95,8 @@ max_tokens = 512
 nested = { token = 'fixture-private-extra' }
 [topic]
 judge_model = 'alternate'
+base_url = 'invalid legacy endpoint'
+api_key = 'fixture-private-topic'
 [telegram]
 enabled = false
 api_base = 'http://127.0.0.1:1111'
@@ -119,6 +121,7 @@ env = { EXAMPLE = 'fixture-private-mcp' }
     let base = handle(&path, Request::Read).unwrap();
     assert!(!base.to_string().contains("fixture-private"));
     assert!(base["settings"].get("telegram").is_none());
+    assert_eq!(base["settings"]["topic"]["api_key"], Json::Null);
     assert_eq!(base["settings"]["claude_code"]["args"], Json::Null);
     assert_eq!(base["settings"]["mcp"]["servers"]["env"]["type"], "http");
     let saved = change(
@@ -126,7 +129,8 @@ env = { EXAMPLE = 'fixture-private-mcp' }
         &base,
         json!([
             {"path":["model","name"], "value":"beta"},
-            {"path":["topic","judge_model"], "value":"light"},
+            {"path":["topic","context_tokens"], "value":48000},
+            {"path":["topic","compact","model"], "value":"light"},
             {"path":["mcp","servers","notes","args"], "value":["arg 1","arg 2"]},
             {"rename_server":"notes","to":"docs"},
             {"path":["shell","env","WITH.DOT"], "value":"fixture-private-new"},
@@ -135,6 +139,9 @@ env = { EXAMPLE = 'fixture-private-mcp' }
     )
     .unwrap();
     assert!(!saved.to_string().contains("fixture-private"));
+    assert_eq!(saved["settings"]["topic"]["context_tokens"], 48_000);
+    assert_eq!(saved["settings"]["topic"]["compact"]["model"], "light");
+    assert_eq!(saved["settings"]["topic"]["api_key"], Json::Null);
     let updated = fs::read_to_string(&real).unwrap();
     #[cfg(unix)]
     assert!(path.is_symlink());
@@ -143,6 +150,8 @@ env = { EXAMPLE = 'fixture-private-mcp' }
         "[model] # keep section comment",
         "name   = \"beta\"  # keep value comment",
         "api_key = 'fixture-private-model'",
+        "judge_model = 'alternate'",
+        "api_key = 'fixture-private-topic'",
         "args = ['--api-key', 'fixture-private-arg']",
         "LOCAL = 'fixture-private-env'",
         "headers = { Authorization = 'Bearer fixture-private-header' }",

@@ -222,7 +222,7 @@ async fn judge_sees_bounded_recent_text_without_tool_payloads() {
     record(&tape, Message::User("opening request".into())).await;
     let summary = format!("A retained summary {} summary tail", "草".repeat(4200));
     tape.handoff("compact", json!(summary)).await.unwrap();
-    for i in 0..9 {
+    for i in 0..18 {
         let text = format!("message-{i} {} tail-{i}", "字".repeat(1900));
         record(&tape, Message::User(text)).await;
     }
@@ -270,13 +270,24 @@ async fn judge_sees_bounded_recent_text_without_tool_payloads() {
         .split_once("\nNew message:")
         .unwrap()
         .0;
-    assert!(dialogue.chars().count() <= 10_000);
-    assert_eq!(dialogue.matches("Owner: ").count(), 6);
-    for i in 3..9 {
+    assert!(dialogue.chars().count() <= 20_000);
+    assert_eq!(dialogue.matches("Owner: ").count(), 16);
+    for i in 2..18 {
         assert!(dialogue.contains(&format!("Owner: message-{i} ")));
         assert!(dialogue.contains(&format!("tail-{i}")));
     }
-    for excluded in ["Recent reply", "secret", "lookup", "message-2"] {
+    for (i, limit) in [(2, 450), (11, 450), (12, 1600), (17, 1600)] {
+        let text = dialogue
+            .split_once(&format!("Owner: message-{i} "))
+            .unwrap()
+            .1;
+        let kept = text.split_once(&format!(" tail-{i}")).unwrap().0;
+        assert_eq!(
+            format!("message-{i} {kept} tail-{i}").chars().count(),
+            limit
+        );
+    }
+    for excluded in ["Recent reply", "secret", "lookup", "message-1 "] {
         assert!(!excerpt.contains(excluded), "found {excluded}");
     }
 }

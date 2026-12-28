@@ -50,22 +50,10 @@ pub fn run_topic(run: &RunContext) -> Option<TopicState> {
     serde_json::from_value(run.state.get(TOPIC_STATE_KEY)?.clone()).ok()
 }
 
-/// Which output format to request from the routing model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum JudgeKind {
-    /// A text model that can select from multiple candidates in one call.
-    #[default]
-    OpenAi,
-    /// A binary choice classifier with calibrated probabilities.
-    TypeSafe,
-}
-
 /// Models and thresholds supplied by the application.
 pub struct TopicsConfig {
-    /// Selects a continuing topic or opens a new one.
+    /// Main text model with reasoning disabled for single-call topic selection.
     pub judge: Arc<dyn Model>,
-    /// Output format of the judge.
-    pub judge_kind: JudgeKind,
     /// Text model for short topic titles.
     pub title_model: Arc<dyn Model>,
     /// Text model for conversation summaries.
@@ -81,22 +69,20 @@ pub struct TopicsConfig {
 }
 
 impl TopicsConfig {
-    /// Use 24-hour dormancy, an eight-second routing deadline, and a 60-second summary deadline.
+    /// Use 24-hour dormancy, a 30-second routing deadline, and a 60-second summary deadline.
     pub fn new(
         judge: Arc<dyn Model>,
-        judge_kind: JudgeKind,
         title_model: Arc<dyn Model>,
         summarizer: Arc<dyn Model>,
         context_tokens: usize,
     ) -> Self {
         Self {
             judge,
-            judge_kind,
             title_model,
             summarizer,
             context_tokens,
             dormant_after: Duration::from_hours(24),
-            route_timeout: Duration::from_secs(8),
+            route_timeout: Duration::from_secs(30),
             compact_timeout: DEFAULT_COMPACT_TIMEOUT,
         }
     }

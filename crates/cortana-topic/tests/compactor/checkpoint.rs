@@ -280,13 +280,7 @@ async fn pre_run_keeps_recent_exchanges_and_routes_from_readable_checkpoint_text
     let judge = Script::new([Ok(reply("continue"))]);
     let topics = Topics::new(
         store.clone(),
-        TopicsConfig::new(
-            judge.clone(),
-            JudgeKind::OpenAi,
-            judge.clone(),
-            summary.clone(),
-            800,
-        ),
+        TopicsConfig::new(judge.clone(), judge.clone(), summary.clone(), 800),
     );
     let route = topics
         .route("desktop", "initial", GOAL, RouteHint::New)

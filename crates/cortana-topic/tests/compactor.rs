@@ -11,7 +11,7 @@ use cortana_core::{
     LastAnchor, LlmRequest, LlmResponse, Message, Model, RunContext, RunOptions, Tape, ToolCall,
     ToolResult, Usage, tool,
 };
-use cortana_topic::{CompactContext, Compactor, JudgeKind, Topics, TopicsConfig};
+use cortana_topic::{CompactContext, Compactor, Topics, TopicsConfig};
 use serde_json::{Value, json};
 
 #[path = "compactor/checkpoint.rs"]
@@ -100,13 +100,7 @@ impl Hook for RunStartCompact {
 
 fn topics_config(summarizer: Arc<dyn Model>, context_tokens: usize) -> TopicsConfig {
     let unused = Script::new([]);
-    TopicsConfig::new(
-        unused.clone(),
-        JudgeKind::OpenAi,
-        unused,
-        summarizer,
-        context_tokens,
-    )
+    TopicsConfig::new(unused.clone(), unused, summarizer, context_tokens)
 }
 
 fn transcript(request: &LlmRequest) -> &str {

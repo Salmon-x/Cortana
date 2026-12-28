@@ -23,7 +23,7 @@ use cortana_mcp::{
 };
 use cortana_provider_openai::OpenAiConfig;
 use cortana_provider_typesafe::TypeSafeConfig;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 
 const USAGE: &str = "Usage
@@ -106,7 +106,6 @@ pub(super) struct Config {
     pub openai: OpenAiConfig,
     /// Model and deadline for context compaction.
     pub compact: CompactConfig,
-    pub judge: Option<JudgeConfig>,
     pub context_tokens: usize,
     /// Optional step limit per conversation reply or task run.
     pub max_steps: Option<usize>,
@@ -260,22 +259,20 @@ impl Config {
             ..defaults
         };
         let topic = file.topic.unwrap_or_default();
+        if topic.provider.is_some()
+            || topic.model.is_some()
+            || topic.base_url.is_some()
+            || topic.api_key.is_some()
+        {
+            tracing::warn!(
+                "Legacy [topic] judge settings are ignored because topic routing always uses the main [model]"
+            );
+        }
         let context_tokens = topic.context_tokens.unwrap_or(DEFAULT_CONTEXT_TOKENS);
         if context_tokens == 0 {
             return Err("topic.context_tokens must be greater than zero".into());
         }
         let compact = topic.compact.unwrap_or_default().resolve(&openai)?;
-        let judge = resolve_judge(
-            "topic",
-            &openai,
-            JudgeSettings {
-                provider: topic.provider,
-                model: topic.model,
-                base_url: topic.base_url,
-                api_key: topic.api_key,
-            },
-            None,
-        )?;
         let settings = file
             .telegram
             .map(|settings| settings.resolve(lookup))
@@ -393,7 +390,6 @@ impl Config {
             data_dir,
             openai,
             compact,
-            judge,
             context_tokens,
             max_steps,
             telegram: settings,
@@ -448,11 +444,11 @@ struct ModelSettings {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TopicSettings {
-    provider: Option<JudgeProvider>,
+    provider: Option<IgnoredAny>,
     #[serde(alias = "judge_model")]
-    model: Option<String>,
-    base_url: Option<String>,
-    api_key: Option<String>,
+    model: Option<IgnoredAny>,
+    base_url: Option<IgnoredAny>,
+    api_key: Option<IgnoredAny>,
     context_tokens: Option<usize>,
     compact: Option<CompactSettings>,
 }

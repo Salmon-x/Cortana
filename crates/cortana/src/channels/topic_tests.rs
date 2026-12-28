@@ -15,7 +15,6 @@ use cortana_core::{
 use cortana_live::{LiveConfig, TaskRetryPolicy};
 use cortana_memory::Memory;
 use cortana_skills::{Skills, SkillsConfig};
-use cortana_topic::JudgeKind;
 use serde_json::{Value, json};
 use tokio::{
     sync::{Notify, oneshot},
@@ -269,7 +268,6 @@ impl Bot {
                     context_tokens: 64_000,
                     compact_model: model,
                     compact_timeout: Duration::from_secs(60),
-                    judge_kind: JudgeKind::OpenAi,
                     max_steps: Some(100),
                     persona: "Offline".into(),
                     live: LiveConfig {

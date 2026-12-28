@@ -19,7 +19,6 @@ use cortana_memory::Memory;
 use cortana_shell::{Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
 use cortana_store_sqlite::SqliteTapeStore;
-use cortana_topic::JudgeKind;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf},
@@ -302,7 +301,6 @@ impl Harness {
                     context_tokens: 100_000,
                     compact_model: model,
                     compact_timeout: Duration::from_secs(60),
-                    judge_kind: JudgeKind::OpenAi,
                     max_steps: Some(20),
                     persona: String::new(),
                     live: config.live,
@@ -499,7 +497,6 @@ impl Harness {
                     context_tokens: 100_000,
                     compact_model: model,
                     compact_timeout: Duration::from_secs(60),
-                    judge_kind: JudgeKind::OpenAi,
                     max_steps: Some(20),
                     persona: String::new(),
                     live: config.live,
@@ -3696,7 +3693,6 @@ async fn external_cli_and_desktop_coexist_on_same_sqlite_without_owner_space_cor
                 context_tokens: 100_000,
                 compact_model: model.clone(),
                 compact_timeout: Duration::from_secs(60),
-                judge_kind: JudgeKind::OpenAi,
                 max_steps: Some(20),
                 persona: String::new(),
                 live: config.live,
@@ -6804,7 +6800,6 @@ async fn prebound_startup_warms_owner_scope_under_disabled_and_external_lease_pr
                         context_tokens: 100_000,
                         compact_model: idle_model.clone(),
                         compact_timeout: Duration::from_secs(60),
-                        judge_kind: JudgeKind::OpenAi,
                         max_steps: Some(20),
                         persona: String::new(),
                         live: cli_config.live,
@@ -7018,7 +7013,6 @@ async fn prebound_startup_warms_owner_scope_under_disabled_and_external_lease_pr
                     context_tokens: 100_000,
                     compact_model: model,
                     compact_timeout: Duration::from_secs(60),
-                    judge_kind: JudgeKind::OpenAi,
                     max_steps: Some(20),
                     persona: String::new(),
                     live: config.live,

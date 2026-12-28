@@ -148,10 +148,6 @@ fn validate(path: &Path, text: &str) -> Result<(), Error> {
         crate::build_configured_judge(judge)
             .map_err(|_| Error::invalid("请检查 Shell 审批模型的地址和密钥。"))?;
     }
-    if let Some(judge) = config.judge {
-        crate::build_configured_judge(judge)
-            .map_err(|_| Error::invalid("请检查话题判断模型的地址和密钥。"))?;
-    }
     OpenAiModel::new(config.openai)
         .map_err(|_| Error::invalid("请检查主模型的接口地址、密钥和附加参数。"))?;
     OpenAiModel::new(config.compact.openai)

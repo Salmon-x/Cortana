@@ -34,16 +34,7 @@ api_key = "sk-..."
 
 The default endpoint is `https://api.openai.com/v1`. Set `base_url` under `[model]` for a compatible endpoint.
 
-By default, the main model also judges topic changes. To use TypeSafe Jev as the judge, add this section with your TypeSafe key.
-
-```toml
-[topic]
-provider = "typesafe"
-model = "jev-latest"
-base_url = "https://api.typesafe.ai/v1"
-api_key = "..."
-context_tokens = 64000
-```
+Cortana always uses the main model for topic routing, with reasoning parameters and reasoning replay disabled. The optional `[topic]` section sets the context budget (`context_tokens`, default 64,000). See the [configuration guide](crates/cortana/README.md) for context compaction and Shell approval models.
 
 Cortana supports HTTP and SOCKS5 proxies through the standard `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables and their lowercase forms. Loopback endpoints (`localhost`, `127.0.0.0/8`, and `::1`) always connect directly.
 

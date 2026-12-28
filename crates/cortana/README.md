@@ -57,10 +57,6 @@ echo_reasoning = false                  # Optional, defaults to false.
 temperature = 0.7
 
 [topic]                                 # Optional.
-provider = "typesafe"                   # Optional. Also accepts "openai".
-model = "jev-latest"                    # Default model for TypeSafe.
-base_url = "https://api.typesafe.ai/v1" # Default endpoint for TypeSafe.
-api_key = "..."                         # Optional bearer key for the judge.
 context_tokens = 64000                  # Optional positive budget. Defaults to 64000.
 
 [topic.compact]                         # Optional checkpoint model settings.
@@ -114,9 +110,11 @@ ask = ["git push *"]                    # Ask when any command segment matches.
 env = { LANG = "en_US.UTF-8" }           # Optional additions and overrides.
 ```
 
-Omit the judge settings to reuse the main model. `model` accepts the alias `judge_model`. If you omit `provider`, a model named `jev` or starting with `jev-` selects TypeSafe, regardless of case.
+Topic routing always uses the model, endpoint, credentials and extra parameters from `[model]`. Cortana removes `reasoning_effort`, `reasoning` and `thinking` and sets `echo_reasoning` to false for routing. It compares recent dialogue from each candidate (about 16 owner turns) alongside a shared chronological timeline. Legacy `[topic]` fields `provider`, `model` (alias `judge_model`), `base_url` and `api_key` are ignored with a warning that omits their values. The context budget and compaction settings still apply.
 
-An OpenAI judge defaults to the main model name and API root. It inherits the main bearer key only when its API root is omitted or matches the main API root. An empty `api_key` is treated as unset.
+For Shell approvals, omit the judge settings in `[shell]` to reuse the main model. `model` accepts the alias `judge_model`. If you omit `provider`, a model named `jev` or starting with `jev-` selects TypeSafe, regardless of case.
+
+An OpenAI-compatible Shell judge defaults to the main model name and API root. It inherits the main bearer key only when its API root is omitted or matches the main API root. An empty `api_key` is treated as unset.
 
 `[topic.compact]` configures the OpenAI-compatible summarizer for conversations, tasks, and dreaming. It always disables reasoning replay. By default it inherits the main request extras with `reasoning_effort`, `reasoning`, and `thinking` removed. A model or endpoint override starts with empty extras. An explicit `[topic.compact.extra]` supplies the request fields directly.
 
@@ -232,7 +230,7 @@ The judge receives the exact working directory and command, actual owner message
 
 Each judgment shares a 60-second deadline. For OpenAI-compatible models, Cortana runs two-stage classification: a fast non-reasoning pass first answers `allow` or `ask`, and only an initial `ask` continues with the exact same prompt prefix into a review pass that returns a structured `allow`/`ask` decision and a short risk reason (shown on the owner's approval card if it still asks; review failures keep the initial `ask`). TypeSafe choice models use a single classification stage with `JUDGE_CHOICES`. Fast-stage errors, timeouts, and invalid answers go to the owner approval flow.
 
-By default, Cortana reuses the main model endpoint with reasoning parameters stripped for the fast stage and the full main model (including `[model.extra]`) for the review stage. Set `provider`, `model`, `base_url`, or `api_key` under `[shell]` to configure a separate judge, using the same settings as `[topic]`. A separate OpenAI-compatible judge at the main API root inherits the main bearer key when its own key is unset, and its extra request parameters start empty.
+By default, Cortana reuses the main model endpoint with reasoning parameters stripped for the fast stage and the full main model (including `[model.extra]`) for the review stage. Set `provider`, `model`, `base_url`, or `api_key` under `[shell]` to configure a separate Shell judge. A separate OpenAI-compatible judge at the main API root inherits the main bearer key when its own key is unset, and its extra request parameters start empty.
 
 ## Skills
 

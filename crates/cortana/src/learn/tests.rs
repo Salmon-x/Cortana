@@ -15,7 +15,6 @@ use cortana_live::{LiveConfig, ORIGIN, TASK_ID, TaskRetryPolicy};
 use cortana_memory::LearnChecks;
 use cortana_skills::{Skills, SkillsConfig};
 use cortana_store_sqlite::SqliteTapeStore;
-use cortana_topic::JudgeKind;
 
 use super::*;
 use crate::{
@@ -155,7 +154,6 @@ impl Fixture {
                 context_tokens: 128_000,
                 compact_model: judge.clone(),
                 compact_timeout: Duration::from_secs(10),
-                judge_kind: JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "fixture".into(),
                 live: LiveConfig {

@@ -18,7 +18,6 @@ use cortana_live::{LiveConfig, TaskRetryPolicy};
 use cortana_memory::{DreamSource, Memory};
 use cortana_skills::{Skills, SkillsConfig};
 use cortana_store_sqlite::SqliteTapeStore;
-use cortana_topic::JudgeKind;
 use serde_json::{Value, json};
 use tokio::time;
 
@@ -105,7 +104,6 @@ fn build_app(temp: &Temp, model: Arc<Script>) -> Arc<App> {
                 context_tokens: 64_000,
                 compact_model: model,
                 compact_timeout: Duration::from_secs(10),
-                judge_kind: JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Test".into(),
                 live: LiveConfig {

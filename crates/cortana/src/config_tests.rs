@@ -63,7 +63,6 @@ fn minimal_config_uses_defaults() {
     assert!(config.openai.api_key.is_none());
     assert!(config.openai.extra.is_empty());
     assert!(!config.openai.echo_reasoning);
-    assert!(config.judge.is_none());
     assert_eq!(config.context_tokens, 64_000);
     assert!(config.telegram.is_none());
     assert!(config.claude_code.is_none());
@@ -121,7 +120,7 @@ fn reused_non_reasoning_openai_preserves_endpoint_and_non_reasoning_fields() {
 }
 
 #[test]
-fn browser_judge_prefers_openai_shell_then_topic_then_main_for_enabled_site_servers() {
+fn browser_judge_prefers_openai_shell_then_main_for_enabled_site_servers() {
     let shell = "[shell]\nprovider = 'openai'\nmodel = 'shell-fast'\n";
     let topic = "[topic]\nprovider = 'openai'\nmodel = 'topic-fast'\n";
     let typesafe = "provider = 'typesafe'\nmodel = 'jev-fixture'\n";
@@ -130,8 +129,8 @@ fn browser_judge_prefers_openai_shell_then_topic_then_main_for_enabled_site_serv
     let mcp = "[mcp.servers.edge]\ncommand = 'fixture-mcp'\nsites = true\n";
     for (shell, topic, expected) in [
         (shell, topic, "shell-fast"),
-        (&type_shell, topic, "topic-fast"),
-        ("", topic, "topic-fast"),
+        (&type_shell, topic, "example-model"),
+        ("", topic, "example-model"),
         (&type_shell, &type_topic, "example-model"),
         ("", "", "example-model"),
     ] {
@@ -377,14 +376,6 @@ idle_minutes = 6
             "stream_options": {"include_usage": true}
         })
     );
-    let Some(JudgeConfig::OpenAi(judge)) = config.judge else {
-        panic!("judge_model should configure an OpenAI judge");
-    };
-    assert_eq!(judge.model, "fast-model");
-    assert_eq!(judge.base_url, config.openai.base_url);
-    assert_eq!(judge.api_key, config.openai.api_key);
-    assert!(judge.extra.is_empty());
-    assert!(!judge.echo_reasoning);
     assert_eq!(config.context_tokens, 16_000);
     let telegram = config.telegram.unwrap();
     assert_eq!(telegram.token.as_deref(), Some("123:fake-key"));
@@ -421,7 +412,7 @@ fn claude_code_approval_is_independent_and_never_unconditional() {
     assert!(!crate::claude_code_judge_enabled(&disabled));
     for (settings, expected) in [
         ("", "example-model"),
-        ("[topic]\nmodel = 'topic-fast'", "topic-fast"),
+        ("[topic]\nmodel = 'topic-fast'", "example-model"),
         (
             "[topic]\nmodel = 'topic-fast'\n[shell]\nmodel = 'shell-fast'",
             "shell-fast",
@@ -482,10 +473,8 @@ fn model_name_is_required() {
 fn topic_settings_default_independently() {
     let config = parse(&format!("{MINIMAL}[topic]"), false).unwrap();
     assert_eq!(config.context_tokens, 64_000);
-    assert!(config.judge.is_none());
     let config = parse(&format!("{MINIMAL}[topic]\ncontext_tokens = 1"), false).unwrap();
     assert_eq!(config.context_tokens, 1);
-    assert!(config.judge.is_none());
 }
 
 #[test]
@@ -504,118 +493,35 @@ fn topic_settings_reject_an_invalid_budget() {
 }
 
 #[test]
-fn typesafe_judge_has_its_own_defaults() {
-    let config = parse(
-        &format!("{MODEL_WITH_ENDPOINT}[topic]\nprovider = 'typesafe'"),
-        false,
-    )
-    .unwrap();
-    assert_eq!(config.context_tokens, 64_000);
-    let Some(JudgeConfig::TypeSafe(judge)) = config.judge else {
-        panic!("expected a TypeSafe judge");
-    };
-    assert_eq!(judge.model, "jev-latest");
-    assert_eq!(judge.base_url, "https://api.typesafe.ai/v1");
-    assert!(judge.api_key.is_none());
-    let defaults = TypeSafeConfig::default();
-    assert_eq!(judge.criteria, defaults.criteria);
-    assert_eq!(judge.max_retries, defaults.max_retries);
-    assert_eq!(judge.connect_timeout, defaults.connect_timeout);
-    assert_eq!(judge.read_timeout, defaults.read_timeout);
-}
-
-#[test]
-fn typesafe_judge_accepts_custom_connection_settings() {
-    let config = parse(
-        &format!(
-            "{MODEL_WITH_ENDPOINT}[topic]\nprovider = 'typesafe'\nmodel = 'custom-jev'\nbase_url = 'http://localhost:9000/v1'\napi_key = 'judge-key'"
-        ),
-        false,
-    )
-    .unwrap();
-    let Some(JudgeConfig::TypeSafe(judge)) = config.judge else {
-        panic!("expected a TypeSafe judge");
-    };
-    assert_eq!(judge.model, "custom-jev");
-    assert_eq!(judge.base_url, "http://localhost:9000/v1");
-    assert_eq!(judge.api_key.as_deref(), Some("judge-key"));
-}
-
-#[test]
-fn jev_model_names_select_typesafe_when_provider_is_omitted() {
-    for model in ["jev-latest", "JeV", "JEV-1.14.0"] {
-        let config = parse(&format!("{MINIMAL}[topic]\nmodel = '{model}'"), false).unwrap();
-        let Some(JudgeConfig::TypeSafe(judge)) = config.judge else {
-            panic!("{model} should select TypeSafe");
-        };
-        assert_eq!(judge.model, model);
-        assert_eq!(judge.base_url, "https://api.typesafe.ai/v1");
-    }
-}
-
-#[test]
-fn openai_judge_inherits_the_main_key_only_for_the_main_endpoint() {
-    for (topic, base_url, api_key) in [
-        (
-            "provider = 'openai'",
-            "http://localhost:8000/v1",
-            Some("main-key"),
-        ),
-        (
-            "base_url = 'http://localhost:8000/v1'",
-            "http://localhost:8000/v1",
-            Some("main-key"),
-        ),
-        (
-            "base_url = 'http://localhost:9000/v1'",
-            "http://localhost:9000/v1",
-            None,
-        ),
-        (
-            "base_url = 'http://localhost:9000/v1'\napi_key = 'judge-key'",
-            "http://localhost:9000/v1",
-            Some("judge-key"),
-        ),
+fn legacy_topic_judges_are_ignored_without_affecting_main_or_compact() {
+    for settings in [
+        "provider = 'typesafe'\nmodel = 'jev-latest'\nbase_url = 'https://legacy.invalid/v1'\napi_key = 'legacy-key'",
+        "provider = 'openai'\njudge_model = 'other'",
+        "provider = 'invalid'\nmodel = ''\nbase_url = ' '\napi_key = ''",
+        "provider = false\njudge_model = 42\nbase_url = []\napi_key = { ignored = true }",
     ] {
-        let config = parse(&format!("{MODEL_WITH_ENDPOINT}[topic]\n{topic}"), false).unwrap();
-        let Some(JudgeConfig::OpenAi(judge)) = config.judge else {
-            panic!("expected an OpenAI judge");
-        };
-        assert_eq!(judge.model, config.openai.model);
-        assert_eq!(judge.base_url, base_url);
-        assert_eq!(judge.api_key.as_deref(), api_key);
-    }
-}
-
-#[test]
-fn explicit_openai_provider_overrides_jev_model_inference() {
-    let config = parse(
-        &format!("{MINIMAL}[topic]\nprovider = 'openai'\nmodel = 'jev-latest'"),
-        false,
-    )
-    .unwrap();
-    let Some(JudgeConfig::OpenAi(judge)) = config.judge else {
-        panic!("expected an OpenAI judge");
-    };
-    assert_eq!(judge.model, "jev-latest");
-}
-
-#[test]
-fn topic_settings_reject_invalid_providers_and_blank_overrides() {
-    let error = parse_error(&format!("{MINIMAL}[topic]\nprovider = 'invalid'"), false);
-    assert!(
-        error.contains("topic.provider") && error.contains("typesafe"),
-        "{error}"
-    );
-    for (field, message) in [
-        ("model", "topic.model must be nonempty when set"),
-        ("judge_model", "topic.model must be nonempty when set"),
-        ("base_url", "topic.base_url must be nonempty when set"),
-    ] {
-        assert_eq!(
-            parse_error(&format!("{MINIMAL}[topic]\n{field} = '  '"), false),
-            message
+        let text = format!(
+            "{MODEL_WITH_ENDPOINT}[topic]\n{settings}\ncontext_tokens = 12345\n[topic.compact]\nmodel = 'summary'\ntimeout_secs = 19"
         );
+        let config = parse(&text, false).unwrap();
+        assert_eq!(config.openai.model, "example-model");
+        assert_eq!(config.openai.base_url, "http://localhost:8000/v1");
+        assert_eq!(config.openai.api_key.as_deref(), Some("main-key"));
+        assert_eq!(config.context_tokens, 12_345);
+        assert_eq!(config.compact.openai.model, "summary");
+        assert_eq!(config.compact.openai.api_key, config.openai.api_key);
+        assert_eq!(config.compact.openai.base_url, config.openai.base_url);
+        assert_eq!(config.compact.timeout, Duration::from_secs(19));
+    }
+    for (setting, field) in [
+        ("context_tokens = 0", "topic.context_tokens"),
+        (
+            "[topic.compact]\ntimeout_secs = 0",
+            "topic.compact.timeout_secs",
+        ),
+    ] {
+        let text = format!("{MINIMAL}[topic]\nprovider = 'invalid'\n{setting}");
+        assert!(parse_error(&text, false).contains(field));
     }
 }
 
@@ -690,21 +596,6 @@ fn telegram_table_is_validated_even_when_optional() {
 fn empty_api_key_is_unset() {
     let config = parse(&format!("{MINIMAL}api_key = ''"), false).unwrap();
     assert!(config.openai.api_key.is_none());
-    let config = parse(
-        &format!("{MODEL_WITH_ENDPOINT}[topic]\napi_key = ''"),
-        false,
-    )
-    .unwrap();
-    assert!(config.judge.is_none());
-    let config = parse(
-        &format!("{MODEL_WITH_ENDPOINT}[topic]\nprovider = 'typesafe'\napi_key = ''"),
-        false,
-    )
-    .unwrap();
-    let Some(JudgeConfig::TypeSafe(judge)) = config.judge else {
-        panic!("expected a TypeSafe judge");
-    };
-    assert!(judge.api_key.is_none());
 }
 
 #[test]

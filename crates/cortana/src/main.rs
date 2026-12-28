@@ -53,7 +53,7 @@ use cortana_provider_openai::{OpenAiConfig, OpenAiModel};
 use cortana_provider_typesafe::TypeSafeModel;
 use cortana_shell::{Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
-use cortana_topic::{JudgeKind, RouteHint};
+use cortana_topic::RouteHint;
 use tokio::{
     signal,
     sync::{mpsc, oneshot},
@@ -126,12 +126,6 @@ async fn run_command(
     if command == Command::DesktopConfig {
         return config_write::settings::run(&config_path);
     }
-    let config = Config::load(&config_path, matches!(command, Command::Telegram))?;
-    if command == Command::Lark && !config.lark.as_ref().is_some_and(|setup| setup.enabled) {
-        return Err(
-            "飞书通道尚未配置或已停用。请在桌面应用启用飞书，或检查配置中的 [lark]。".into(),
-        );
-    }
     let filter = match env::var("RUST_LOG") {
         Ok(value) => EnvFilter::try_new(value).map_err(|_| "RUST_LOG is not a valid log filter")?,
         Err(env::VarError::NotPresent) => EnvFilter::new("info"),
@@ -141,6 +135,12 @@ async fn run_command(
         .with_writer(io::stderr)
         .with_env_filter(filter)
         .init();
+    let config = Config::load(&config_path, matches!(command, Command::Telegram))?;
+    if command == Command::Lark && !config.lark.as_ref().is_some_and(|setup| setup.enabled) {
+        return Err(
+            "飞书通道尚未配置或已停用。请在桌面应用启用飞书，或检查配置中的 [lark]。".into(),
+        );
+    }
     if let Command::McpLogin(server) = &command {
         let settings = config
             .mcp
@@ -161,16 +161,14 @@ async fn run_command(
         .as_ref()
         .map(|_| desktop::status(&config_path, &config))
         .transpose()?;
-    let judge_kind = if matches!(&config.judge, Some(JudgeConfig::TypeSafe(_))) {
-        JudgeKind::TypeSafe
-    } else {
-        JudgeKind::OpenAi
-    };
     let action_fast = fast_judge_config(&config);
     let judge_claude = claude_code_judge_enabled(&config);
     let judge_browser = browser_judge_enabled(&config);
     let resources = async {
-        let judge = (command != Command::Dream).then(|| build_judge(config.judge, &config.openai));
+        let judge = (command != Command::Dream)
+            .then(|| OpenAiModel::new(reused_non_reasoning_openai(&config.openai)))
+            .transpose()?
+            .map(Arc::new);
         let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai.clone())?);
         let compact_model: Arc<dyn Model> = Arc::new(
             OpenAiModel::new(config.compact.openai)
@@ -178,7 +176,7 @@ async fn run_command(
         );
         let store = Arc::new(transcripts::open(&config.data_dir).await?);
         let memory = Memory::open(config.data_dir.join("memory"))?;
-        Ok((model, compact_model, store, memory, judge.transpose()?))
+        Ok((model, compact_model, store, memory, judge))
     };
     let (model, compact_model, store, memory, judge) = if let Some(input) = &mut desktop_input {
         let Some(resources) = input.during_startup(resources).await? else {
@@ -366,7 +364,6 @@ async fn run_command(
                     context_tokens: config.context_tokens,
                     compact_model,
                     compact_timeout: config.compact.timeout,
-                    judge_kind,
                     max_steps: config.max_steps,
                     persona: config.persona,
                     live: config.live,
@@ -479,15 +476,6 @@ async fn run_command(
     result
 }
 
-fn build_judge(
-    config: Option<JudgeConfig>,
-    main: &OpenAiConfig,
-) -> Result<Arc<dyn Model>, BoxError> {
-    build_configured_judge(
-        config.unwrap_or_else(|| JudgeConfig::OpenAi(reused_non_reasoning_openai(main))),
-    )
-}
-
 fn build_configured_judge(config: JudgeConfig) -> Result<Arc<dyn Model>, BoxError> {
     Ok(match config {
         JudgeConfig::OpenAi(config) => Arc::new(OpenAiModel::new(config)?),
@@ -514,8 +502,8 @@ fn fast_judge_config(config: &Config) -> OpenAiConfig {
             ShellApproval::Auto(judge) => judge.as_ref(),
             _ => None,
         });
-    let fast = match (shell, config.judge.as_ref()) {
-        (Some(JudgeConfig::OpenAi(judge)), _) | (_, Some(JudgeConfig::OpenAi(judge))) => judge,
+    let fast = match shell {
+        Some(JudgeConfig::OpenAi(judge)) => judge,
         _ => &config.openai,
     };
     reused_non_reasoning_openai(fast)

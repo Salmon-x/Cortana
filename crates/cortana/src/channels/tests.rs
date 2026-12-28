@@ -248,7 +248,6 @@ fn cli_app(dir: &Path) -> Arc<App> {
                 context_tokens: 64_000,
                 compact_model: model,
                 compact_timeout: Duration::from_secs(60),
-                judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: String::new(),
                 live: LiveConfig {
@@ -441,7 +440,6 @@ async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
                 context_tokens: 64_000,
                 compact_model: model.clone(),
                 compact_timeout: Duration::from_secs(60),
-                judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: Some(8),
                 persona: "Offline".into(),
                 live: LiveConfig {

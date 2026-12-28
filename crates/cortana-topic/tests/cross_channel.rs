@@ -13,46 +13,24 @@ use cortana_core::{
     Message, Model, Tape, TapeEntry, TapeStore,
 };
 use cortana_topic::{
-    ClarificationCandidate, ClarificationResolution, ExternalMatch, JudgeKind, OwnerBinding,
+    ClarificationCandidate, ClarificationResolution, ExternalMatch, OwnerBinding,
     PendingClarification, RouteHint, RouteOutcome, RouteRequest, TopicWork, Topics, TopicsConfig,
 };
 use serde_json::{Value, json};
 
 #[derive(Clone)]
 struct Script {
-    replies: Arc<Mutex<VecDeque<Result<LlmResponse, String>>>>,
+    replies: Arc<Mutex<VecDeque<Result<&'static str, &'static str>>>>,
     requests: Arc<Mutex<Vec<LlmRequest>>>,
 }
 
 impl Script {
     fn new(replies: impl IntoIterator<Item = Result<&'static str, &'static str>>) -> Self {
-        Self::responses(replies.into_iter().map(|reply| match reply {
-            Ok(text) => Ok(text_response(text, None)),
-            Err(err) => Err(err.to_owned()),
-        }))
-    }
-
-    fn responses(replies: impl IntoIterator<Item = Result<LlmResponse, String>>) -> Self {
         Self {
             replies: Arc::new(Mutex::new(replies.into_iter().collect())),
             requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
-}
-
-fn text_response(text: &str, provider_data: Option<Value>) -> LlmResponse {
-    LlmResponse {
-        message: AssistantMessage {
-            content: text.into(),
-            provider_data,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-fn prob_response(text: &str, p: f64) -> LlmResponse {
-    text_response(text, Some(json!({"probabilities": {"continue": p}})))
 }
 
 #[async_trait]
@@ -63,11 +41,19 @@ impl Model for Script {
         _on_event: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<LlmResponse, BoxError> {
         self.requests.lock().unwrap().push(request.clone());
-        match self.replies.lock().unwrap().pop_front() {
-            Some(Ok(response)) => Ok(response),
-            Some(Err(err)) => Err(err.into()),
-            None => Err("unexpected judge call".into()),
-        }
+        let text = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or("unexpected judge call")??;
+        Ok(LlmResponse {
+            message: AssistantMessage {
+                content: text.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
     }
 }
 
@@ -157,11 +143,11 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
-fn topics_with(store: Arc<dyn TapeStore>, judge: Script, kind: JudgeKind) -> Topics {
+fn topics_with(store: Arc<dyn TapeStore>, judge: Script) -> Topics {
     let model: Arc<dyn Model> = Arc::new(judge);
     Topics::new(
         store,
-        TopicsConfig::new(model.clone(), kind, model.clone(), model, 4_000),
+        TopicsConfig::new(model.clone(), model.clone(), model, 4_000),
     )
 }
 
@@ -212,7 +198,7 @@ async fn seed_dormant_topic(store: &Arc<dyn TapeStore>, space: &str, seed: Dorma
 async fn legacy_migration_is_atomic_crash_safe_concurrent_and_idempotent() {
     let fault = Arc::new(FaultStore::new());
     let store: Arc<dyn TapeStore> = fault.clone();
-    let topics = topics_with(store.clone(), Script::new([]), JudgeKind::OpenAi);
+    let topics = topics_with(store.clone(), Script::new([]));
 
     // Seed legacy desktop~topics (IDs 1 and 2) and legacy telegram:1001~topics (colliding IDs 1 and 2, colliding message_id "42").
     let t_now = now();
@@ -356,7 +342,7 @@ async fn legacy_migration_is_atomic_crash_safe_concurrent_and_idempotent() {
             .await
             .unwrap();
     }
-    let restarted = topics_with(store.clone(), Script::new([]), JudgeKind::OpenAi);
+    let restarted = topics_with(store.clone(), Script::new([]));
     assert!(
         !restarted
             .import_legacy_ledger("owner", "desktop", None)
@@ -456,7 +442,7 @@ async fn legacy_migration_is_atomic_crash_safe_concurrent_and_idempotent() {
 #[tokio::test]
 async fn owner_binding_rejects_different_telegram_user_and_persists_across_restart() {
     let store: Arc<dyn TapeStore> = Arc::new(InMemoryTapeStore::default());
-    let topics = topics_with(store.clone(), Script::new([]), JudgeKind::OpenAi);
+    let topics = topics_with(store.clone(), Script::new([]));
 
     assert_eq!(topics.owner_binding("owner").await.unwrap(), None);
     assert_eq!(
@@ -479,7 +465,7 @@ async fn owner_binding_rejects_different_telegram_user_and_persists_across_resta
     );
 
     // Reconstruct after restart -> binding still locked to 1001.
-    let restarted = topics_with(store, Script::new([]), JudgeKind::OpenAi);
+    let restarted = topics_with(store, Script::new([]));
     assert_eq!(restarted.owner_binding("owner").await.unwrap(), Some(1001));
     assert_eq!(
         restarted.ensure_owner_binding("owner", 2002).await.unwrap(),
@@ -519,7 +505,7 @@ async fn dormant_topics_revive_only_with_concrete_evidence_or_active_work() {
 
     // 1. Vague message ("审得怎么样了？") has NO concrete anchor -> opens new without blind reuse or judge call.
     let judge = Script::new([]);
-    let topics = topics_with(store.clone(), judge.clone(), JudgeKind::OpenAi);
+    let topics = topics_with(store.clone(), judge.clone());
     let vague = topics
         .route_in_space(
             "owner",
@@ -543,7 +529,7 @@ async fn dormant_topics_revive_only_with_concrete_evidence_or_active_work() {
 
     // 2. Message bridged via MEMORY.md ("阿波罗项目" -> "支付网关超时重构") triggers revive judge and revives topic 1.
     let judge = Script::new([Ok("new"), Ok("continue")]);
-    let topics = topics_with(store.clone(), judge.clone(), JudgeKind::OpenAi);
+    let topics = topics_with(store.clone(), judge.clone());
     let memory = vec!["阿波罗项目即支付网关超时重构与重试队列拆分计划。".to_owned()];
     let revived = topics
         .route_in_space(
@@ -584,7 +570,7 @@ async fn dormant_topics_revive_only_with_concrete_evidence_or_active_work() {
     // 3. Dormant topic 2 with active background work is NEVER cut off by dormancy.
     // Hot candidates ordered by recency: 1 = topic 1 (revived), 2 = topic 3 (vague), 3 = topic 2 (72h ago w/ bg task).
     let judge = Script::new([Ok("3")]);
-    let topics = topics_with(store.clone(), judge.clone(), JudgeKind::OpenAi);
+    let topics = topics_with(store.clone(), judge.clone());
     let mut activity = HashMap::new();
     activity.insert(
         2,
@@ -635,7 +621,7 @@ async fn dormant_topics_revive_only_with_concrete_evidence_or_active_work() {
     .await;
     // Revive judge rejects ("new"), then hot judge rejects ("new") -> opens brand new topic.
     let judge = Script::new([Ok("new"), Ok("new")]);
-    let topics = topics_with(store, judge, JudgeKind::OpenAi);
+    let topics = topics_with(store, judge);
     let quoted_unrelated = topics
         .route_in_space(
             "owner",
@@ -662,9 +648,9 @@ async fn dormant_topics_revive_only_with_concrete_evidence_or_active_work() {
 }
 
 #[tokio::test]
-async fn multi_candidate_ambiguity_and_clarification_persistence_work_for_openai_and_typesafe() {
+async fn multi_candidate_ambiguity_and_clarification_survive_restart() {
     let store: Arc<dyn TapeStore> = Arc::new(InMemoryTapeStore::default());
-    let setup_topics = topics_with(store.clone(), Script::new([]), JudgeKind::OpenAi);
+    let setup_topics = topics_with(store.clone(), Script::new([]));
     let t1 = setup_topics
         .route("owner", "m1", "帮我审 PR #42 鉴权逻辑", RouteHint::New)
         .await
@@ -675,11 +661,7 @@ async fn multi_candidate_ambiguity_and_clarification_persistence_work_for_openai
         .unwrap();
 
     // OpenAI judge returns "ambiguous 1,2" -> Ambiguous without mutating ledger.
-    let openai = topics_with(
-        store.clone(),
-        Script::new([Ok("ambiguous 1,2")]),
-        JudgeKind::OpenAi,
-    );
+    let openai = topics_with(store.clone(), Script::new([Ok("ambiguous 1,2")]));
     let outcome = openai
         .route_in_space(
             "owner",
@@ -707,29 +689,6 @@ async fn multi_candidate_ambiguity_and_clarification_persistence_work_for_openai
             .is_none(),
         "ambiguous message must not be erroneously recorded into a candidate topic"
     );
-
-    // TypeSafe judge with close probabilities -> Ambiguous.
-    let ts_judge = Script::responses([
-        Ok(prob_response("continue", 0.72)),
-        Ok(prob_response("continue", 0.68)),
-    ]);
-    let typesafe = topics_with(store.clone(), ts_judge, JudgeKind::TypeSafe);
-    let ts_outcome = typesafe
-        .route_in_space(
-            "owner",
-            RouteRequest {
-                channel: "telegram:1001",
-                message_id: "51",
-                text: "审得怎么样了？",
-                hint: RouteHint::Auto,
-                activity: &HashMap::new(),
-                memory_excerpts: &[],
-                allow_ambiguous: true,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(ts_outcome, RouteOutcome::Ambiguous { candidates } if candidates.len() == 2));
 
     // Persist clarification & sent message ID, restart, and verify resolution modes.
     let pending = PendingClarification {
@@ -770,11 +729,7 @@ async fn multi_candidate_ambiguity_and_clarification_persistence_work_for_openai
         .unwrap();
 
     // Reconstruct after restart.
-    let restarted = topics_with(
-        store,
-        Script::new([Ok("2"), Ok("unrelated")]),
-        JudgeKind::OpenAi,
-    );
+    let restarted = topics_with(store, Script::new([Ok("2"), Ok("unrelated")]));
     assert_eq!(
         restarted.pending_clarification("owner").await.unwrap(),
         Some(pending.clone())
