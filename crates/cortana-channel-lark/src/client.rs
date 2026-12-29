@@ -17,7 +17,7 @@ use tokio::{
 
 use crate::{
     ActionStatus, ActionableMessage, ArchiveError, Assessment, CachedDoc, Chat, CliError, Identity,
-    LarkArchive, LarkCli, LarkConfig, Message, now,
+    LarkArchive, LarkCli, LarkConfig, Message, Watch, WatchTrigger, now,
     resources::{DocumentLink, document_link, document_links, resources},
 };
 
@@ -150,6 +150,16 @@ pub trait Handler: Send + Sync {
     /// Observe a batch of newly archived messages.
     fn on_messages_archived(&self, new_count: usize);
 
+    /// Enqueue a follow-up before passive assessment. Only success commits its cursor.
+    async fn handle_watch_trigger(
+        &self,
+        trigger: WatchTrigger,
+        client: &LarkClient,
+    ) -> Result<(), PollError> {
+        let _ = (trigger, client);
+        Ok(())
+    }
+
     /// Consider one latest actionable message from a chat.
     ///
     /// Update its action before returning success so the poller can pick up newer pending work.
@@ -184,6 +194,7 @@ struct Inner {
     chats: Mutex<HashMap<String, Arc<AsyncMutex<PreSendCheck>>>>,
     observer: Mutex<Option<Weak<dyn Handler>>>,
     docs: AsyncMutex<()>,
+    watch_dispatch: AsyncMutex<()>,
     failed_docs: Mutex<HashMap<String, Instant>>,
 }
 
@@ -202,6 +213,7 @@ impl LarkClient {
             chats: Mutex::new(HashMap::new()),
             observer: Mutex::new(None),
             docs: AsyncMutex::new(()),
+            watch_dispatch: AsyncMutex::new(()),
             failed_docs: Mutex::new(HashMap::new()),
         })))
     }
@@ -284,6 +296,7 @@ impl LarkClient {
                 jobs.spawn(async move {
                     let mut handled = None;
                     let result = async {
+                        client.drain_watches(&chat_id, &*handler).await?;
                         if let Some(item) = client.archive().latest_actionable(&chat_id).await? {
                             handled = Some(item.message.message_id.clone());
                             handler.handle_actionable(item, &client).await?;
@@ -314,7 +327,11 @@ impl LarkClient {
                         }
                         Err(error) if error.is_terminal() => return Err(error),
                         Err(error) => {
-                            scheduled.remove(&chat_id);
+                            if polled_again {
+                                queued.push_back(chat_id.clone());
+                            } else {
+                                scheduled.remove(&chat_id);
+                            }
                             tracing::warn!(%chat_id, %error, "Lark chat action failed");
                         }
                     }
@@ -394,24 +411,55 @@ impl LarkClient {
         }
     }
 
+    async fn drain_watches(&self, chat_id: &str, handler: &dyn Handler) -> Result<(), PollError> {
+        // Serialize fetch through acknowledgement across chats for one-shot watches.
+        // Passive assessment and the background runs themselves remain concurrent.
+        let _dispatch = self.0.watch_dispatch.lock().await;
+        let archive = self.archive();
+        for trigger in archive.pending_watch_triggers(chat_id).await? {
+            let id = trigger.watch.id;
+            if !archive.watch_is_active(id).await? {
+                continue;
+            }
+            let max_seq = trigger.max_seq;
+            let ids: Vec<_> = trigger
+                .messages
+                .iter()
+                .map(|m| m.message_id.clone())
+                .collect();
+            handler.handle_watch_trigger(trigger, self).await?;
+            archive
+                .complete_watch_trigger(id, chat_id, max_seq, &ids)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn poll_tick(
         &self,
         full: bool,
         identity: &Identity,
     ) -> Result<(Vec<String>, Option<PollError>), PollError> {
         let discovered = self.0.cli.list_chats().await?;
+        let watches = self.archive().active_watches().await?;
+        let watched = self.archive().watched_chats().await?;
         let mut chats = Vec::new();
         let mut selected = HashSet::new();
         for (index, chat) in discovered.into_iter().enumerate() {
             if full
                 || index < self.config().fast_poll_chats
+                || watches.iter().any(|w| watches_chat(w, &chat))
+                || watched.iter().any(|c| c.chat_id == chat.chat_id)
                 || self.archive().watermark(&chat.chat_id).await?.is_none()
             {
                 selected.insert(chat.chat_id.clone());
                 chats.push(chat);
             }
         }
-        for chat in self.archive().retry_chats().await? {
+        for chat in watched
+            .into_iter()
+            .chain(self.archive().retry_chats().await?)
+        {
             if !self.config().ignore_chat_ids.contains(&chat.chat_id)
                 && selected.insert(chat.chat_id.clone())
             {
@@ -704,6 +752,12 @@ impl LarkClient {
         Ok(doc)
     }
 
+    /// Check automatic reply settings, including same-chat replies to archived owner messages.
+    pub async fn allows_auto_reply(&self, message: &Message) -> Result<bool, PollError> {
+        Ok(self.config().allows_chat_and_sender(message)
+            && (message.is_actionable() || self.archive().replies_to_owner(message).await?))
+    }
+
     /// Refresh the chat and determine whether a reply may still be sent.
     pub async fn pre_send_check(
         &self,
@@ -731,7 +785,7 @@ impl LarkClient {
         let archive = self.archive();
         if !message.is_peer()
             || message.create_ts <= 0
-            || (mode == SendMode::Auto && !self.config().allows_auto_reply(message))
+            || (mode == SendMode::Auto && !self.allows_auto_reply(message).await?)
         {
             return Ok(PreSendDecision::PolicyBlocked);
         }
@@ -907,6 +961,28 @@ impl LarkClient {
             .or_default()
             .clone()
     }
+}
+
+fn watches_chat(watch: &Watch, chat: &Chat) -> bool {
+    if !watch.chat_id.is_empty() && watch.chat_id != chat.chat_id {
+        return false;
+    }
+    if !watch.chat_name.is_empty()
+        && !chat
+            .name
+            .to_lowercase()
+            .contains(&watch.chat_name.to_lowercase())
+    {
+        return false;
+    }
+    !watch.chat_id.is_empty()
+        || !watch.chat_name.is_empty()
+        || (chat.mode == "p2p"
+            && !watch.sender_name.is_empty()
+            && chat
+                .name
+                .to_lowercase()
+                .contains(&watch.sender_name.to_lowercase()))
 }
 
 fn manual_assessment() -> Assessment {

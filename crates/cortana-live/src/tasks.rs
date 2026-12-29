@@ -232,6 +232,41 @@ impl Tasks {
             .is_some_and(|task| task.active)
     }
 
+    /// Persist background work under the shared task file lock and wake the scheduler.
+    pub(super) async fn enqueue_now(
+        &self,
+        origin: String,
+        thread: String,
+        prompt: String,
+    ) -> Result<u64, BoxError> {
+        if [&origin, &thread, &prompt]
+            .iter()
+            .any(|value| value.trim().is_empty())
+        {
+            return Err("origin, thread and prompt must be nonempty".into());
+        }
+        self.edit(move |path, file| {
+            let id = file.next_id;
+            let created = now();
+            file.insert(
+                path,
+                Task {
+                    id,
+                    origin,
+                    thread: Some(thread),
+                    prompt,
+                    created,
+                    start: Start::Now,
+                    next: created,
+                    every_minutes: None,
+                    retry: None,
+                },
+            )?;
+            Ok(id)
+        })
+        .await
+    }
+
     async fn edit<T: Send + 'static>(
         &self,
         edit: impl FnOnce(&Path, &mut TaskFile) -> Result<T, BoxError> + Send + 'static,
@@ -296,6 +331,13 @@ impl TaskFile {
             let _ = fs::remove_file(temp);
         }
         result
+    }
+
+    fn insert(&mut self, path: &Path, task: Task) -> Result<(), BoxError> {
+        self.next_id = task.id.checked_add(1).ok_or("Task ids exhausted")?;
+        self.tasks.push(task);
+        self.write(path)?;
+        Ok(())
     }
 
     fn remove(&mut self, id: u64) -> bool {
@@ -664,10 +706,8 @@ pub(super) fn tools(live: &Live) -> Vec<Arc<dyn Tool>> {
                         .tasks
                         .edit(move |path, file| {
                             let task = request.build(file.next_id, &ctx.run, now(), offset)?;
-                            file.next_id = task.id.checked_add(1).ok_or("Task ids exhausted")?;
                             let result = json!({"id":task.id, "next_run":offset.local(task.next)});
-                            file.tasks.push(task);
-                            file.write(path)?;
+                            file.insert(path, task)?;
                             Ok(result.to_string())
                         })
                         .await

@@ -174,6 +174,9 @@ async fn seed(client: &LarkClient, chat: &Chat, id: &str) -> ActionableMessage {
     ActionableMessage {
         message: messages.remove(0),
         context: Vec::new(),
+        reply_to: None,
+        after: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 
@@ -1121,6 +1124,9 @@ async fn pre_send_rechecks_peer_and_allows_owner_followup_for_automatic_and_manu
     let next = ActionableMessage {
         message: new,
         context: Vec::new(),
+        reply_to: None,
+        after: Vec::new(),
+        attachments: Vec::new(),
     };
     // A new client forces a fresh lookup, just as a settings change does.
     let client = LarkClient::open(fake.config()).await.unwrap();
@@ -1176,6 +1182,9 @@ async fn pre_send_rechecks_peer_and_allows_owner_followup_for_automatic_and_manu
         .map(|message| ActionableMessage {
             message,
             context: Vec::new(),
+            reply_to: None,
+            after: Vec::new(),
+            attachments: Vec::new(),
         })
         .unwrap();
     fake.output(
@@ -2093,6 +2102,9 @@ async fn pre_send_ignores_unrelated_group_chat_but_blocks_another_explicit_menti
     let item = ActionableMessage {
         message: saved.remove(0),
         context: Vec::new(),
+        reply_to: None,
+        after: Vec::new(),
+        attachments: Vec::new(),
     };
     assert_eq!(
         client.pre_send_check(&item, true).await.unwrap(),
@@ -2217,3 +2229,5 @@ async fn archive_and_attachments_exclude_inherited_public_access() {
         );
     }
 }
+
+mod watches;

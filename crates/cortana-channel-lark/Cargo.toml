@@ -8,7 +8,7 @@ description = "Agent-agnostic Lark user transport and local message archive"
 [dependencies]
 async-trait.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

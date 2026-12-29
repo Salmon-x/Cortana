@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use cortana_channel_lark::{
-    Action, ActionStatus, ActionableMessage, LarkArchive, Message, PreSendDecision, ReplyOutcome,
-    Search,
+    Action, ActionStatus, ActionableMessage, LarkArchive, Message, NewWatch, PreSendDecision,
+    ReplyOutcome, Search,
 };
 use cortana_channel_telegram::escape_html;
 use cortana_core::{BoxError, RunContext, Tool, ToolContext, ToolSource, tool};
@@ -50,10 +53,13 @@ impl ToolSource for LarkToolSource {
         tools.push(access.pending());
         if let Some(active) = self.service.current() {
             tools.push(access.mark_done());
+            tools.push(access.watches());
+            tools.push(access.unwatch());
             if active.setup.enabled {
                 if active.setup.config.fetch_docs {
                     tools.push(access.fetch_doc());
                 }
+                tools.push(access.watch());
                 tools.push(access.reply());
             }
         }
@@ -282,6 +288,134 @@ impl Access {
         )
     }
 
+    async fn watch_archive(
+        &self,
+        run: &RunContext,
+        create: bool,
+    ) -> Result<(LarkArchive, String), BoxError> {
+        let Self::Owner { service, owners } = self else {
+            return Err("仅主人可以管理飞书监听。".into());
+        };
+        let origin = match owners {
+            Some(owners) if owners.is_run_authorized(run).await => owners.resolve_origin(run).await,
+            Some(_) => return Err("当前会话无权管理飞书监听。".into()),
+            None => origin(run).to_owned(),
+        };
+        if !private_origin(&origin) {
+            return Err("飞书监听仅可在主人的私密会话中管理。".into());
+        }
+        let active = if create {
+            service.enabled()?
+        } else {
+            service.current().ok_or("飞书配置已移除。")?
+        };
+        Ok((active.client().await?.archive().clone(), origin))
+    }
+
+    fn watch(&self) -> Arc<dyn Tool> {
+        let access = self.clone();
+        tool(
+            "lark_watch",
+            "Follow incoming Lark messages automatically on arrival. Give self-contained owner instructions and at least one filter. All filters must match. IDs are exact, names and keyword are case-insensitive substrings. Continuous unless once or expired. Never schedule task_create polling.",
+            json!({"type":"object","additionalProperties":false,"required":["instruction"],"properties":{
+                "instruction":{"type":"string","minLength":1},
+                "chat_id":{"type":"string"},"chat_name":{"type":"string"},
+                "sender_id":{"type":"string"},"sender_name":{"type":"string"},
+                "keyword":{"type":"string"},"once":{"type":"boolean","default":false},
+                "expires_in_hours":{"type":"integer","minimum":1,"maximum":720}
+            }}),
+            move |ctx, args| {
+                let access = access.clone();
+                async move {
+                    let args: WatchArgs = serde_json::from_value(args)?;
+                    let expires_at = match args.expires_in_hours {
+                        Some(hours @ 1..=720) => Some(
+                            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64
+                                + hours * 3600,
+                        ),
+                        Some(_) => return Err("expires_in_hours 必须在 1 到 720 之间。".into()),
+                        None => None,
+                    };
+                    let (archive, origin) = access.watch_archive(&ctx.run, true).await?;
+                    let (watch, chats) = archive
+                        .create_watch(NewWatch {
+                            instruction: args.instruction,
+                            chat_id: args.chat_id,
+                            chat_name: args.chat_name,
+                            sender_id: args.sender_id,
+                            sender_name: args.sender_name,
+                            keyword: args.keyword,
+                            once: args.once,
+                            expires_at,
+                            origin,
+                            thread: cortana_live::thread(&ctx.run).into(),
+                        })
+                        .await?;
+                    let filters = json!({
+                        "chat_id": watch.chat_id, "chat_name": watch.chat_name, "sender_id": watch.sender_id,
+                        "sender_name": watch.sender_name, "keyword": watch.keyword, "once": watch.once, "expires_at":watch.expires_at,
+                    });
+                    let known = external_block("untrusted_lark_message", &chats);
+                    Ok(format!(
+                        "已创建飞书监听 #{}。飞书轮询收到符合条件的新消息后自动触发跟进，结果送回本话题。\n条件 {filters}\n已知匹配会话\n{known}",
+                        watch.id
+                    ))
+                }
+            },
+        )
+    }
+
+    fn watches(&self) -> Arc<dyn Tool> {
+        let access = self.clone();
+        tool(
+            "lark_watches",
+            "List the owner's Lark message watches, newest first. Defaults to active watches.",
+            json!({"type":"object","additionalProperties":false,"properties":{
+                "include_inactive":{"type":"boolean","default":false},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"default":20}
+            }}),
+            move |ctx, args| {
+                let access = access.clone();
+                async move {
+                    let args: WatchesArgs = serde_json::from_value(args)?;
+                    let limit = args.limit.unwrap_or(20);
+                    if !(1..=50).contains(&limit) {
+                        return Err("limit 必须在 1 到 50 之间。".into());
+                    }
+                    let (archive, _) = access.watch_archive(&ctx.run, false).await?;
+                    let watches = archive.list_watches(args.include_inactive, limit).await?;
+                    Ok(serde_json::to_string(&watches)?)
+                }
+            },
+        )
+    }
+
+    fn unwatch(&self) -> Arc<dyn Tool> {
+        let access = self.clone();
+        tool(
+            "lark_unwatch",
+            "Stop an active Lark message watch by ID.",
+            json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{
+                "id":{"type":"integer","minimum":1}
+            }}),
+            move |ctx, args| {
+                let access = access.clone();
+                async move {
+                    let UnwatchArgs { id } = serde_json::from_value(args)?;
+                    if id < 1 {
+                        return Err("请指定正整数监听 ID。".into());
+                    }
+                    let (archive, _) = access.watch_archive(&ctx.run, false).await?;
+                    Ok(if archive.cancel_watch(id).await? {
+                        format!("已取消飞书监听 #{id}。")
+                    } else {
+                        format!("飞书监听 #{id} 不存在或已停止。")
+                    })
+                }
+            },
+        )
+    }
+
     fn fetch_doc(&self) -> Arc<dyn Tool> {
         let access = self.clone();
         tool(
@@ -469,6 +603,9 @@ impl Access {
         let item = ActionableMessage {
             message: view.message,
             context: Vec::new(),
+            reply_to: None,
+            after: Vec::new(),
+            attachments: Vec::new(),
         };
         // Finish recording the approved send even if the configuration reloads mid-call.
         let outcome = if was_done {
@@ -592,6 +729,39 @@ struct PendingArgs {
 struct DoneArgs {
     message_id: String,
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchArgs {
+    instruction: String,
+    #[serde(default)]
+    chat_id: String,
+    #[serde(default)]
+    chat_name: String,
+    #[serde(default)]
+    sender_id: String,
+    #[serde(default)]
+    sender_name: String,
+    #[serde(default)]
+    keyword: String,
+    #[serde(default)]
+    once: bool,
+    expires_in_hours: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchesArgs {
+    #[serde(default)]
+    include_inactive: bool,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnwatchArgs {
+    id: i64,
 }
 
 #[derive(Deserialize)]

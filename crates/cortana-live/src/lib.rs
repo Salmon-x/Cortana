@@ -122,6 +122,19 @@ impl Live {
         tasks::tools(self)
     }
 
+    /// Enqueue an immediate one-shot background run to deliver back to origin and thread.
+    pub async fn enqueue_now(
+        &self,
+        origin: impl Into<String>,
+        thread: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Result<u64, BoxError> {
+        self.0
+            .tasks
+            .enqueue_now(origin.into(), thread.into(), prompt.into())
+            .await
+    }
+
     /// Return the current date and time in the owner's configured time zone.
     pub fn current_time(&self) -> String {
         self.0.clock.current_time()

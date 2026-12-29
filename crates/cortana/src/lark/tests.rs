@@ -83,6 +83,10 @@ fn draft() -> Value {
 }
 
 fn build_app(temp: &Temp, model: Arc<Script>) -> Arc<App> {
+    build_with_judge(temp, model.clone(), model)
+}
+
+fn build_with_judge(temp: &Temp, model: Arc<dyn Model>, judge: Arc<dyn Model>) -> Arc<App> {
     let skills = Skills::open(
         SkillsConfig {
             dir: temp.0.join("skills"),
@@ -96,7 +100,7 @@ fn build_app(temp: &Temp, model: Arc<Script>) -> Arc<App> {
     Arc::new(
         App::new(
             model.clone(),
-            model.clone(),
+            judge,
             Arc::new(store),
             Memory::open(temp.0.join("memory")).unwrap(),
             AppSettings {
@@ -163,6 +167,9 @@ async fn seed(
     ActionableMessage {
         message: inserted.remove(0),
         context: Vec::new(),
+        reply_to: None,
+        after: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 
@@ -377,6 +384,18 @@ async fn draft_gates_evidence_category_decision_text_and_confidence_before_sendi
         "亲自回复",
         "不太确定",
         "我也不确定",
+        "He is NOT ONLINE",
+        "Currently offline",
+        "Pass this along",
+        "I will pass it along",
+        "Let them know",
+        "Get back to you",
+        "When they're back",
+        "Once they’re back",
+        "Not Sure",
+        "I'M UNCERTAIN",
+        "ok\u{200b}hidden",
+        "version\u{202e}2",
     ] {
         let mut result = draft();
         result["reply_text"] = json!(text);
@@ -668,7 +687,10 @@ async fn historical_archive_tools_stay_available_without_lark_config_and_groups_
             "lark_show",
             "lark_pending",
             "lark_mark_done",
+            "lark_watches",
+            "lark_unwatch",
             "lark_fetch_doc",
+            "lark_watch",
             "lark_reply"
         ]
     );
@@ -1453,3 +1475,5 @@ async fn lark_reply_bypass_covers_foreground_and_background_and_preserves_bounda
 
     assert_eq!(fixture.calls("reply"), 2);
 }
+
+mod followup;

@@ -175,10 +175,14 @@ impl LarkConfig {
         Ok(())
     }
 
-    /// Check the automatic policy for a particular chat and sender.
+    /// Check automatic policy for direct chats and explicit mentions.
+    /// Use [`LarkClient::allows_auto_reply`] to also check archived reply parents.
     pub fn allows_auto_reply(&self, message: &Message) -> bool {
+        message.is_actionable() && self.allows_chat_and_sender(message)
+    }
+
+    fn allows_chat_and_sender(&self, message: &Message) -> bool {
         self.auto_reply
-            && message.is_actionable()
             && !self.ignore_chat_ids.contains(&message.chat_id)
             && !self.never_auto_reply_chats.contains(&message.chat_id)
             && (message.chat_name.is_empty()
@@ -211,7 +215,7 @@ pub struct Identity {
 }
 
 /// A chat discovered through the local CLI.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Chat {
     /// Chat identifier.
     pub chat_id: String,
@@ -297,6 +301,115 @@ pub struct ActionableMessage {
     pub message: Message,
     /// Chronologically ordered preceding messages.
     pub context: Vec<Message>,
+    /// Same-chat reply parent when absent from the preceding context.
+    pub reply_to: Option<Message>,
+    /// Up to six subsequent messages in chronological order.
+    pub after: Vec<Message>,
+    /// Archived attachments of the target message.
+    pub attachments: Vec<Attachment>,
+}
+
+/// Lifecycle state of a persistent message watch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchStatus {
+    /// Waiting for matching peer messages.
+    Active,
+    /// A one-shot watch has delivered its first batch.
+    Done,
+    /// Stopped by the owner.
+    Cancelled,
+    /// The configured deadline passed.
+    Expired,
+}
+
+/// A follow-up request. All nonblank filters must match, and at least one is required.
+#[derive(Clone, Debug, Default)]
+pub struct NewWatch {
+    /// Exact chat ID, or empty for any chat.
+    pub chat_id: String,
+    /// Case-insensitive chat name substring.
+    pub chat_name: String,
+    /// Exact sender ID, or empty for any peer.
+    pub sender_id: String,
+    /// Case-insensitive peer name substring, including known direct chat names.
+    pub sender_name: String,
+    /// Case-insensitive message content substring.
+    pub keyword: String,
+    /// Self-contained owner instructions for each follow-up.
+    pub instruction: String,
+    /// Owner conversation to which results should be delivered.
+    pub origin: String,
+    /// Owner topic to which results should be delivered.
+    pub thread: String,
+    /// Stop after the first successful batch across all chats.
+    pub once: bool,
+    /// Optional expiration time in Unix seconds.
+    pub expires_at: Option<i64>,
+}
+
+/// A stored follow-up request and its delivery history.
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+pub struct Watch {
+    /// Stable archive-local watch ID.
+    pub id: i64,
+    /// Exact chat ID, or empty for any chat.
+    pub chat_id: String,
+    /// Case-insensitive chat name substring.
+    pub chat_name: String,
+    /// Exact sender ID, or empty for any peer.
+    pub sender_id: String,
+    /// Case-insensitive peer name substring, including known direct chat names.
+    pub sender_name: String,
+    /// Case-insensitive message content substring.
+    pub keyword: String,
+    /// Self-contained owner instructions for each follow-up.
+    pub instruction: String,
+    /// Owner conversation to which results should be delivered.
+    pub origin: String,
+    /// Owner topic to which results should be delivered.
+    pub thread: String,
+    /// Stop after the first successful batch across all chats.
+    pub once: bool,
+    /// Optional expiration time in Unix seconds.
+    pub expires_at: Option<i64>,
+    /// Highest message sequence at creation, excluded from this watch.
+    pub created_after_seq: i64,
+    /// Current watch state.
+    pub status: WatchStatus,
+    /// Number of successfully enqueued batches.
+    pub trigger_count: i64,
+    /// Last message of the latest successful batch.
+    pub last_message_id: Option<String>,
+    /// Latest successful enqueue time in Unix seconds.
+    pub last_triggered_at: Option<i64>,
+    /// Creation time in Unix seconds.
+    pub created_at: i64,
+    /// Last update time in Unix seconds.
+    pub updated_at: i64,
+}
+
+/// Newly matched messages for one watch in one chat.
+#[derive(Clone, Debug)]
+pub struct WatchTrigger {
+    /// Active watch and its owner instructions.
+    pub watch: Watch,
+    /// Matched chat ID.
+    pub chat_id: String,
+    /// Matched chat display name.
+    pub chat_name: String,
+    /// Matched chat mode.
+    pub chat_mode: String,
+    /// All new matching peer messages in chronological order.
+    pub messages: Vec<Message>,
+    /// Up to twelve messages preceding the earliest match.
+    pub context: Vec<Message>,
+    /// A same-chat parent absent from the context and matches.
+    pub reply_to: Option<Message>,
+    /// Archived attachments of matched messages.
+    pub attachments: Vec<Attachment>,
+    /// Highest matched insertion sequence, independent of message timestamps.
+    pub max_seq: i64,
 }
 
 /// Processing status for an actionable message.
@@ -309,7 +422,7 @@ pub enum ActionStatus {
     Replied,
     /// Reviewed and left for the owner.
     Silent,
-    /// A send or its required refresh failed.
+    /// Assessment, refresh, or sending failed.
     Failed,
     /// Resolved by the owner or superseded.
     Done,
@@ -344,7 +457,7 @@ pub struct Action {
     pub sent_message_id: Option<String>,
     /// Number of failures, capped by the caller's retry policy.
     pub retry_count: usize,
-    /// Most recent send or refresh error.
+    /// Most recent assessment, send, or refresh error.
     pub last_error: Option<String>,
     /// Time of the last action update in Unix seconds.
     pub updated_at: i64,

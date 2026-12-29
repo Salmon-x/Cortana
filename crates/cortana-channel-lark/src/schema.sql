@@ -75,3 +75,37 @@ CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY NOT NULL,
     value TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS messages_chat_seq ON messages(chat_id, id);
+CREATE INDEX IF NOT EXISTS messages_peer ON messages(chat_id, sender_id, sender_name)
+    WHERE is_me=0 AND is_bot=0 AND sender_id<>'' AND sender_type IN ('','user');
+
+CREATE TABLE IF NOT EXISTS watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    chat_name TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    keyword TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    once INTEGER NOT NULL,
+    created_after_seq INTEGER NOT NULL,
+    expires_at INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('active','done','cancelled','expired')),
+    trigger_count INTEGER NOT NULL DEFAULT 0,
+    last_message_id TEXT,
+    last_triggered_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS watches_status ON watches(status);
+
+CREATE TABLE IF NOT EXISTS watch_cursors (
+    watch_id INTEGER NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+    chat_id TEXT NOT NULL,
+    last_seq INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (watch_id, chat_id)
+);

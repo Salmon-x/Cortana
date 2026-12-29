@@ -75,6 +75,8 @@ pub(super) struct App {
     pub(super) agent: Arc<Agent>,
     pub(super) code_agents: Arc<CodeAgentDispatcher>,
     pub(super) model: Arc<dyn Model>,
+    /// Fast non-reasoning model shared by lightweight assessments.
+    pub(super) judge: Arc<dyn Model>,
     pub(super) lark: LarkService,
     pub(super) live: Live,
     pub(super) topics: Topics,
@@ -230,11 +232,9 @@ impl App {
                 compact_timeout: settings.compact_timeout,
             }),
         )?;
-        let title_model = judge.clone();
-        let learn_judge = judge.clone();
         let mut topic_config = TopicsConfig::new(
-            judge,
-            title_model,
+            judge.clone(),
+            judge.clone(),
             settings.compact_model.clone(),
             settings.context_tokens,
         );
@@ -297,7 +297,7 @@ impl App {
             .map(|(owners, _)| owners.clone());
         builder = builder.tool_source(Arc::new(LearnToolSource {
             model: model.clone(),
-            judge: learn_judge,
+            judge: judge.clone(),
             memory: memory.clone(),
             store: store.clone(),
             lark: lark.clone(),
@@ -372,6 +372,7 @@ impl App {
             agent: Arc::new(builder.build()),
             code_agents,
             model,
+            judge,
             lark,
             live,
             topics,

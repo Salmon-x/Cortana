@@ -40,6 +40,50 @@ async fn assert_delivery(tape: &Tape, reply: Value) -> Vec<TapeEntry> {
 }
 
 #[tokio::test]
+async fn enqueue_now_persists_and_delivers_one_shot_to_the_saved_topic() {
+    let queue = Queue::new();
+    let producer = queue.live();
+    let live = queue.live();
+    let topic = "chat~t2";
+    for (origin, thread, prompt) in [
+        (" ", topic, "follow"),
+        (ORIGIN, "", "follow"),
+        (ORIGIN, topic, "\t"),
+    ] {
+        assert!(producer.enqueue_now(origin, thread, prompt).await.is_err());
+    }
+    let id = producer
+        .enqueue_now(ORIGIN, topic, "follow up")
+        .await
+        .unwrap();
+    assert_eq!(id, 1);
+    let file = queue.document();
+    let task = &file["tasks"][0];
+    assert_eq!(task["start"], "now");
+    assert!(task["every_minutes"].is_null());
+    assert_eq!(task["created"], task["next"]);
+    assert_eq!(task["origin"], ORIGIN);
+    assert_eq!(task["thread"], topic);
+    let agent = agent(
+        &live,
+        Arc::default(),
+        Script(|request: LlmRequest| async move {
+            assert_eq!(task_prompt(&request), "follow up");
+            say("followed")
+        }),
+    );
+    let (_runner, mut replies) = Runner::start(&live, &agent);
+    assert_eq!(reply(&mut replies).await, "[Task #1] followed");
+    wait_for_count(&queue, 0).await;
+    assert!(agent.tape(ORIGIN).entries().await.unwrap().is_empty());
+    assert_eq!(
+        agent.tape(topic).entries().await.unwrap()[0].meta["task_id"],
+        id
+    );
+    assert!(replies.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn task_create_rejects_invalid_arguments() {
     let queue = Queue::new();
     let live = queue.live();

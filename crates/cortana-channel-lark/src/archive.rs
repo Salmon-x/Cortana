@@ -15,6 +15,8 @@ use crate::{
     resources::{Resource, private_data_dir, private_mode},
 };
 
+mod watches;
+
 const MESSAGE_CURSOR: &str = "dreamed_through_message_id";
 const DOC_CURSOR: &str = "dreamed_through_doc_fetch";
 const DOC_SEQUENCE: &str = "doc_fetch_sequence";
@@ -117,6 +119,7 @@ impl LarkArchive {
                     .map_err(archive_error)?;
             }
             let connection = Connection::open(path).map_err(archive_error)?;
+            watches::register(&connection).map_err(archive_error)?;
             connection
                 .busy_timeout(BUSY_TIMEOUT)
                 .map_err(archive_error)?;
@@ -240,17 +243,26 @@ impl LarkArchive {
                     "INSERT INTO messages_fts(rowid, content, sender_name, chat_name) VALUES (?,?,?,?)",
                     params![item.id, item.content, item.sender_name, item.chat_name],
                 )?;
-                if item.is_actionable() {
+                inserted.push(item);
+            }
+            // Equal timestamps can put the reply before its parent in a CLI page.
+            for item in &inserted {
+                if item.is_actionable() || replies_to_owner(&tx, item)? {
                     tx.execute(
                         "INSERT INTO actions(message_id, chat_id, status, updated_at) VALUES (?,?,'pending',?)",
                         params![item.message_id, item.chat_id, inserted_at],
                     )?;
                 }
-                inserted.push(item);
             }
             tx.commit()?;
             Ok(inserted)
         }).await
+    }
+
+    /// Check a direct reply against the same archived parent used during ingestion.
+    pub(crate) async fn replies_to_owner(&self, item: &Message) -> Result<bool> {
+        let item = item.clone();
+        self.run(move |conn| replies_to_owner(conn, &item)).await
     }
 
     pub(crate) async fn watermark(&self, chat_id: &str) -> Result<Option<i64>> {
@@ -288,7 +300,7 @@ impl LarkArchive {
         .await
     }
 
-    /// Whether the chat has work awaiting its first attempt, optionally excluding one message.
+    /// Whether a new action or watch batch needs work, excluding the current action.
     pub(crate) async fn has_pending(
         &self,
         chat_id: &str,
@@ -297,11 +309,12 @@ impl LarkArchive {
         let chat_id = chat_id.to_owned();
         let exclude = exclude_message_id.map(str::to_owned);
         self.run(move |conn| {
-            conn.query_row(
+            let pending: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM actions WHERE chat_id=?1 AND status='pending' AND (?2 IS NULL OR message_id<>?2))",
                 params![chat_id, exclude],
                 |row| row.get(0),
-            )
+            )?;
+            Ok(pending || watches::has_matches(conn, &chat_id)?)
         })
         .await
     }
@@ -320,6 +333,11 @@ impl LarkArchive {
                 [&chat_id], message,
             ).optional()?;
             let Some(target) = target else { return Ok(None) };
+            // A poll or pre-send refresh may have inserted another match during enqueue.
+            // Leave the whole burst intact until the worker has drained it.
+            if watches::has_matches(&tx, &chat_id)? {
+                return Ok(None);
+            }
             tx.execute(
                 &format!("UPDATE actions AS a SET status='done', reason='grouped', updated_at=?1
                          WHERE chat_id=?2 AND message_id<>?3 AND (a.status='pending' OR ({RETRYABLE}))"),
@@ -327,8 +345,11 @@ impl LarkArchive {
             )?;
             let mut context = context_side(&tx, &target, true, 12)?;
             context.reverse();
+            let reply_to = missing_parent(&tx, std::slice::from_ref(&target), &context)?;
+            let after = context_side(&tx, &target, false, 6)?;
+            let attachments = attachments(&tx, &target.message_id)?;
             tx.commit()?;
-            Ok(Some(ActionableMessage { message: target, context }))
+            Ok(Some(ActionableMessage { message: target, context, reply_to, after, attachments }))
         }).await
     }
 
@@ -458,22 +479,7 @@ impl LarkArchive {
                     action,
                 )
                 .optional()?;
-            let attachments = rows(
-                &tx,
-                "SELECT message_id, kind, resource_key, name, local_path, bytes FROM attachments
-                 WHERE message_id=? AND local_path IS NOT NULL ORDER BY kind, resource_key",
-                [&message_id],
-                |row| {
-                    Ok(Attachment {
-                        message_id: row.get(0)?,
-                        kind: row.get(1)?,
-                        key: row.get(2)?,
-                        name: row.get(3)?,
-                        path: PathBuf::from(row.get::<_, String>(4)?),
-                        bytes: row.get::<_, i64>(5)?.max(0) as u64,
-                    })
-                },
-            )?;
+            let attachments = attachments(&tx, &message_id)?;
             let documents = document_links(&target.content);
             Ok(Some(MessageContext {
                 message: target,
@@ -528,6 +534,29 @@ impl LarkArchive {
             )?;
             Ok(())
         }).await
+    }
+
+    /// Record an automatic assessment failure under the same retry budget as sending.
+    pub async fn record_assessment_failure(
+        &self,
+        message_id: &str,
+        reason: &str,
+        error: &str,
+        retryable: bool,
+    ) -> Result<()> {
+        let assessment = Assessment {
+            reason: reason.into(),
+            ..Assessment::default()
+        };
+        self.record_failure(
+            message_id,
+            assessment,
+            String::new(),
+            error.into(),
+            true,
+            retryable,
+        )
+        .await
     }
 
     pub(crate) async fn record_failure(
@@ -755,6 +784,69 @@ fn advance(conn: &Connection, key: &str, through: i64) -> rusqlite::Result<()> {
         params![key, through.max(0)],
     )?;
     Ok(())
+}
+
+fn replies_to_owner(conn: &Connection, item: &Message) -> rusqlite::Result<bool> {
+    if !item.is_peer()
+        || item.create_ts == 0
+        || item.reply_to_id.as_deref().is_none_or(str::is_empty)
+    {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=? AND message_id=? AND is_me=1)",
+        params![item.chat_id, item.reply_to_id],
+        |row| row.get(0),
+    )
+}
+
+fn missing_parent(
+    conn: &Connection,
+    targets: &[Message],
+    context: &[Message],
+) -> rusqlite::Result<Option<Message>> {
+    for item in targets {
+        let Some(parent) = item.reply_to_id.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if context
+            .iter()
+            .chain(targets)
+            .any(|m| m.message_id == parent)
+        {
+            continue;
+        }
+        if let Some(parent) = conn
+            .query_row(
+                "SELECT * FROM messages WHERE chat_id=? AND message_id=?",
+                params![item.chat_id, parent],
+                message,
+            )
+            .optional()?
+        {
+            return Ok(Some(parent));
+        }
+    }
+    Ok(None)
+}
+
+fn attachments(conn: &Connection, message_id: &str) -> rusqlite::Result<Vec<Attachment>> {
+    rows(
+        conn,
+        "SELECT message_id, kind, resource_key, name, local_path, bytes FROM attachments
+                 WHERE message_id=? AND local_path IS NOT NULL ORDER BY kind, resource_key",
+        [message_id],
+        |row| {
+            Ok(Attachment {
+                message_id: row.get(0)?,
+                kind: row.get(1)?,
+                key: row.get(2)?,
+                name: row.get(3)?,
+                path: PathBuf::from(row.get::<_, String>(4)?),
+                bytes: row.get::<_, i64>(5)?.max(0) as u64,
+            })
+        },
+    )
 }
 
 fn context_side(

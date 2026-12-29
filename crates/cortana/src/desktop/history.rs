@@ -252,8 +252,25 @@ pub(crate) fn summarize_turn_tool(name: &str, args: &Value) -> Option<String> {
         } else {
             "后台任务".to_owned()
         }),
-        "task_cancel" => number("id").map(|id| format!("#{id}")),
+        "task_cancel" | "lark_unwatch" => number("id").map(|id| format!("#{id}")),
         "reply" => first(&["text"]),
+        "lark_watch" => {
+            let filters = [
+                text("chat_name").or_else(|| text("chat_id")),
+                text("sender_name").or_else(|| text("sender_id")),
+                text("keyword"),
+            ];
+            let target = filters
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            (!target.is_empty()).then_some(target)
+        }
+        "lark_watches" => Some(match number("limit") {
+            Some(limit) => format!("飞书监听 · 最多 {limit} 条"),
+            None => "飞书监听".to_owned(),
+        }),
         "lark_pending" => Some(match number("limit") {
             Some(limit) => format!("待处理消息 · 最多 {limit} 条"),
             None => "待处理消息".to_owned(),
@@ -1816,6 +1833,19 @@ mod tests {
                 json!({"limit":5}),
                 Some("待处理消息 · 最多 5 条"),
             ),
+            (
+                "lark_watch",
+                json!({"chat_name":"工程群","sender_name":"小李","keyword":"发布"}),
+                Some("工程群 · 小李 · 发布"),
+            ),
+            ("lark_watch", json!({"sender_id":"ou_1"}), Some("ou_1")),
+            ("lark_watches", json!({}), Some("飞书监听")),
+            (
+                "lark_watches",
+                json!({"limit":10}),
+                Some("飞书监听 · 最多 10 条"),
+            ),
+            ("lark_unwatch", json!({"id":42}), Some("#42")),
             ("lark_show", json!({"message_id":"om_123"}), Some("om_123")),
             (
                 "lark_mark_done",
