@@ -405,6 +405,29 @@ impl<'a> ClaudeRequest<'a> {
             && self.allow_unchanged() == ClaudeDecision::Allow
     }
 
+    /// Whether an active binding owner refusal in the conversation or tape overlaps this action.
+    pub(crate) async fn active_owner_denial(
+        &self,
+        owners: &Owners,
+        ctx: &ToolContext,
+    ) -> Option<&'static str> {
+        let origin = context::origin(owners, &ctx.run).unwrap_or_else(|| ctx.run.tape.clone());
+        let Some(context) = self
+            .policy
+            .context(ctx, &origin, Some(&owners.claude_denials))
+            .await
+        else {
+            // An unreadable refusal record on tape must never turn into a bypass grant.
+            return (!cortana_live::is_task(&ctx.run) || cortana_live::task_id(&ctx.run).is_some())
+                .then_some(DENIED);
+        };
+        context
+            .denials
+            .iter()
+            .any(|denial| denial.binding() && denial.overlaps(self))
+            .then_some(DENIED)
+    }
+
     /// Whether targets failed validation or contain invisible characters.
     pub(crate) fn is_unverifiable(&self) -> bool {
         matches!(self.hard, Some(targets::INVALID | targets::HIDDEN))

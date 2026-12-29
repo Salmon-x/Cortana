@@ -103,6 +103,8 @@ impl Command {
 
 pub(super) struct Config {
     pub data_dir: PathBuf,
+    /// Explicit global authorization bypass switch (default `false`).
+    pub bypass: bool,
     pub openai: OpenAiConfig,
     /// Model and deadline for context compaction.
     pub compact: CompactConfig,
@@ -354,6 +356,7 @@ impl Config {
         } else {
             None
         };
+        let bypass = file.bypass;
         let files = file.files.unwrap_or_default();
         let home = lookup("HOME")
             .map(PathBuf::from)
@@ -362,6 +365,7 @@ impl Config {
             file_rules: files.rules(home.as_deref())?,
             file_mode: files.approval,
             files_enabled: files.enabled != Some(false),
+            bypass,
             paths: LocalPaths::new(
                 home.clone(),
                 config_path,
@@ -388,6 +392,7 @@ impl Config {
             .transpose()?;
         Ok(Self {
             data_dir,
+            bypass,
             openai,
             compact,
             context_tokens,
@@ -414,6 +419,8 @@ impl Config {
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     data_dir: Option<PathBuf>,
+    #[serde(default)]
+    bypass: bool,
     system_prompt: Option<String>,
     timezone: Option<String>,
     max_steps: Option<usize>,

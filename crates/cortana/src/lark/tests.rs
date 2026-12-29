@@ -1310,3 +1310,146 @@ async fn lark_reply_telegram_requires_the_live_sole_owner_and_matching_binding()
     assert_eq!(model.requests.lock().unwrap().len(), 1);
     assert_eq!(fixture.calls("reply"), 1);
 }
+
+#[tokio::test]
+async fn lark_reply_bypass_covers_foreground_and_background_and_preserves_boundaries() {
+    let temp = Temp::new();
+    let fixture = LarkFixture::new(&temp);
+    let service = reply_service(
+        &temp,
+        &fixture,
+        &["fg-msg", "bg-msg", "group-msg", "denied-msg", "stale-msg"],
+    )
+    .await;
+    // No owner channel connected: any attempt to prompt owner would fail!
+    let (owners, _app) = crate::test_support::bound_owners(&temp.0, true);
+
+    // Tool description reflects active global bypass.
+    let fg_ctx = reply_context(DESKTOP_TAPE, "fg-msg", "回复飞书").await;
+    let desc = LarkToolSource::new(service.clone(), Some(owners.clone()))
+        .tools(&fg_ctx.run)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.spec().name == "lark_reply")
+        .unwrap()
+        .spec()
+        .description;
+    assert!(desc.contains("bypass"), "{desc}");
+
+    // 1. Foreground private origin sends directly without prompting owner and writes audit event.
+    let sent = invoke_lark_tool(&service, &owners, &fg_ctx).await.unwrap();
+    assert!(sent.contains("已发送飞书回复"), "{sent}");
+    let fg_events: Vec<_> = fg_ctx
+        .run
+        .tape
+        .entries()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EntryKind::Event { name, data } if name == "lark_reply" => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fg_events.len(), 1);
+    assert_eq!(fg_events[0]["basis"], json!("bypass"));
+    assert_eq!(fg_events[0]["outcome"], json!("sent"));
+    assert_eq!(fg_events[0]["message_id"], json!("fg-msg"));
+
+    // 2. Background task from private origin also sends under bypass with audit event.
+    let mut bg_ctx = reply_context("cortana:task:77", "bg-msg", "").await;
+    bg_ctx.run.state = Arc::new(serde_json::Map::from_iter([
+        (cortana_live::ORIGIN.into(), json!(DESKTOP_TAPE)),
+        (cortana_live::TASK_ID.into(), json!(77)),
+    ]));
+    let bg_sent = invoke_lark_tool(&service, &owners, &bg_ctx).await.unwrap();
+    assert!(bg_sent.contains("已发送飞书回复"), "{bg_sent}");
+    let bg_events: Vec<_> = bg_ctx
+        .run
+        .tape
+        .entries()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EntryKind::Event { name, data } if name == "lark_reply" => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bg_events.len(), 1);
+    assert_eq!(bg_events[0]["basis"], json!("bypass"));
+    assert_eq!(bg_events[0]["message_id"], json!("bg-msg"));
+
+    // 3. Scope boundary: group chat origin is still blocked (Lark tools not exposed) even under bypass.
+    let group_ctx = reply_context("telegram:-100999", "group-msg", "回复飞书").await;
+    let group_tools = LarkToolSource::new(service.clone(), Some(owners.clone()))
+        .tools(&group_ctx.run)
+        .await
+        .unwrap();
+    assert!(group_tools.is_empty());
+
+    // 4. Active owner denial still blocks under bypass.
+    let denied_ctx = reply_context(DESKTOP_TAPE, "denied-msg", "回复飞书").await;
+    owners
+        .record_denial(
+            &denied_ctx.run,
+            crate::approvals::DenialKey::LarkReply {
+                message_id: "denied-msg".into(),
+            },
+            Some("不要回复这条"),
+        )
+        .await;
+    let denied_err = invoke_lark_tool(&service, &owners, &denied_ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        denied_err.to_string().contains("不要回复这条"),
+        "{denied_err}"
+    );
+
+    // 5. Business validation: empty text still rejected under bypass.
+    let mut empty_ctx = reply_context(DESKTOP_TAPE, "group-msg", "").await;
+    empty_ctx.call.arguments = json!({"message_id": "group-msg", "text": "   "});
+    assert!(
+        invoke_lark_tool(&service, &owners, &empty_ctx)
+            .await
+            .is_err()
+    );
+
+    // 6. Pre-send chat check still blocks when peer sent a newer message under bypass,
+    // and audit records basis = "bypass" with outcome = "blocked".
+    fixture.messages(
+        "oc_stale-msg",
+        vec![
+            lark_message("stale-msg", "ou_peer", "通知收到了吗？"),
+            lark_message("newer-msg", "ou_peer", "又有更新"),
+        ],
+    );
+    let stale_ctx = reply_context(DESKTOP_TAPE, "stale-msg", "回复飞书").await;
+    let stale_err = invoke_lark_tool(&service, &owners, &stale_ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("已取消飞书回复"),
+        "{stale_err}"
+    );
+    let stale_events: Vec<_> = stale_ctx
+        .run
+        .tape
+        .entries()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EntryKind::Event { name, data } if name == "lark_reply" => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stale_events.len(), 1);
+    assert_eq!(stale_events[0]["basis"], json!("bypass"));
+    assert_eq!(stale_events[0]["outcome"], json!("blocked"));
+    assert_eq!(stale_events[0]["message_id"], json!("stale-msg"));
+
+    assert_eq!(fixture.calls("reply"), 2);
+}

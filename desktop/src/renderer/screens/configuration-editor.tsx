@@ -131,7 +131,7 @@ function SettingsNav({ page, data, navigate, channels, modified }: {
   </nav>;
 }
 
-interface EditorProps extends Omit<ComponentProps<typeof GeneralSettings>, 'editDirectory'> {
+interface EditorProps extends Omit<ComponentProps<typeof GeneralSettings>, 'editDirectory' | 'bypass'> {
   actions: HTMLElement | null;
   entry: SettingsTarget;
   restart: () => void;
@@ -166,6 +166,7 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
   const dirty = !!edits.length;
   const modified = new Set(edits.map((edit) => {
     if ('rename_server' in edit) return 'mcp';
+    if (edit.path[0] === 'bypass') return 'general';
     if (codeAgents.some((item) => edit.path[0] === item.id)) return 'code_agent';
     return ['system_prompt', 'timezone', 'max_steps', 'sleep', 'data_dir'].includes(edit.path[0]) ? 'assistant' : edit.path[0];
   }));
@@ -319,6 +320,16 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
     setNaming(false);
     navigate({ page: 'mcp', server: name, field: 'mcp.servers.' + name + (type === 'http' ? '.url' : '.command') });
   };
+  const activeBypass = backend.status?.features.bypass === true;
+  const bypassControl = {
+    enabled: draft.bypass === true,
+    saved: original.bypass === true,
+    active: activeBypass,
+    loading: loading || !snapshot,
+    saving,
+    dirty: (draft.bypass === true) !== (original.bypass === true),
+    onChange: (checked: boolean) => change(['bypass'], original.bypass === undefined && !checked ? undefined : checked),
+  };
   const section = { data: draft, original, change, defaultPrompt: snapshot?.default_prompt ?? '' };
   return <section className="settings-pane" aria-label="应用设置">
     <HeaderActions target={actions}>
@@ -343,10 +354,13 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
         }) : void load()}>重新载入</button>}
       </div>}
       <div className="config-body" ref={body} key={sectionKey + ':' + (server ?? '')}>
-        {page === 'general' ? <GeneralSettings {...general} editDirectory={() => navigate({ page: 'assistant', field: 'data_dir' })} />
-          : page === 'permissions' ? <div className="surface config-group"><PermissionGuide key={backend.generation} /></div>
+        {page === 'general' ? <GeneralSettings {...general} bypass={bypassControl} editDirectory={() => navigate({ page: 'assistant', field: 'data_dir' })} />
+          : page === 'permissions' ? <div className="surface config-group"><PermissionGuide key={backend.generation} bypassActive={activeBypass} /></div>
           : loading ? <p className="meta" role="status">正在读取设置…</p>
           : snapshot && <fieldset className="config-sections" disabled={saving}>
+            {activeBypass && ['files', 'shell', 'code_agent', 'mcp'].includes(page) && <div className="config-notice" role="status">
+              <span className="grow">当前后端已开启全局 Bypass：可由 Cortana 决定的授权将自动批准，以下原策略已保留，关闭全局 Bypass 并重启后端后恢复。</span>
+            </div>}
             {optional && <div className="row-heading config-tool-title">
               {server ? <>
                 <button className="button quiet" onClick={() => navigate({ page: 'mcp' })}><Icon name="back" />服务器</button>

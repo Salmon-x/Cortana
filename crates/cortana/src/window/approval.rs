@@ -21,6 +21,22 @@ pub(super) async fn authorize(
     if let Some(reason) = owners.active_denial(run, &key).await {
         return Err(reason);
     }
+    if owners.bypass() {
+        let _ = run
+            .tape
+            .event(
+                "macos_ui",
+                serde_json::json!({
+                    "app": w.app_name,
+                    "pid": w.pid,
+                    "window_id": w.window_id,
+                    "action": action,
+                    "basis": crate::policy::authorization::BYPASS_BASIS,
+                }),
+            )
+            .await;
+        return Ok(());
+    }
     if owners
         .app()
         .is_some_and(|app| app.approvals.app_allowed(run, w.pid, &w.app_name))
@@ -86,4 +102,81 @@ pub(super) async fn authorize(
         return Err("Authorization revoked.".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cortana_core::{EntryKind, InMemoryTapeStore, Tape};
+    use serde_json::{Map, json};
+
+    use super::*;
+
+    fn test_window() -> Window {
+        Window {
+            window_id: 4242,
+            pid: 9001,
+            app_name: "SyntheticApp".into(),
+            title: "Synthetic Window".into(),
+            bounds: [0.0, 0.0, 800.0, 600.0],
+        }
+    }
+
+    fn test_run() -> RunContext {
+        RunContext {
+            run_id: "test-macos-ui".into(),
+            tape: Tape::new("desktop", Arc::new(InMemoryTapeStore::default())),
+            state: Arc::new(Map::new()),
+            step: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn bypass_approves_macos_ui_with_audit_event_and_honors_active_denial() {
+        let dir = crate::test_support::Temp::new();
+        let w = test_window();
+        let run = test_run();
+        let (owners, _app) = crate::test_support::bound_owners(&dir.0, true);
+
+        authorize(&owners, &run, &w, "click").await.unwrap();
+        let events: Vec<_> = run
+            .tape
+            .entries()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EntryKind::Event { name, data } if name == "macos_ui" => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![json!({
+                "app": "SyntheticApp",
+                "pid": 9001,
+                "window_id": 4242,
+                "action": "click",
+                "basis": "bypass",
+            })]
+        );
+
+        // Active owner denial still blocks under bypass.
+        owners
+            .record_denial(
+                &run,
+                DenialKey::Application(w.pid, w.app_name.clone()),
+                Some("不要动这个应用"),
+            )
+            .await;
+        let denied = authorize(&owners, &run, &w, "click").await.unwrap_err();
+        assert!(denied.contains("不要动这个应用"), "{denied}");
+
+        // With bypass disabled and no connected owner channel, authorize cannot auto-approve.
+        let off = Owners::default();
+        let run_off = test_run();
+        let err = authorize(&off, &run_off, &w, "click").await.unwrap_err();
+        assert!(err.contains("Owner unavailable"), "{err}");
+    }
 }

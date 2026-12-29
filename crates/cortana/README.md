@@ -20,6 +20,16 @@ data_dir = "."
 # Optional fixed UTC offset in ±HH:MM format. Defaults to +00:00.
 timezone = "+08:00"
 
+# Optional global authorization bypass. Defaults to false (old configs missing
+# this key load as false). When true, Cortana-decidable authorizations across
+# tools, files, Shell, Telegram send_file, MCP, Lark reply, background macOS UI,
+# subagents, Claude Code, and Codex auto-approve without prompting the owner
+# (audited with basis/approval "bypass") while preserving per-module policies,
+# explicit disables, active owner denials, scopes, business validations,
+# external OS/OAuth boundaries, and real owner questions/secrets. Takes effect
+# after restarting the backend.
+bypass = false
+
 # Optional hard limit on model calls per reply or task run. Omit or set to 0
 # for unlimited steps. Positive values must be at least 2; the last call keeps
 # the tools listed but disables tool calls so Cortana wraps up in text.

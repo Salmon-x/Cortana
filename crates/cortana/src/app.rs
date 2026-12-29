@@ -883,6 +883,7 @@ impl Logins {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Conversations {
     active: Mutex<HashMap<String, Arc<dyn Conversation>>>,
     logins: Arc<Logins>,

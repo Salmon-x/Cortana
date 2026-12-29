@@ -28,6 +28,7 @@ export interface Status {
   tape: string;
   features: {
     reply_to?: boolean;
+    bypass: boolean;
     claude_code: boolean;
     codex: boolean;
     code_agent?: CodeAgentStatus;
@@ -651,6 +652,7 @@ export function readStatus(value: unknown): Status {
     tape: asText(data.tape) ?? '',
     features: {
       ...(features?.reply_to === true ? { reply_to: true } : {}),
+      bypass: features?.bypass === true,
       claude_code: features?.claude_code === true,
       codex: features?.codex === true,
       ...(codeAgent && { code_agent: codeAgent }),

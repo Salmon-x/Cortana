@@ -47,13 +47,22 @@ impl Approver for FileAuthorizer {
                 return Authorization::allow("private_scratch");
             }
         }
+        let denial_key = authorization::file_key(request);
+        if owners.bypass() {
+            if let Some(reason) = owners.active_denial(run, &denial_key).await {
+                return Authorization::Deny(Some(reason));
+            }
+            return Authorization::Allow {
+                basis: authorization::BYPASS_BASIS,
+                snapshot: None,
+            };
+        }
         if self.policy.file_mode == ApprovalMode::Allow {
             return Authorization::Allow {
                 basis: "allow_all",
                 snapshot: None,
             };
         }
-        let denial_key = authorization::file_key(request);
         if let Some(reason) = owners.active_denial(run, &denial_key).await {
             return Authorization::Deny(Some(reason));
         }

@@ -30,7 +30,7 @@ export function codeAgentSummary(features: Status['features']) {
 }
 
 export const categories = [
-  { key: 'general', title: '通用', icon: 'desktop', keywords: '外观 主题 桌面通知 快捷键 登录 退出 状态 日志 配置文件' },
+  { key: 'general', title: '通用', icon: 'desktop', keywords: '外观 主题 桌面通知 快捷键 登录 退出 状态 日志 配置文件 全局 Bypass bypass 免审批 自动批准 授权' },
   { key: 'permissions', title: '系统权限', icon: 'shield', keywords: 'Mac macOS Peekaboo 辅助功能 无障碍 设备控制与数据访问 录屏 屏幕录制 录屏与系统录音 授权 隐私与安全 Accessibility Screen Recording' },
   { key: 'assistant', title: '对话与记忆', icon: 'chat', keywords: '角色 指令 人设 时区 步数 时长 数据目录' },
   { key: 'model', title: '主模型', icon: 'model', keywords: 'OpenAI API 访问密钥 附加参数 推理' },
@@ -346,6 +346,9 @@ export function matchingSettings(query: string, data: ConfigTable, channels?: Ch
         hits.push({ page: 'channels', title: field.label, section: channel.label, field: key });
       }
     }
+  }
+  if (matches('bypass 全局 bypass 自动批准 免审批 全局授权')) {
+    hits.push({ page: 'general', title: '全局 Bypass', field: 'bypass', section: '通用' });
   }
   for (const item of categories) {
     const { key: page, title, keywords } = item;

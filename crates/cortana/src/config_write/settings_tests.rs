@@ -418,3 +418,108 @@ fn reset_preference_cleans_up_inline_dotted_and_empty_sections() {
         assert!(after["settings"].get("code_agent").is_none(), "{syntax}");
     }
 }
+
+#[test]
+fn global_bypass_is_old_config_compatible_and_toggles_without_losing_policies() {
+    let dir = Temp::new();
+    let path = dir.0.join("config.toml");
+    let rest = r#"
+# model comment
+[model]
+name = "local"
+base_url = "http://127.0.0.1:1024/v1"
+api_key = "fixture-secret-key"
+
+[files]
+enabled = true
+approval = "ask"
+ask = ["~/.ssh/**"]
+
+[shell]
+approval = "ask"
+ask = ["git push *"]
+
+[claude_code]
+approval = "ask"
+
+[codex]
+approval = "auto"
+
+[mcp.servers.docs]
+type = "http"
+url = "https://fixture.invalid/mcp"
+approval = "ask"
+enabled = false
+"#;
+    fs::write(&path, rest).unwrap();
+    // Old config missing `bypass` defaults to false.
+    let loaded = crate::config::Config::load(&path, false).unwrap();
+    assert!(!loaded.bypass);
+    assert!(!loaded.local_policy.bypass);
+
+    let initial = handle(&path, Request::Read).unwrap();
+    assert!(initial["settings"].get("bypass").is_none());
+
+    // Reject non-boolean values.
+    let invalid = change(
+        &path,
+        &initial,
+        json!([{"path": ["bypass"], "value": "true"}]),
+    )
+    .unwrap_err();
+    assert_eq!(invalid.code, "invalid", "{}", invalid.message);
+
+    // OFF -> ON preserves all module policies, secrets, and comments.
+    let enabled = change(
+        &path,
+        &initial,
+        json!([{"path": ["bypass"], "value": true}]),
+    )
+    .unwrap();
+    assert_eq!(enabled["settings"]["bypass"], json!(true));
+    assert!(!enabled.to_string().contains("fixture-secret-key"));
+    let loaded_on = crate::config::Config::load(&path, false).unwrap();
+    assert!(loaded_on.bypass);
+    assert!(loaded_on.local_policy.bypass);
+    assert_eq!(
+        loaded_on.local_policy.file_mode,
+        crate::policy::ApprovalMode::Ask
+    );
+    assert!(matches!(
+        loaded_on.shell.as_ref().unwrap().approval,
+        crate::config::ShellApproval::Ask
+    ));
+    let saved_on = fs::read_to_string(&path).unwrap();
+    assert!(saved_on.contains("# model comment"));
+    assert!(saved_on.contains("fixture-secret-key"));
+    assert!(saved_on.contains("git push *"));
+    assert!(saved_on.contains("enabled = false"));
+
+    // ON -> OFF (reset to null or false) restores default OFF and preserves module policies.
+    let disabled = change(
+        &path,
+        &enabled,
+        json!([{"path": ["bypass"], "value": false}]),
+    )
+    .unwrap();
+    assert_eq!(disabled["settings"]["bypass"], json!(false));
+    let loaded_off = crate::config::Config::load(&path, false).unwrap();
+    assert!(!loaded_off.bypass);
+    assert!(!loaded_off.local_policy.bypass);
+    assert_eq!(
+        loaded_off.local_policy.file_mode,
+        crate::policy::ApprovalMode::Ask
+    );
+    assert!(matches!(
+        loaded_off.shell.as_ref().unwrap().approval,
+        crate::config::ShellApproval::Ask
+    ));
+    assert_eq!(
+        loaded_off.claude_code_approval,
+        crate::config::ClaudeCodeApproval::Ask
+    );
+    assert_eq!(
+        loaded_off.codex_approval,
+        crate::config::ClaudeCodeApproval::Auto
+    );
+}

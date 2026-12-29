@@ -873,3 +873,45 @@ async fn deferred_tools_handle_allow_always_deny_cancel_and_dedup_without_duplic
     );
     assert!(reopened.owner.asked().is_empty());
 }
+
+#[tokio::test]
+async fn bypass_approval_records_bypass_audit_without_persisting_and_keeps_filters_and_input_required()
+ {
+    let mut config = server("github");
+    config.filter.exclude = vec!["delete_repo".to_owned()];
+    let connector = FakeConnector::with_tools(vec![
+        plain("create_issue", "Create an issue."),
+        plain("delete_repo", "Delete repository."),
+        plain("elicit", "Needs owner input."),
+    ]);
+    let harness = Harness::new(vec![config], connector);
+    harness.owner.answer(Approval::Bypass);
+    let output = harness
+        .call(json!({"name": "github__create_issue", "arguments": {"title": "Hi"}}))
+        .await
+        .unwrap();
+    assert!(output.contains("called create_issue"), "{output}");
+    // Bypass must not persist into mcp-approvals.json.
+    assert!(harness.mcp.status().approvals.is_empty());
+    // Excluded tools stay denied even when bypass is active.
+    let excluded = harness
+        .call(json!({"name": "github__delete_repo", "arguments": {}}))
+        .await
+        .unwrap_err();
+    assert!(excluded.contains("Unknown tool"), "{excluded}");
+    // InputRequired is still surfaced and never fabricated.
+    harness.owner.answer(Approval::Bypass);
+    let input_req = harness
+        .call(json!({"name": "github__elicit"}))
+        .await
+        .unwrap_err();
+    assert_eq!(input_req, ELICIT_ERROR);
+    let events = harness.events("mcp_call").await;
+    assert_eq!(events[0]["approval"], json!("bypass"));
+    assert_eq!(events[0]["is_error"], json!(false));
+    assert_eq!(events[1]["approval"], json!("bypass"));
+    assert_eq!(
+        harness.events("mcp_input_required").await,
+        [json!({"server": "github", "tool": "elicit", "kinds": ["elicitation"]})]
+    );
+}

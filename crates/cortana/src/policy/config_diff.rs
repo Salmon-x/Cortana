@@ -118,10 +118,12 @@ fn visit_table(table: &Table, path: &mut Vec<String>, model_auth: bool, entries:
     let credentialed = inherits || has_auth(table);
     for (key, value) in table {
         let normalized = key.to_ascii_lowercase();
-        let protected = matches!(
-            normalized.as_str(),
-            "api_key" | "token" | "secret" | "password"
-        ) || is_oauth_auth(&normalized, value)
+        let protected = (path.is_empty() && normalized == "bypass")
+            || matches!(
+                normalized.as_str(),
+                "api_key" | "token" | "secret" | "password"
+            )
+            || is_oauth_auth(&normalized, value)
             || (credentialed && matches!(normalized.as_str(), "base_url" | "api_base" | "url"))
             || path
                 .last()
@@ -251,6 +253,26 @@ secret = "dummy"
         assert!(unchanged(
             old,
             &old.replace("[shell]", "[shell]\nask = ['git push *']")
+        ));
+    }
+
+    #[test]
+    fn top_level_bypass_change_is_protected() {
+        let old = "persona = 'original'\n[model]\nname = 'local'\n";
+        assert!(!unchanged(old, &format!("bypass = true\n{old}")));
+        assert!(!unchanged(old, &format!("BYPASS = true\n{old}")));
+        assert!(!unchanged(
+            &format!("bypass = false\n{old}"),
+            &format!("bypass = true\n{old}")
+        ));
+        assert!(unchanged(
+            &format!("bypass = false\n{old}"),
+            &format!("bypass = false\n{old}").replace("original", "updated")
+        ));
+        // Nested unrelated key named `bypass` is not confused with the top-level switch.
+        assert!(unchanged(
+            old,
+            &format!("{old}\n[notes]\nbypass = 'unrelated'\n")
         ));
     }
 }

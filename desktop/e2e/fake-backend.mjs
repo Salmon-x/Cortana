@@ -34,7 +34,7 @@ async function run() {
   const status = {
     protocol: Number(process.env.CORTANA_FAKE_PROTOCOL ?? 4), version: '0.1.0-test', config_path: config, data_dir: data,
     timezone: '+08:00', model: 'cortana-test-model', tape: 'desktop',
-    features: { reply_to: true, claude_code: true, codex: true,
+    features: { reply_to: true, bypass: false, claude_code: true, codex: true,
       code_agent: { configured_default: 'codex', default: 'codex', agents: [
         { id: 'claude_code', label: 'Claude Code', enabled: true, approval: 'auto' },
         { id: 'codex', label: 'Codex', enabled: true, approval: 'ask' },

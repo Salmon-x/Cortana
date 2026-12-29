@@ -255,6 +255,7 @@ pub(crate) fn local_policy(home: &std::path::Path) -> crate::policy::LocalPolicy
         file_mode: crate::policy::ApprovalMode::Auto,
         file_rules: Default::default(),
         files_enabled: true,
+        bypass: false,
     }
 }
 
@@ -314,4 +315,74 @@ pub(crate) fn lark_message(id: &str, sender: &str, content: &str) -> Value {
         "message_id": id, "sender":{"id":sender,"name":sender,"sender_type":"user"},
         "create_time":"2026-12-10 17:10", "msg_type":"text", "content":content,
     })
+}
+
+struct NoopTestModel;
+
+#[async_trait::async_trait]
+impl cortana_core::Model for NoopTestModel {
+    async fn complete(
+        &self,
+        _: &cortana_core::LlmRequest,
+        _: &mut (dyn FnMut(cortana_core::Delta) + Send),
+    ) -> Result<cortana_core::LlmResponse, cortana_core::BoxError> {
+        Ok(cortana_core::LlmResponse::default())
+    }
+}
+
+pub(crate) fn bound_owners(
+    dir: &std::path::Path,
+    bypass: bool,
+) -> (Arc<crate::claude_prompts::Owners>, Arc<crate::app::App>) {
+    let data = dir.join("owners-app");
+    fs::create_dir_all(&data).unwrap();
+    let model: Arc<dyn cortana_core::Model> = Arc::new(NoopTestModel);
+    let skills = cortana_skills::Skills::open(
+        cortana_skills::SkillsConfig {
+            dir: data.join("skills"),
+            records: data.join("skills.json"),
+            git: "git".into(),
+        },
+        model.clone(),
+    )
+    .unwrap();
+    let app = Arc::new(
+        crate::app::App::new(
+            model.clone(),
+            model.clone(),
+            Arc::new(cortana_core::InMemoryTapeStore::default()),
+            cortana_memory::Memory::open(data.join("memory")).unwrap(),
+            crate::app::AppSettings {
+                data_dir: data.clone(),
+                context_tokens: 16_000,
+                compact_model: model,
+                compact_timeout: Duration::from_secs(5),
+                max_steps: None,
+                persona: String::new(),
+                live: cortana_live::LiveConfig {
+                    tasks_path: data.join("tasks.json"),
+                    offset: cortana_live::UtcOffset::default(),
+                    idle: Duration::ZERO,
+                    retry: cortana_live::TaskRetryPolicy::default(),
+                },
+                configured_default: None,
+                claude_code: None,
+                shell_approval: None,
+                claude_code_approval: None,
+                codex: None,
+                codex_approval: None,
+                files: None,
+                file_delivery: None,
+                shell: None,
+                mcp: None,
+                skills,
+                home: Some(dir.to_owned()),
+                ask: None,
+            },
+        )
+        .unwrap(),
+    );
+    let owners = Arc::new(crate::claude_prompts::Owners::default().with_bypass(bypass));
+    owners.bind_app(&app);
+    (owners, app)
 }

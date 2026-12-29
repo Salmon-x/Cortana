@@ -11,12 +11,22 @@ const phases = { starting: '正在启动', ready: '已连接', fatal: '启动失
 const fileModes = { auto: '普通读取直接允许', ask: '每次询问', allow: '直接允许' };
 const shellModes = { auto: '自动判断', ask: '每次询问', allow: '直接允许' };
 
-export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailable, now, editDirectory }: {
+export interface BypassControl {
+  enabled: boolean;
+  saved: boolean;
+  active: boolean;
+  loading: boolean;
+  saving: boolean;
+  dirty: boolean;
+  onChange: (enabled: boolean) => void;
+}
+
+export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailable, now, editDirectory, bypass }: {
   backend: BackendState; prefs: Preferences; loginItemAvailable: boolean; now: number;
   save: (preferences: Partial<Preferences>) => Promise<void>;
-  editDirectory: () => void; notify: Notify;
+  editDirectory: () => void; notify: Notify; bypass?: BypassControl;
 }) {
-  const loadStatus = useCallback(() => api.request('status'), []);
+  const loadStatus = useCallback(() => api.request('status'), [backend.generation]);
   const reported = useResource(loadStatus, undefined, backend.phase === 'ready');
   const [showLogs, setShowLogs] = useState(false);
   const logs = useResource(loadLogs, 3500, showLogs);
@@ -25,6 +35,13 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
   const action = (work: Promise<unknown>) => void work.catch((error) => notify(errorText(error), true));
   const phase = backend.retryAt === null ? phases[backend.phase]
     : `已断开 · ${secondsUntil(backend.retryAt, now)} 秒后重试`;
+  const activeBypass = status ? status.features.bypass : bypass?.active === true;
+  const bypassPendingRestart = !!bypass && !bypass.loading && bypass.saved !== activeBypass;
+  const bypassBadge = !bypass || bypass.loading ? { text: activeBypass ? '当前后端已开启' : '已关闭（默认）', tone: activeBypass ? 'accent' : '' }
+    : bypass.dirty ? { text: bypass.enabled ? '待保存开启' : '待保存关闭', tone: bypass.enabled ? 'accent' : '' }
+    : bypassPendingRestart ? { text: bypass.saved ? '已保存开启 · 重启后端后生效' : '已保存关闭 · 重启后端后生效', tone: bypass.saved ? 'accent' : '' }
+    : activeBypass ? { text: '当前后端已开启', tone: 'accent' }
+    : { text: '已关闭（默认）', tone: '' };
 
   return <>
     <section className="surface settings-group">
@@ -47,6 +64,21 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
         <input type="checkbox" role="switch" checked={prefs.confirmQuit}
           onChange={(event) => action(save({ confirmQuit: event.target.checked }))} /></label>
     </section>
+    {bypass && <section className="surface settings-group bypass-settings" aria-label="全局 Bypass">
+      <header className="row-heading card-header">
+        <div className="grow"><h2>全局 Bypass</h2><p className="meta">修改保存并重启后端后生效 · 保留各项原策略</p></div>
+        <Badge tone={bypassBadge.tone as '' | 'accent'}>{bypassBadge.text}</Badge>
+      </header>
+      <label className="setting-row" data-field="bypass">
+        <span>开启全局 Bypass<small>开启后，所有可由 Cortana 决定的工具、文件、Shell、MCP、浏览器、飞书回复、后台窗口、Claude Code 与 Codex 授权将自动批准（审计记为 bypass），不再向你发起审批；关闭并重启后端后恢复原有各模块策略。</small></span>
+        <input type="checkbox" role="switch" aria-label="开启全局 Bypass"
+          disabled={bypass.loading || bypass.saving} checked={bypass.enabled}
+          onChange={(event) => bypass.onChange(event.target.checked)} />
+      </label>
+      <p className="bypass-boundaries">
+        仍保留的边界：已停用模块与工具过滤、你已拒绝的操作、子代理/通道/受管存储作用域、业务与页面校验、macOS 系统权限与 OAuth 登录；绝不代你回答真实信息、密钥、登录或提问。
+      </p>
+    </section>}
     <section className="surface settings-group">
       <h2>配置与数据</h2>
       <div className="path-section"><h3>配置文件</h3><p className="path">{config}</p>
@@ -71,6 +103,7 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
       <ErrorLine>{backend.error || reported.error}</ErrorLine>
       {status && <Fields rows={[
         ['版本', status.version + ' · 协议 ' + status.protocol], ['模型', status.model], ['时区', 'UTC' + status.timezone],
+        ['全局 Bypass', status.features.bypass ? '已开启' : '已关闭'],
         ['Code Agent', codeAgentSummary(status.features)],
         ['文件读写', status.features.files ? fileModes[status.features.files] : '未启用'],
         ['Shell', status.features.shell ? shellModes[status.features.shell] : '未启用'],

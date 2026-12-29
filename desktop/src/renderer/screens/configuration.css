@@ -53,10 +53,19 @@
   scrollbar-gutter: stable;
 }
 .config-body > *, .config-sections > * { flex: none; }
-.config-body > .settings-group:first-child { order: -2; }
+.config-body > .settings-group:first-child { order: -3; }
+.config-body .bypass-settings { order: -2; }
 .config-body .backend-details { order: -1; }
 .config-body .backend-details .fields { grid-template-columns: repeat(4,minmax(0,1fr)); }
-.config-body .backend-details.unavailable { order: -3; }
+.config-body .backend-details.unavailable { order: -4; }
+.bypass-boundaries {
+  margin: 10px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--secondary);
+}
 .config-notice {
   display: flex;
   align-items: center;

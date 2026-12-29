@@ -38,6 +38,19 @@ impl Approver for ShellAuthorizer {
                 auto: None,
             };
         }
+        let denial_key = DenialKey::shell(request.cwd, request.command);
+        if owners.bypass() {
+            if let Some(reason) = owners.active_denial(&ctx.run, &denial_key).await {
+                return Authorization::Deny {
+                    reason: Some(reason),
+                    auto: None,
+                };
+            }
+            return Authorization::Allow {
+                basis: crate::policy::authorization::BYPASS_BASIS,
+                auto: None,
+            };
+        }
         // Global shell authorization is the first applicable policy. In particular, an
         // earlier topic denial must not turn an explicit `approval = "allow"` back into a
         // prompt or a denial.
@@ -47,7 +60,6 @@ impl Approver for ShellAuthorizer {
                 auto: None,
             };
         }
-        let denial_key = DenialKey::shell(request.cwd, request.command);
         if let Some(reason) = owners.active_denial(&ctx.run, &denial_key).await {
             return Authorization::Deny {
                 reason: Some(reason),

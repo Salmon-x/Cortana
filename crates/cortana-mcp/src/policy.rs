@@ -176,6 +176,8 @@ pub enum Basis {
 pub enum SiteActionReview {
     /// Routine browsing or an action within the owner's request. Proceed under the site grant.
     Allow,
+    /// Proceed under explicit global authorization bypass (`bypass = true`) without owner review.
+    Bypass,
     /// The action needs separate confirmation from the owner for this call.
     Ask {
         /// Short owner-facing explanation shown on the approval card.
@@ -199,6 +201,9 @@ pub enum Warning {
 pub enum Approval {
     /// Run this call.
     Allow,
+    /// Run this call under explicit global authorization bypass (`bypass = true`) without
+    /// prompting the owner or mutating saved approvals.
+    Bypass,
     /// Run this call and save approval for its tool definition or resource when eligible.
     /// Site-enabled tool calls and requests that require per-call approval run once.
     AllowAlways,
@@ -219,6 +224,7 @@ impl Approval {
     pub(crate) fn immediate(self) -> DeferredDecision {
         match self {
             Self::Allow => DeferredDecision::Allow,
+            Self::Bypass => DeferredDecision::Bypass,
             Self::AllowAlways => DeferredDecision::AllowAlways,
             Self::AllowSite => DeferredDecision::AllowSite,
             Self::Deny(note) => DeferredDecision::Deny(note),
@@ -232,6 +238,8 @@ impl Approval {
 pub enum DeferredDecision {
     /// Run this request once.
     Allow,
+    /// Run this request once under explicit global authorization bypass (`bypass = true`).
+    Bypass,
     /// Run this request and save an eligible tool, template, or URI approval.
     /// Site-enabled tool calls and requests that require per-call approval run once.
     AllowAlways,

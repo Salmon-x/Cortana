@@ -233,7 +233,8 @@ async fn run_command(
         (None, None)
     };
     let terminal = (command == Command::Chat).then(Terminal::default);
-    let owners = Arc::new(Owners::new(desktop.clone(), terminal.clone()));
+    let owners =
+        Arc::new(Owners::new(desktop.clone(), terminal.clone()).with_bypass(config.bypass));
     // Desktop can enable Lark after startup. Action policies use the same model pair.
     let action_judge = AutoJudge::TwoStage {
         fast: Arc::new(OpenAiModel::new(action_fast)?),
@@ -661,6 +662,8 @@ async fn chat(app: &Arc<App>, terminal: Terminal) -> Result<(), BoxError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod bypass_tests;
 #[cfg(test)]
 mod cross_channel_tests;
 #[cfg(test)]
