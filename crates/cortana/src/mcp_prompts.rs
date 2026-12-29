@@ -138,6 +138,30 @@ impl Owner for Owners {
         server: &str,
         target: &Target<'_>,
     ) -> SiteActionReview {
+        if self.bypass() {
+            if !self.is_run_authorized(&ctx.run).await {
+                return SiteActionReview::Ask {
+                    summary: None,
+                    reason: None,
+                };
+            }
+            let site_key = mcp_tool_key(
+                server,
+                target.name,
+                target.arguments,
+                target.site,
+                target.page,
+                true,
+            )
+            .denial_key();
+            if self.active_denial(&ctx.run, &site_key).await.is_some() {
+                return SiteActionReview::Ask {
+                    summary: None,
+                    reason: None,
+                };
+            }
+            return SiteActionReview::Bypass;
+        }
         let Some(judge) = self.browser_judge() else {
             return SiteActionReview::Ask {
                 summary: None,
@@ -153,6 +177,12 @@ impl Owner for Owners {
         let denial_key = initial_key.denial_key();
         if let Some(reason) = authorization::active_denial(self, run, &denial_key).await {
             return Approval::Deny(Some(reason));
+        }
+        if self.bypass() {
+            if !self.is_run_authorized(run).await {
+                return Approval::Deny(Some("Authorization revoked.".into()));
+            }
+            return Approval::Bypass;
         }
         let (options, topic_scope) = approval_options(request);
         let context = self.prompt_context(run).await;

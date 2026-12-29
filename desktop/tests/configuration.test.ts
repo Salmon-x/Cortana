@@ -266,7 +266,7 @@ it('keeps the selected preference when the draft falls back and on restore', () 
 });
 
 it('summarizes the active backend independently of the saved preference or legacy flags', () => {
-  const flags = { claude_code: false, codex: false, files: null, shell: null, mcp: false, sleep_idle_minutes: 0 };
+  const flags = { bypass: false, claude_code: false, codex: false, files: null, shell: null, mcp: false, sleep_idle_minutes: 0 };
   expect(codeAgentSummary(flags)).toBe('未启用');
   expect(codeAgentSummary({ ...flags, codex: true })).toBe('Codex（默认）');
   const agents = codeAgents.map(({ id, label }) => ({ id, label, enabled: true, approval: null }));
@@ -275,4 +275,34 @@ it('summarizes the active backend independently of the saved preference or legac
   agents[1].enabled = false;
   expect(codeAgentSummary({ ...flags, code_agent: { agents, configured_default: 'codex', default: 'claude_code' } }))
     .toBe('Claude Code（默认）');
+});
+
+it('finds global bypass in settings search and toggles it bidirectionally without altering module policies', () => {
+  expect(matchingSettings('bypass', {})).toContainEqual({
+    page: 'general', title: '全局 Bypass', field: 'bypass', section: '通用',
+  });
+  expect(matchingSettings('免审批', {})).toContainEqual({
+    page: 'general', title: '全局 Bypass', field: 'bypass', section: '通用',
+  });
+  const legacy: ConfigTable = {
+    model: { name: 'test' },
+    files: { approval: 'ask', ask: ['~/secret.txt'] },
+    shell: { approval: 'ask', ask: ['git push *'] },
+    claude_code: { approval: 'ask' },
+    codex: { approval: 'ask' },
+    mcp: { servers: { notes: { command: 'node', approval: 'ask' } } },
+  };
+  const enabled = withField(legacy, ['bypass'], true);
+  expect(settingsChanges(legacy, enabled)).toEqual([{ path: ['bypass'], value: true }]);
+  expect(enabled.files).toEqual(legacy.files);
+  expect(enabled.shell).toEqual(legacy.shell);
+  expect(enabled.claude_code).toEqual(legacy.claude_code);
+  expect(enabled.codex).toEqual(legacy.codex);
+  expect(enabled.mcp).toEqual(legacy.mcp);
+
+  const disabled = withField(enabled, ['bypass'], false);
+  expect(settingsChanges(enabled, disabled)).toEqual([{ path: ['bypass'], value: false }]);
+  expect(disabled.files).toEqual(legacy.files);
+  expect(disabled.shell).toEqual(legacy.shell);
+  expect(settingsChanges(legacy, withField(enabled, ['bypass'], undefined))).toEqual([]);
 });

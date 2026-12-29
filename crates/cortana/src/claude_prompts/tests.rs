@@ -499,3 +499,170 @@ fn codex_cards_show_the_correct_agent_and_all_patch_paths_before_diffs() {
         assert!(text.starts_with(&format!("{} 提问", agent.name())));
     }
 }
+
+#[tokio::test]
+async fn claude_code_and_codex_bypass_approves_permissions_and_preserves_denials_unverifiable_and_questions()
+ {
+    use crate::{
+        config::ClaudeCodeApproval,
+        policy::{ApprovalMode, ClaudeCodePolicy, ShellRules},
+        test_support::{Temp, local_policy},
+    };
+    use cortana_core::{EntryKind, ToolCall};
+
+    let dir = Temp::new();
+    let (owners, _app) = crate::test_support::bound_owners(&dir.0, true);
+    let mut local = local_policy(&dir.0);
+    local.bypass = true;
+    let make_policy = || ClaudeCodePolicy {
+        local: local.clone(),
+        shell_rules: ShellRules::default(),
+        approval: ClaudeCodeApproval::Ask,
+        shell_mode: ApprovalMode::Ask,
+        judge: None,
+    };
+    let cc_policy = make_policy();
+    owners.set_claude_code_policy(make_policy());
+    owners.set_codex_policy(make_policy());
+
+    let make_ctx = |tape: &str, tool: &str| ToolContext {
+        run: RunContext {
+            run_id: "bypass-code-agent".into(),
+            tape: Tape::new(tape, Arc::new(InMemoryTapeStore::default())),
+            state: Arc::new(Map::from_iter([
+                (cortana_live::ORIGIN.into(), json!("desktop")),
+                (cortana_live::TASK_ID.into(), json!(101)),
+            ])),
+            step: 1,
+        },
+        call: ToolCall {
+            id: "call-1".into(),
+            name: tool.into(),
+            arguments: json!({}),
+        },
+    };
+    let events = |tape: Tape| async move {
+        tape.entries()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EntryKind::Event { name, data } if name == "code_agent_approval" => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let sess = SessionInfo {
+        id: "cc-1".into(),
+        title: "Build".into(),
+        cwd: dir.0.clone(),
+    };
+
+    // 1. Claude Code permission approval auto-approves under bypass with audit event.
+    let cc_ctx = make_ctx("cortana:task:101", "claude_code");
+    let cc_perm = permission("Bash", json!({"command": "cargo test"}));
+    let mut waited = false;
+    let decision = owners
+        .approve_action(Agent::Claude, &cc_ctx, &sess, &cc_perm, || waited = true)
+        .await;
+    assert!(matches!(decision, Approval::Allow));
+    assert!(!waited);
+    assert_eq!(
+        events(cc_ctx.run.tape.clone()).await,
+        vec![json!({
+            "agent": "claude_code",
+            "session_id": "cc-1",
+            "tool": "Bash",
+            "basis": "bypass",
+        })]
+    );
+
+    // 2. Owner denial (both shared DenialKey and cross-tool binding denial) blocks under bypass!
+    let target_file = dir.0.join("secret.txt");
+    std::fs::write(&target_file, "top").unwrap();
+    let denied_write = permission(
+        "Write",
+        json!({"file_path": target_file.to_string_lossy(), "content": "x"}),
+    );
+    let inspected = ClaudeRequest::new(&cc_policy, &sess, &denied_write);
+    inspected
+        .owner_denied(&owners, &cc_ctx, Some("不要改这个文件"))
+        .await;
+    // Same tool hits shared DenialKey.
+    let denied_same = owners
+        .approve_action(Agent::Claude, &cc_ctx, &sess, &denied_write, || {})
+        .await;
+    assert!(matches!(
+        denied_same,
+        Approval::Deny(Some(reason)) if reason.contains("不要改这个文件")
+    ));
+    // Different tool targeting the SAME file hits cross-tool `active_owner_denial`!
+    let denied_cross = permission(
+        "Edit",
+        json!({"file_path": target_file.to_string_lossy(), "old_string": "top", "new_string": "bot"}),
+    );
+    let denied_cross_res = owners
+        .approve_action(Agent::Claude, &cc_ctx, &sess, &denied_cross, || {})
+        .await;
+    assert!(matches!(denied_cross_res, Approval::Deny(Some(_))));
+
+    // 3. Claude Code AskUserQuestion is NEVER bypassed.
+    assert!(
+        owners
+            .answer_question(
+                Agent::Claude,
+                &cc_ctx,
+                &sess,
+                &question(false),
+                false,
+                || {}
+            )
+            .await
+            .is_none()
+    );
+
+    // 4. Codex permission approval auto-approves under bypass with audit event.
+    let cx_ctx = make_ctx("cortana:task:102", "codex");
+    let cx_sess = SessionInfo {
+        id: "cx-1".into(),
+        title: "Refactor".into(),
+        cwd: dir.0.clone(),
+    };
+    let cx_perm = permission("Bash", json!({"command": "cargo check"}));
+    let cx_decision = owners
+        .approve_action(Agent::Codex, &cx_ctx, &cx_sess, &cx_perm, || {})
+        .await;
+    assert!(matches!(cx_decision, Approval::Allow));
+    assert_eq!(
+        events(cx_ctx.run.tape.clone()).await,
+        vec![json!({
+            "agent": "codex",
+            "session_id": "cx-1",
+            "tool": "Bash",
+            "basis": "bypass",
+        })]
+    );
+
+    // 5. Codex unverifiable command (hidden zero-width char) is STILL rejected under bypass!
+    let unverifiable = permission("Bash", json!({"command": "echo hi\u{200b}"}));
+    let rejected = owners
+        .approve_action(Agent::Codex, &cx_ctx, &cx_sess, &unverifiable, || {})
+        .await;
+    assert!(matches!(rejected, Approval::Deny(Some(_))));
+
+    // 6. Codex secret question is NEVER bypassed!
+    assert!(
+        owners
+            .answer_question(
+                Agent::Codex,
+                &cx_ctx,
+                &cx_sess,
+                &question(false),
+                true,
+                || {}
+            )
+            .await
+            .is_none()
+    );
+}

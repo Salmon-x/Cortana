@@ -1010,7 +1010,8 @@ async fn run(
                 .review_site_action(ctx, name, &review_target)
                 .await
             {
-                SiteActionReview::Allow => {
+                review @ (SiteActionReview::Allow | SiteActionReview::Bypass) => {
+                    let bypassed = matches!(review, SiteActionReview::Bypass);
                     let serial = server.serialize_tool_call_for(&tool.name, &arguments).await;
                     let mut now = locate(server, &tool.name, &arguments).await;
                     let current = server.ready_browser().await;
@@ -1026,17 +1027,19 @@ async fn run(
                     if now.current.is_none() {
                         now.tab_conn = current;
                     }
-                    let (rechecked_basis, error) = if !same
+                    let (rechecked_approval, error) = if !same
                         || now.page() != observed_page.as_deref()
                     {
                         (
-                            basis,
+                            if bypassed { "bypass" } else { allowed(basis) },
                             Some(if detached {
                                 crate::server::DETACH_NOTE.to_owned()
                             } else {
                                 page_changed(name, "the browser action review")
                             }),
                         )
+                    } else if bypassed {
+                        ("bypass", None)
                     } else {
                         inner.approvals.refresh();
                         match site_for_recheck.as_deref().and_then(|site| {
@@ -1048,9 +1051,9 @@ async fn run(
                                 None
                             }
                         }) {
-                            Some(still_basis) => (still_basis, None),
+                            Some(still_basis) => (allowed(still_basis), None),
                             None => (
-                                basis,
+                                allowed(basis),
                                 Some(format!(
                                     "page_changed: The site grant for MCP server '{name}' expired or was \
                                          revoked during the browser action review, so the call \
@@ -1067,7 +1070,7 @@ async fn run(
                             config,
                             &tool.name,
                             site_for_recheck.as_deref(),
-                            allowed(rechecked_basis),
+                            rechecked_approval,
                             Duration::ZERO,
                             true,
                         )
@@ -1079,14 +1082,7 @@ async fn run(
                         arguments,
                         via,
                     }
-                    .execute(
-                        inner,
-                        ctx,
-                        server,
-                        now,
-                        (allowed(rechecked_basis), None),
-                        serial,
-                    )
+                    .execute(inner, ctx, server, now, (rechecked_approval, None), serial)
                     .await
                     .map_err(Into::into);
                 }
@@ -1746,6 +1742,7 @@ pub(crate) async fn owner_basis(
 ) -> Result<&'static str, Option<String>> {
     match decision {
         DeferredDecision::Allow => Ok("owner"),
+        DeferredDecision::Bypass => Ok("bypass"),
         DeferredDecision::AllowAlways | DeferredDecision::AllowSite if !can_remember => Ok("owner"),
         DeferredDecision::AllowAlways if sites => Ok("owner"),
         DeferredDecision::AllowAlways => {

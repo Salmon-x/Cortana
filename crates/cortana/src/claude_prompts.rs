@@ -42,6 +42,8 @@ pub(super) struct Owners {
     pub desktop: Option<Desktop>,
     /// Local terminal conversation, when this is a terminal chat.
     pub terminal: Option<Terminal>,
+    /// Explicit global authorization bypass switch (`bypass = true` in `config.toml`).
+    bypass: bool,
     telegram: RwLock<Option<Arc<dyn Channel>>>,
     topics: OnceLock<(Topics, Hub)>,
     app: OnceLock<Weak<App>>,
@@ -67,6 +69,17 @@ impl Owners {
             terminal,
             ..Self::default()
         }
+    }
+
+    /// Configure the explicit global authorization bypass switch loaded from `config.toml`.
+    pub(super) fn with_bypass(mut self, bypass: bool) -> Self {
+        self.bypass = bypass;
+        self
+    }
+
+    /// Whether explicit global authorization bypass (`bypass = true`) is active for this process.
+    pub(super) fn bypass(&self) -> bool {
+        self.bypass
     }
 
     /// Change the shared Telegram route used by approvals and the outbox.
@@ -611,6 +624,37 @@ impl Owners {
             && let Some(reason) = self.active_denial(run, key).await
         {
             return Approval::Deny(Some(reason));
+        }
+        if self.bypass() {
+            if let Some(action) = &action {
+                if let Some(reason) = action.active_owner_denial(self, ctx).await {
+                    return Approval::Deny(Some(reason.into()));
+                }
+                if agent == Agent::Codex
+                    && let ClaudeDecision::Deny(reason) = action.targets_unchanged()
+                {
+                    return Approval::Deny(Some(reason));
+                }
+            }
+            if !self.is_run_authorized(run).await {
+                return Approval::Deny(Some(REVOKED.into()));
+            }
+            let _ = run
+                .tape
+                .event(
+                    "code_agent_approval",
+                    serde_json::json!({
+                        "agent": match agent {
+                            Agent::Claude => "claude_code",
+                            Agent::Codex => "codex",
+                        },
+                        "session_id": session.id,
+                        "tool": request.tool,
+                        "basis": authorization::BYPASS_BASIS,
+                    }),
+                )
+                .await;
+            return Approval::Allow;
         }
         let mut screened_reason = None;
         if let Some(action) = &action

@@ -158,7 +158,8 @@ fn validate(path: &Path, text: &str) -> Result<(), Error> {
 fn editable(key: &str) -> bool {
     matches!(
         key,
-        "system_prompt"
+        "bypass"
+            | "system_prompt"
             | "data_dir"
             | "max_steps"
             | "timezone"

@@ -92,6 +92,7 @@ pub(crate) struct LocalPolicy {
     pub(crate) file_mode: ApprovalMode,
     pub(crate) file_rules: FileRules,
     pub(crate) files_enabled: bool,
+    pub(crate) bypass: bool,
 }
 
 impl LocalPolicy {
@@ -105,6 +106,9 @@ impl LocalPolicy {
             || self.paths.classify(display, resolved) != PathClass::Normal
         {
             return Err("protected file or hidden characters");
+        }
+        if self.bypass {
+            return Ok(());
         }
         if self
             .file_rules

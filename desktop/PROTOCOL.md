@@ -55,7 +55,7 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
  "timezone": "+08:00",
  "model": "gpt-4.1",
  "tape": "desktop",
- "features": {"reply_to": true, "claude_code": true, "codex": true,
+ "features": {"reply_to": true, "bypass": false, "claude_code": true, "codex": true,
               "code_agent": {"configured_default": "codex", "default": "codex", "agents": [
                 {"id": "claude_code", "label": "Claude Code", "enabled": true, "approval": "auto"},
                 {"id": "codex", "label": "Codex", "enabled": true, "approval": "ask"}
@@ -68,6 +68,7 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
 ```
 
 - `model` is the main model name only. No base URL, key, or header appears in any message.
+- `features.bypass` reports whether the running backend loaded top-level `bypass = true`. Both `ready` and `status` include it; clients treat an omitted flag as `false`. Changes to `bypass` in `config.toml` take effect after restarting the backend.
 - `features.claude_code` and `features.codex` report whether the running backend loaded `[claude_code]` and `[codex]`, respectively. Both `ready` and `status` use these booleans. Clients treat an omitted flag as `false`.
 - `features.code_agent` reports the running configuration. `configured_default` is the literal `[code_agent].default`, either `"claude_code"`, `"codex"` or `null` when omitted. `default` is the effective ID or `null` when all agents are disabled. `agents` lists every registered agent in canonical order. Each entry contains `id`, `label`, `enabled` and `approval` (`"auto"` or `"ask"` when enabled, otherwise `null`). No commands or arguments are exposed.
 - An omitted preference starts with Claude Code. If the preferred agent is disabled, the first enabled agent in registry order is used. Existing sessions keep their owner. An explicitly requested disabled agent or a launch or authentication error is reported to the owner. Changes take effect on backend restart.

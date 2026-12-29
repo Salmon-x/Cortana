@@ -6,9 +6,14 @@ use serde_json::Value;
 
 use crate::{approvals::DenialKey, claude_prompts::Owners};
 
+/// Audit basis recorded whenever an authorization request is auto-approved by global `bypass = true`.
+pub(crate) const BYPASS_BASIS: &str = "bypass";
+
 /// The source of an authorization that can avoid an owner prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AuthSource {
+    /// Explicit top-level global bypass switch (`bypass = true`).
+    Bypass,
     /// A configured allow rule or global allow mode.
     GlobalConfig,
     /// A resource created and owned by the assistant.
@@ -25,6 +30,7 @@ impl AuthSource {
     /// Return the audit basis for this authorization source.
     pub(crate) const fn basis(self) -> &'static str {
         let _all_sources = [
+            Self::Bypass,
             Self::GlobalConfig,
             Self::AssistantOwnedResource,
             Self::CurrentTaskScope,
@@ -32,6 +38,7 @@ impl AuthSource {
             Self::CortanaScreenedRoutine,
         ];
         match self {
+            Self::Bypass => BYPASS_BASIS,
             Self::GlobalConfig => "allow_all",
             Self::AssistantOwnedResource => "browser_tab",
             Self::CurrentTaskScope => "owner_topic",

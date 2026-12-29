@@ -4114,3 +4114,41 @@ async fn targeted_snapshots_stop_after_six_distinct_lookups() {
     assert!(!ctx.elements[6].found && ctx.unverified());
     assert_eq!(conn.link(0).calls().len(), 8);
 }
+
+#[tokio::test]
+async fn site_action_review_bypass_records_bypass_audit_without_asking_owner() {
+    let conn = FakeConnector::new(&[NAVIGATE, CLICK]);
+    let harness = ask_browser(conn.clone(), |cfg| cfg.policy.allow = vec![NAVIGATE.into()]);
+    script(&conn, NAVIGATE, json!({"url": FIRST_URL}), page(FIRST_URL));
+    harness
+        .call(browser_args(NAVIGATE, json!({"url": FIRST_URL})))
+        .await
+        .unwrap();
+    let click_args = json!({"element": "Submit order"});
+    script(
+        &conn,
+        CLICK,
+        click_args.clone(),
+        "### Snapshot\n```yaml\n### Page\n```",
+    );
+    // 1. Unapproved site: owner.approve returns Approval::Bypass without persisting site approval.
+    harness.owner.answer(Approval::Bypass);
+    harness
+        .call(browser_args(CLICK, click_args.clone()))
+        .await
+        .unwrap();
+    assert!(harness.mcp.status().approvals.is_empty());
+    let events = harness.events("mcp_call").await;
+    assert_eq!(events.last().unwrap()["approval"], json!("bypass"));
+
+    // 2. Topic-granted site: owner.review_site_action returns SiteActionReview::Bypass without asking.
+    harness
+        .owner
+        .grant_site(harness.ctx.run.tape.name(), "edge", "first.test");
+    harness.owner.answer_review(SiteActionReview::Bypass);
+    harness.call(browser_args(CLICK, click_args)).await.unwrap();
+    assert_eq!(harness.owner.asked().len(), 1);
+    assert!(harness.mcp.status().approvals.is_empty());
+    let events = harness.events("mcp_call").await;
+    assert_eq!(events.last().unwrap()["approval"], json!("bypass"));
+}

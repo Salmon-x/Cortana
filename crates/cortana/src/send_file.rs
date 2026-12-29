@@ -268,6 +268,18 @@ impl Delivery {
         data["path"] = json!(shown_path(&file.path.display));
         data["kind"] = json!(kind_info(file.kind).0);
         data["bytes"] = json!(file.size());
+        if self.owners.bypass() {
+            let denial_key = DenialKey::SendFile {
+                resolved_path: file.path.resolved.clone(),
+                as_document: operation.args.as_document,
+            };
+            if let Some(reason) = self.owners.active_denial(run, &denial_key).await {
+                data["basis"] = json!("denied");
+                return Err(reason.into());
+            }
+            data["basis"] = json!(crate::policy::authorization::BYPASS_BASIS);
+            return Ok((operation, Approval::Allow));
+        }
         let approval = match self
             .policy
             .send(&file.path.display, &file.path.resolved, chat, || {
@@ -979,5 +991,103 @@ mod tests {
                 .to_string()
                 .contains("changed")
         );
+    }
+
+    #[tokio::test]
+    async fn bypass_allows_send_file_with_bypass_audit_and_keeps_denial_and_file_validation() {
+        use crate::{policy::ApprovalMode, test_support::local_policy};
+        let dir = Temp::new();
+        let secret = dir.0.join(".env");
+        fs::write(&secret, b"SYNTHETIC=1").unwrap();
+        let mut policy = local_policy(&dir.0);
+        policy.file_mode = ApprovalMode::Ask;
+        policy.bypass = true;
+        let (owners, _app) = crate::test_support::bound_owners(&dir.0, true);
+        let delivery = Delivery {
+            conversations: Arc::new(Conversations::default()),
+            owners: owners.clone(),
+            policy,
+        };
+        let run = RunContext {
+            run_id: "send-file-bypass".into(),
+            tape: Tape::new(
+                "telegram:100000001",
+                Arc::new(cortana_core::InMemoryTapeStore::default()),
+            ),
+            state: Arc::new(serde_json::Map::new()),
+            step: 1,
+        };
+        let mut audit = Audit {
+            tape: run.tape.clone(),
+            data: Some(json!({})),
+        };
+        let (operation, approval) = delivery
+            .prepare(
+                &run,
+                Args {
+                    path: secret.to_string_lossy().into_owned(),
+                    caption: None,
+                    as_document: true,
+                },
+                &mut audit,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(approval, Approval::Allow));
+        assert_eq!(audit.data()["basis"], json!("bypass"));
+        audit.finish().await;
+
+        // Active owner denial still blocks even under bypass.
+        owners
+            .record_denial(
+                &run,
+                DenialKey::SendFile {
+                    resolved_path: operation.file.path.resolved.clone(),
+                    as_document: true,
+                },
+                Some("禁止发送此文件"),
+            )
+            .await;
+        let mut denied_audit = Audit {
+            tape: run.tape.clone(),
+            data: Some(json!({})),
+        };
+        let denied = delivery
+            .prepare(
+                &run,
+                Args {
+                    path: secret.to_string_lossy().into_owned(),
+                    caption: None,
+                    as_document: true,
+                },
+                &mut denied_audit,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(denied.to_string().contains("禁止发送此文件"), "{denied}");
+        assert_eq!(denied_audit.data()["basis"], json!("denied"));
+        denied_audit.finish().await;
+
+        // Invalid / missing file still fails CheckedFile::inspect validation.
+        let mut invalid_audit = Audit {
+            tape: run.tape.clone(),
+            data: Some(json!({})),
+        };
+        assert!(
+            delivery
+                .prepare(
+                    &run,
+                    Args {
+                        path: dir.0.join("missing.txt").to_string_lossy().into_owned(),
+                        caption: None,
+                        as_document: false,
+                    },
+                    &mut invalid_audit,
+                )
+                .await
+                .is_err()
+        );
+        invalid_audit.finish().await;
     }
 }

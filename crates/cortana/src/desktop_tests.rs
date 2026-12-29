@@ -918,6 +918,7 @@ async fn ready_status_and_request_validation() {
     assert_eq!(
         ready["features"],
         json!({
+            "bypass": false,
             "claude_code": false, "codex": false, "files": "auto", "shell": null,
             "code_agent":{"configured_default":null, "default":null, "agents":[
                 {"id":"claude_code","label":"Claude Code","enabled":false,"approval":null},

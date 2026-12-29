@@ -494,10 +494,29 @@ async fn read_follows_resource_globs() {
 #[tokio::test]
 async fn read_is_refused_when_resources_are_off() {
     let (harness, connector) = notes_with(|config| config.resources = false, |_| {});
+    harness.owner.answer(Approval::Bypass);
     let error = harness.read(read(TODAY)).await.unwrap_err();
     assert_eq!(error, "Resources are turned off for MCP server 'notes'.");
     assert_eq!(connector.connects(), 0);
     assert!(harness.owner.asked().is_empty());
+}
+
+#[tokio::test]
+async fn read_bypass_records_bypass_audit_without_persisting_approval() {
+    let (harness, _) = notes();
+    harness.owner.answer(Approval::Bypass);
+    assert_eq!(
+        harness.read(read("notes://other/x")).await.unwrap(),
+        "other"
+    );
+    assert!(harness.mcp.status().approvals.is_empty());
+    assert_eq!(
+        reads(&harness).await,
+        [json!({
+            "server": "notes", "uri": "notes://other/x", "template": null,
+            "approval": "bypass", "is_error": false, "error_code": null
+        })]
+    );
 }
 
 #[tokio::test]

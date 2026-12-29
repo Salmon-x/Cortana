@@ -318,9 +318,15 @@ impl Access {
 
     fn reply(&self) -> Arc<dyn Tool> {
         let access = self.clone();
+        let bypass = matches!(self, Self::Owner { owners: Some(owners), .. } if owners.bypass());
+        let description = if bypass {
+            "Reply to a Lark message. Global authorization bypass is active, so Cortana sends without asking the owner for approval while still enforcing private owner origin, archived message validation, active denials, and pre-send chat checks."
+        } else {
+            "Reply to a Lark message. In the owner's foreground private chat, the tool can send directly after verifying an explicit request to handle or reply to this message. Otherwise it requests one-time owner approval. It rechecks the chat before sending."
+        };
         tool(
             "lark_reply",
-            "Reply to a Lark message. In the owner's foreground private chat, the tool can send directly after verifying an explicit request to handle or reply to this message. Otherwise it requests one-time owner approval. It rechecks the chat before sending.",
+            description,
             json!({"type":"object","required":["message_id","text"],"properties":{
                 "message_id":{"type":"string"},"text":{"type":"string"},
                 "prepend_identity":{"type":"boolean","default":true}
@@ -344,11 +350,21 @@ impl Access {
         else {
             return Err("当前会话无法请求主人批准飞书回复。".into());
         };
-        let (origin, _) = owners
-            .resolve_destination_with_channel(run)
-            .await
-            .filter(|(origin, _)| private_origin(origin))
-            .ok_or("当前会话无法请求主人批准飞书回复。")?;
+        let bypass = owners.bypass();
+        let origin = if bypass {
+            let origin = owners.resolve_origin(run).await;
+            if !private_origin(&origin) || !owners.is_run_authorized(run).await {
+                return Err("当前会话无法请求主人批准飞书回复。".into());
+            }
+            origin
+        } else {
+            owners
+                .resolve_destination_with_channel(run)
+                .await
+                .filter(|(origin, _)| private_origin(origin))
+                .ok_or("当前会话无法请求主人批准飞书回复。")?
+                .0
+        };
         let active = service.enabled()?;
         let client = active.client().await?;
         let view = client
@@ -387,65 +403,69 @@ impl Access {
         if let Some(reason) = owners.active_denial(run, &denial_key).await {
             return Err(reason.into());
         }
-        let target = LarkReplyTarget {
-            chat_name: &message.chat_name,
-            chat_id: &message.chat_id,
-            chat_mode: &message.chat_mode,
-            sender_name: &message.sender_name,
-            sender_id: &message.sender_id,
-            message_id: &message.message_id,
-            prepend_identity: prepend,
-            reply_text: &final_text,
-        };
-        let mut review = if let Some(judge) = owners.lark_judge()
-            && eligible_for_auto_reply(owners, run, &origin).await
-        {
-            let verdict = review_lark_reply(judge, ctx, &target).await;
-            if let Some(reason) = owners.active_denial(run, &denial_key).await {
-                return Err(reason.into());
-            }
-            verdict
-        } else {
-            LarkReplyReview::Ask { reason: None }
-        };
-        // The active conversation or live allowlist can change during either model call.
-        if review == LarkReplyReview::Allow
-            && (owners.active_origin(run) != origin
-                || !eligible_for_auto_reply(owners, run, &origin).await)
-        {
-            review = LarkReplyReview::Ask { reason: None };
-        }
-        if let LarkReplyReview::Ask { reason } = review {
-            let (origin, destination) = owners
-                .resolve_destination_with_channel(run)
-                .await
-                .filter(|(origin, _)| private_origin(origin))
-                .ok_or("审批期间飞书通道或会话权限已变更，请重新确认。")?;
-            let answer = request_reply_approval(
-                owners,
-                run,
-                &origin,
-                destination,
-                &target,
-                &message.content,
-                reason.as_deref(),
-            )
-            .await?;
-            match answer {
-                ApprovalChoice::Allow => (),
-                ApprovalChoice::Deny(note) => {
-                    owners.record_denial(run, denial_key, note.as_deref()).await;
-                    if let Some(reason) = note {
-                        return Err(format!("主人拒绝了飞书回复。{reason}").into());
-                    }
-                    return Err("主人未批准飞书回复。".into());
+        if !bypass {
+            let target = LarkReplyTarget {
+                chat_name: &message.chat_name,
+                chat_id: &message.chat_id,
+                chat_mode: &message.chat_mode,
+                sender_name: &message.sender_name,
+                sender_id: &message.sender_id,
+                message_id: &message.message_id,
+                prepend_identity: prepend,
+                reply_text: &final_text,
+            };
+            let mut review = if let Some(judge) = owners.lark_judge()
+                && eligible_for_auto_reply(owners, run, &origin).await
+            {
+                let verdict = review_lark_reply(judge, ctx, &target).await;
+                if let Some(reason) = owners.active_denial(run, &denial_key).await {
+                    return Err(reason.into());
                 }
-                _ => return Err("主人未批准飞书回复。".into()),
+                verdict
+            } else {
+                LarkReplyReview::Ask { reason: None }
+            };
+            // The active conversation or live allowlist can change during either model call.
+            if review == LarkReplyReview::Allow
+                && (owners.active_origin(run) != origin
+                    || !eligible_for_auto_reply(owners, run, &origin).await)
+            {
+                review = LarkReplyReview::Ask { reason: None };
+            }
+            if let LarkReplyReview::Ask { reason } = review {
+                let (origin, destination) = owners
+                    .resolve_destination_with_channel(run)
+                    .await
+                    .filter(|(origin, _)| private_origin(origin))
+                    .ok_or("审批期间飞书通道或会话权限已变更，请重新确认。")?;
+                let answer = request_reply_approval(
+                    owners,
+                    run,
+                    &origin,
+                    destination,
+                    &target,
+                    &message.content,
+                    reason.as_deref(),
+                )
+                .await?;
+                match answer {
+                    ApprovalChoice::Allow => (),
+                    ApprovalChoice::Deny(note) => {
+                        owners.record_denial(run, denial_key, note.as_deref()).await;
+                        if let Some(reason) = note {
+                            return Err(format!("主人拒绝了飞书回复。{reason}").into());
+                        }
+                        return Err("主人未批准飞书回复。".into());
+                    }
+                    _ => return Err("主人未批准飞书回复。".into()),
+                }
             }
         }
         if !owners.is_run_authorized(run).await || !service.is_current(&active) {
             return Err("审批期间飞书通道或会话权限已变更，请重新确认。".into());
         }
+        let message_id_for_audit = view.message.message_id.clone();
+        let chat_id_for_audit = view.message.chat_id.clone();
         let item = ActionableMessage {
             message: view.message,
             context: Vec::new(),
@@ -456,6 +476,25 @@ impl Access {
         } else {
             client.send_manual_reply(&item, &final_text).await?
         };
+        if bypass {
+            let status = match &outcome {
+                ReplyOutcome::Sent(_) => "sent",
+                ReplyOutcome::Blocked(_) => "blocked",
+            };
+            let _ = run
+                .tape
+                .event(
+                    "lark_reply",
+                    json!({
+                        "call_id": ctx.call.id,
+                        "message_id": message_id_for_audit,
+                        "chat_id": chat_id_for_audit,
+                        "basis": crate::policy::authorization::BYPASS_BASIS,
+                        "outcome": status,
+                    }),
+                )
+                .await;
+        }
         match outcome {
             ReplyOutcome::Sent(id) => Ok(format!("已发送飞书回复，消息 ID {id}。")),
             ReplyOutcome::Blocked(reason) => Err(format!("已取消飞书回复。{reason}").into()),

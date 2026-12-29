@@ -230,3 +230,164 @@ async fn native_action_validates_arguments_before_consuming_snapshot() {
         .to_string();
     assert!(!err.is_empty());
 }
+
+#[tokio::test]
+async fn subagent_bypass_approves_in_scope_files_and_keeps_path_scope_boundary() {
+    struct BypassSubagentModel {
+        allowed_dir: std::path::PathBuf,
+        in_file: std::path::PathBuf,
+        out_file: std::path::PathBuf,
+    }
+
+    #[async_trait]
+    impl Model for BypassSubagentModel {
+        async fn complete(
+            &self,
+            request: &LlmRequest,
+            _: &mut (dyn FnMut(Delta) + Send),
+        ) -> Result<LlmResponse, BoxError> {
+            let is_child = request
+                .messages
+                .iter()
+                .any(|m| matches!(m, Message::User(t) if t == "read both"));
+            if !is_child {
+                let has_tool_result = request
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, Message::Tool(_)));
+                if !has_tool_result {
+                    return Ok(LlmResponse {
+                        message: AssistantMessage {
+                            tool_calls: vec![ToolCall {
+                                id: "sub-1".into(),
+                                name: "subagent".into(),
+                                arguments: json!({
+                                    "tasks": [{
+                                        "label": "bypass-child",
+                                        "prompt": "read both",
+                                        "allowed_paths": [self.allowed_dir.to_string_lossy()],
+                                    }]
+                                }),
+                            }],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
+                return Ok(LlmResponse {
+                    message: AssistantMessage {
+                        content: "done".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            let tool_outputs: Vec<String> = request
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Tool(r) => Some(format!("{}={}", r.call_id, r.content)),
+                    _ => None,
+                })
+                .collect();
+            if tool_outputs.is_empty() {
+                return Ok(LlmResponse {
+                    message: AssistantMessage {
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "in".into(),
+                                name: "file_read".into(),
+                                arguments: json!({"path": self.in_file.to_string_lossy()}),
+                            },
+                            ToolCall {
+                                id: "out".into(),
+                                name: "file_read".into(),
+                                arguments: json!({"path": self.out_file.to_string_lossy()}),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            Ok(LlmResponse {
+                message: AssistantMessage {
+                    content: tool_outputs.join("\n---\n"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = Temp::new();
+    let allowed_dir = dir.0.join("allowed");
+    let outside_dir = dir.0.join("outside");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    let in_file = allowed_dir.join("in.txt");
+    let out_file = outside_dir.join("out.txt");
+    fs::write(&in_file, "INSIDE_OK").unwrap();
+    fs::write(&out_file, "OUTSIDE_SECRET").unwrap();
+
+    let model: Arc<dyn Model> = Arc::new(BypassSubagentModel {
+        allowed_dir: allowed_dir.clone(),
+        in_file: in_file.clone(),
+        out_file: out_file.clone(),
+    });
+    let mut settings = dir.settings(model.clone());
+    let mut policy = crate::test_support::local_policy(&dir.0);
+    policy.file_mode = crate::policy::ApprovalMode::Ask;
+    policy.bypass = true;
+    let owners = Arc::new(Owners::default().with_bypass(true));
+    settings.files = Some(cortana_files::Files::new(
+        cortana_files::FilesConfig {
+            home: Some(dir.0.clone()),
+            images_dir: settings.data_dir.join("file-images"),
+            ..Default::default()
+        },
+        Arc::new(crate::file_prompts::FileAuthorizer {
+            owners: owners.clone(),
+            policy: policy.clone(),
+        }),
+    ));
+    settings.file_delivery = Some((owners.clone(), policy));
+    let store = Arc::new(InMemoryTapeStore::default());
+    let app = Arc::new(
+        App::new(
+            model.clone(),
+            model,
+            store,
+            Memory::open(settings.data_dir.join("memory")).unwrap(),
+            settings,
+        )
+        .unwrap(),
+    );
+    owners.bind_app(&app);
+
+    let tape = app.agent.tape("desktop");
+    app.agent
+        .run(&tape, "run subagent", RunOptions::default())
+        .await
+        .unwrap();
+    let entries = tape.entries().await.unwrap();
+    let result = entries
+        .iter()
+        .find_map(|e| match &e.kind {
+            EntryKind::Message(Message::Tool(r)) => Some(r.content.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    let parsed: Value = serde_json::from_str(result).unwrap();
+    assert_eq!(parsed["results"][0]["status"], "completed", "{parsed}");
+    let reply = parsed["results"][0]["output"].as_str().unwrap();
+    assert!(
+        reply.contains("INSIDE_OK"),
+        "in-scope file should succeed via bypass: {reply}"
+    );
+    assert!(
+        reply.contains("PathNotInSubagentScope"),
+        "out-of-scope file must stay blocked under bypass: {reply}"
+    );
+    assert!(!reply.contains("OUTSIDE_SECRET"), "{reply}");
+}

@@ -208,6 +208,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
         "tape": DESKTOP_TAPE,
         "features": {
             "reply_to": true,
+            "bypass": config.bypass,
             "claude_code": config.claude_code.is_some(),
             "codex": config.codex.is_some(),
             "code_agent": {

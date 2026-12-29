@@ -48,7 +48,9 @@ function GrantFiles({ data, ready, reveal }: {
 }
 
 /** Shared by Settings and the in-conversation permission sheet. */
-export function PermissionGuide({ close, reply }: { close?: () => void; reply?: () => void }) {
+export function PermissionGuide({ close, reply, bypassActive = false }: {
+  close?: () => void; reply?: () => void; bypassActive?: boolean;
+}) {
   const { data, error, loading, refresh } = useResource(load);
   const [pending, setPending] = useState<MacPermission>();
   const [attempted, setAttempted] = useState<MacPermission[]>([]);
@@ -155,7 +157,7 @@ export function PermissionGuide({ close, reply }: { close?: () => void; reply?: 
         <GrantFiles data={status} ready={ready} reveal={(target) => void act({ action: 'reveal', target })} />}
     </>}
     <ErrorLine>{error ? '无法检查系统权限，请在 Mac 上重新检查。' : !ready && issue}</ErrorLine>
-    {status && <p className="permission-hint">{ready ? close ? '如需继续，请回到对话中回复原消息。' : '具体操作仍遵循原有审批规则。'
+    {status && <p className="permission-hint">{ready ? close ? '如需继续，请回到对话中回复原消息。' : bypassActive ? '系统权限由 macOS 独立管控；Cortana 内部工具审批当前处于全局 Bypass 模式。' : '具体操作仍遵循原有审批规则。'
       : waitingForDaemon ? '重新检查会读取后台进程的实际权限，不会中断正在执行的任务。'
       : opened ? '如果已开启但仍未生效，请按系统提示退出并重新打开对应应用。'
       : attempted.length ? '没有出现弹窗？点「打开设置」手动开启，返回后会自动检查。'
