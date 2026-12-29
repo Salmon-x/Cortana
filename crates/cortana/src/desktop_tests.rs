@@ -4603,7 +4603,7 @@ async fn lark_reply_shows_review_reason_and_respects_denial_until_the_next_owner
     for id in ["1", "2"] {
         fake.messages(
             &format!("oc_{id}"),
-            vec![lark_message(id, "ou_peer", "原文 <仅供主人查看>")],
+            vec![lark_message(id, "ou_peer", "收到 <项目通知> 了吗？")],
         );
     }
     let reply = |id: &str, text: &str| {
@@ -4649,7 +4649,7 @@ async fn lark_reply_shows_review_reason_and_respects_denial_until_the_next_owner
     let prompt = gui.event("prompt").await;
     let html = prompt["html"].as_str().unwrap();
     assert!(html.contains("原因：只要求起草， 请确认发送。"));
-    assert!(html.contains("原文 &lt;仅供主人查看&gt;"));
+    assert!(html.contains("收到 &lt;项目通知&gt; 了吗？"));
     assert!(html.contains("<pre>[Cortana 代答] 收到</pre>"));
     assert_eq!(
         prompt["buttons"],
@@ -4705,8 +4705,12 @@ async fn lark_reply_shows_review_reason_and_respects_denial_until_the_next_owner
             let [Message::User(raw)] = request.messages.as_slice() else {
                 panic!("missing payload")
             };
-            assert!(!raw.contains("仅供主人查看"));
-            let data: Value = serde_json::from_str(raw).unwrap();
+            let mut data: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                data["untrusted_incoming_message"].take(),
+                "收到 <项目通知> 了吗？"
+            );
+            assert!(!data.to_string().contains("项目通知"));
             assert_eq!(data["reply_text"], "[Cortana 代答] 收到");
             assert_eq!(
                 data["current_turn_owner_messages"]

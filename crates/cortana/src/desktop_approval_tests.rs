@@ -2569,6 +2569,7 @@ async fn shell_and_browser_review_share_verified_task_history_and_private_standi
         sender_name: "测试账号",
         sender_id: "sender",
         message_id: "message",
+        incoming_message: "收到消息了吗？",
         prepend_identity: false,
         reply_text: "收到",
     };

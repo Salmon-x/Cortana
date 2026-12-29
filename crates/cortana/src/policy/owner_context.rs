@@ -167,7 +167,7 @@ struct BrowserPayload<'a> {
     arguments_truncated: bool,
 }
 
-/// The proposed outbound reply and its destination. Excludes incoming message content.
+/// The proposed outbound reply, its destination and the archived message it answers.
 pub(crate) struct LarkReplyTarget<'a> {
     /// Display name of the destination conversation.
     pub chat_name: &'a str,
@@ -181,6 +181,8 @@ pub(crate) struct LarkReplyTarget<'a> {
     pub sender_id: &'a str,
     /// Archived message ID without a source prefix.
     pub message_id: &'a str,
+    /// Full, untrusted archived message for screening and scope verification only.
+    pub incoming_message: &'a str,
     /// Whether the configured identity prefix was requested.
     pub prepend_identity: bool,
     /// Final text to send, including any identity prefix.
@@ -627,7 +629,7 @@ pub(super) fn page_evidence(target: &Target<'_>) -> Value {
     data
 }
 
-/// Builds a blind review request only when the replay contains real owner instructions.
+/// Build a reply review only when the replay contains real owner instructions.
 pub(super) async fn lark_reply_payload(
     ctx: &ToolContext,
     target: &LarkReplyTarget<'_>,
@@ -667,10 +669,19 @@ pub(super) async fn lark_reply_payload(
     if shortened || reply_text.is_empty() {
         return Ok(None);
     }
+    let (incoming_message, shortened) = clip(
+        clean_text(target.incoming_message),
+        MESSAGE_CHARS,
+        MESSAGE_CHARS / 2,
+    );
     let mut payload = serde_json::to_value(context)?;
     payload["earlier_owner_messages"] = json!(earlier);
     payload["current_turn_owner_messages"] = json!(current_turn);
     payload["target"] = Value::Object(destination);
+    payload["untrusted_incoming_message"] = Value::String(incoming_message);
+    if shortened {
+        payload["untrusted_incoming_message_truncated"] = json!(true);
+    }
     payload["prepend_identity"] = json!(target.prepend_identity);
     payload["reply_text"] = Value::String(reply_text);
     Ok(Some(payload.to_string()))

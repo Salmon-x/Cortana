@@ -394,6 +394,7 @@ impl Access {
             sender_name: &message.sender_name,
             sender_id: &message.sender_id,
             message_id: &message.message_id,
+            incoming_message: &message.content,
             prepend_identity: prepend,
             reply_text: &final_text,
         };
@@ -427,7 +428,6 @@ impl Access {
                 &origin,
                 destination,
                 &target,
-                &message.content,
                 reason.as_deref(),
             )
             .await?;
@@ -469,7 +469,6 @@ async fn request_reply_approval(
     origin: &str,
     destination: Destination<'_>,
     target: &LarkReplyTarget<'_>,
-    original: &str,
     reason: Option<&str>,
 ) -> Result<ApprovalChoice, BoxError> {
     let final_text = target.reply_text;
@@ -486,7 +485,7 @@ async fn request_reply_approval(
         line(target.sender_name, 120),
         line(target.sender_id, 120),
         line(target.message_id, 120),
-        line(original, 300),
+        line(target.incoming_message, 300),
     );
     let hint = "仅批准这一次发送。回复文字表示拒绝。";
     let _wait = owners.blocking_approval_guard(run);

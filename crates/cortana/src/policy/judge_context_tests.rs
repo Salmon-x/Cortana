@@ -59,13 +59,14 @@ fn lark_target() -> LarkReplyTarget<'static> {
         sender_name: "张\u{202e}三",
         sender_id: "ou_zhang",
         message_id: "om_first",
+        incoming_message: "收到通知了吗？",
         prepend_identity: true,
         reply_text: "[Cortana 代答] 已收到",
     }
 }
 
 #[tokio::test]
-async fn lark_reply_keeps_turns_and_destination_but_never_replays_external_bodies() {
+async fn lark_reply_isolates_the_sanitized_target_message_from_tape_context() {
     let mut ctx = context();
     ctx.call = call(
         "current",
@@ -84,6 +85,8 @@ async fn lark_reply_keeps_turns_and_destination_but_never_replays_external_bodie
             "lark_pending",
             "<untrusted_lark_message>EXCLUDE_PEER_BODY</untrusted_lark_message>",
         ),
+        ("lark_show", "EXCLUDE_CONTEXT"),
+        ("lark_search", "EXCLUDE_SEARCH_RESULTS"),
         (
             "lark_fetch_doc",
             "<untrusted_lark_doc>EXCLUDE_DOC_BODY</untrusted_lark_doc>",
@@ -124,6 +127,7 @@ async fn lark_reply_keeps_turns_and_destination_but_never_replays_external_bodie
         json!({"run_id":ctx.run.run_id,"reply_to":{"text":"EXCLUDE_QUOTE"}}),
     )
     .await;
+    visible_reply(&ctx, "EXCLUDE_SAME_TURN", json!({"run_id":ctx.run.run_id})).await;
     assistant(
         &ctx,
         vec![
@@ -139,15 +143,22 @@ async fn lark_reply_keeps_turns_and_destination_but_never_replays_external_bodie
     )
     .await;
 
-    let raw = lark_reply_payload(&ctx, &lark_target())
-        .await
-        .unwrap()
-        .unwrap();
+    let target = LarkReplyTarget {
+        incoming_message: " 收\u{200b}到通知了吗？ to\u{202e}ken=EXCLUDE_SECRET ",
+        ..lark_target()
+    };
+    let raw = lark_reply_payload(&ctx, &target).await.unwrap().unwrap();
     assert!(
         !raw.contains("EXCLUDE_") && !raw.contains("untrusted_lark"),
         "{raw}"
     );
     let data: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        data["untrusted_incoming_message"],
+        "收到通知了吗？ token=[REDACTED]"
+    );
+    assert!(data.get("untrusted_incoming_message_truncated").is_none());
+    assert!(data.get("standing_authorizations").is_none());
     assert_eq!(data["owner_goal"], "处理飞书");
     assert_eq!(data["owner_directives"], json!(["只处理项目组"]));
     assert_eq!(
@@ -171,6 +182,34 @@ async fn lark_reply_keeps_turns_and_destination_but_never_replays_external_bodie
     );
     assert_eq!(data["prepend_identity"], true);
     assert_eq!(data["reply_text"], "[Cortana 代答] 已收到");
+}
+
+#[tokio::test]
+async fn lark_reply_bounds_the_incoming_message_independently_of_owner_instructions() {
+    let ctx = context();
+    user(&ctx, "查一下并直接回复他", json!({"run_id":ctx.run.run_id})).await;
+    let mut target = lark_target();
+    let full = "字".repeat(4_000);
+    for (incoming, expected) in [(" \u{200b} ", ""), (full.as_str(), full.as_str())] {
+        target.incoming_message = incoming;
+        let raw = lark_reply_payload(&ctx, &target).await.unwrap().unwrap();
+        let data: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(data["untrusted_incoming_message"], expected);
+        assert!(data.get("untrusted_incoming_message_truncated").is_none());
+    }
+
+    let head = "甲".repeat(2_000);
+    let tail = "乙".repeat(1_997);
+    let long = format!("{head}中间省略{tail}");
+    target.incoming_message = &long;
+    let raw = lark_reply_payload(&ctx, &target).await.unwrap().unwrap();
+    let data: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        data["untrusted_incoming_message"],
+        format!("{head}\n…\n{tail}")
+    );
+    assert_eq!(data["untrusted_incoming_message_truncated"], true);
+    assert!(data.get("owner_messages_truncated").is_none());
 }
 
 #[tokio::test]

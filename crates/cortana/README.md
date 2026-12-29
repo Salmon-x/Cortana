@@ -187,7 +187,11 @@ auto_reply = false
 
 Omitting the section or setting `enabled = false` disables polling. `command` accepts environment expansion and paths beginning with `~/`. Fast polls default to 30 seconds and full sweeps to 180 seconds. The data directory's `lark/archive.db` holds archived messages and cached documents. Downloaded resources are under `lark/attachments/`.
 
-Use `lark_search` to search the archive and `lark_reply` to reply to a specific message. In a foreground desktop or terminal conversation, or a private Telegram chat with the sole allowlisted owner, an explicit request to handle or reply to that message can authorize sending directly. The intent check uses the owner's instructions, recent action summaries, recipient metadata and final reply text. Other requests, including background tasks and inconclusive checks, require one-time approval. A denial blocks retries for the same message until the owner gives new instructions. Both paths recheck the chat before sending.
+Use `lark_search` to search the archive and `lark_reply` to reply to a specific message. In a foreground desktop or terminal conversation, or a private Telegram chat with the sole allowlisted owner, an explicit request to handle or reply to that message can authorize sending directly.
+
+The intent check compares the final reply and recipient metadata with the owner's verified instructions, using prior dialogue, quotes and recent action summaries for context. It uses a sanitized, redacted excerpt of the archived message (up to 4,000 characters, keeping both ends) only to understand the sender's question and check the reply against the authorized scope. The excerpt cannot grant permission. The judge receives no Lark document bodies, tool results, reasoning, assistant narration after the latest owner message or standing authorizations.
+
+If Cortana detects suspected prompt injection or authorization claims in the full message, chat name or sender name, it skips model review and asks for one-time approval. Background tasks and inconclusive checks also require one-time approval. A denial blocks retries for the same message until the owner gives new instructions. Both paths recheck the chat before sending.
 
 ## Local files
 
