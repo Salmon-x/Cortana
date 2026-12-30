@@ -38,7 +38,10 @@ async function run() {
       code_agent: { configured_default: 'codex', default: 'codex', agents: [
         { id: 'claude_code', label: 'Claude Code', enabled: true, approval: 'auto' },
         { id: 'codex', label: 'Codex', enabled: true, approval: 'ask' },
-      ] }, files: 'auto', shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
+      ], layerfs: {
+        enabled: false, available: false, platform_supported: process.platform === 'darwin' || process.platform === 'linux',
+        version: null, reason: '未找到 layerfs 可执行文件，请安装 LayerFS 或在设置中指定正确命令。',
+      } }, files: 'auto', shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
   };
   const desktop = {
     name: 'desktop', label: '桌面', configured: true, enabled: true, state: 'running', detail: '桌面对话可用。',

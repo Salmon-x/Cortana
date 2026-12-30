@@ -198,6 +198,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
         &config.data_dir
     })?;
     let policy = config.code_agent_policy();
+    let layerfs_status = crate::layerfs::LayerfsAvailability::probe(&config.layerfs);
     let mut status = json!({
         "protocol": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
@@ -217,7 +218,8 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
                 "agents": CODE_AGENTS.iter().map(|agent| {
                     let approval = policy.approval(agent.id);
                     json!({"id":agent.id, "label":agent.label, "enabled":approval.is_some(), "approval":approval})
-                }).collect::<Vec<_>>()
+                }).collect::<Vec<_>>(),
+                "layerfs": layerfs_status,
             },
             "files": config.files.as_ref().map(|_| config.local_policy.file_mode.name()),
             "shell": config.shell.as_ref().map(|shell| shell.approval.mode().name()),

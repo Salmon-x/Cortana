@@ -117,6 +117,8 @@ pub(super) struct AppSettings {
     pub codex: Option<Codex>,
     /// Active Codex permission mode for tool guidance.
     pub codex_approval: Option<crate::config::ClaudeCodeApproval>,
+    /// Optional LayerFS workspace backend manager (`[code_agent.layerfs]`).
+    pub layerfs: Option<crate::layerfs::LayerfsManager>,
     pub files: Option<Files>,
     pub file_delivery: Option<(Arc<Owners>, crate::policy::LocalPolicy)>,
     pub shell: Option<Shell>,
@@ -210,7 +212,15 @@ impl App {
         mut settings: AppSettings,
     ) -> Result<Self, BoxError> {
         let attachments = AttachmentStore::new(&settings.data_dir)?;
-        let code_agents = Arc::new(CodeAgentDispatcher::new(&settings, store.clone()));
+        let layerfs_enabled = settings
+            .layerfs
+            .as_ref()
+            .is_some_and(crate::layerfs::LayerfsManager::enabled);
+        let code_agents = Arc::new(CodeAgentDispatcher::new(
+            &settings,
+            store.clone(),
+            settings.layerfs.clone(),
+        ));
         let tool_policy = Arc::new(ToolPolicy::new(&settings, code_agents.policy)?);
         let task_progress = TaskTracker::default();
         let (subagent, _owners) = crate::subagents::install(
@@ -346,7 +356,7 @@ impl App {
             .hook(Arc::new(ReplyContext))
             .hook(LoopGuard::wrap_up().hook())
             .hook(Arc::new(approvals.clone()));
-        if code_agents.policy.effective_default().is_some() {
+        if code_agents.policy.effective_default().is_some() || layerfs_enabled {
             // The kernel sorts static tools by name. A source preserves preference order.
             builder = builder
                 .hook(code_agents.clone())

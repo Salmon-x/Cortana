@@ -289,9 +289,13 @@ fn remove_assignment(doc: &mut DocumentMut, path: &[String]) -> Result<bool, Err
         };
         item = next;
     }
-    // The Code Agent preference has no enablement semantics. Removing its
-    // empty header like an assignment also preserves the header comments.
-    let empty_preference = path == ["code_agent"] && item.as_table().is_some_and(Table::is_empty);
+    // The Code Agent preference and LayerFS tables have no bare-header enablement semantics.
+    // Removing empty headers like an assignment also preserves the header comments.
+    let path_refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    let empty_preference = matches!(
+        path_refs.as_slice(),
+        ["code_agent"] | ["code_agent", "layerfs"]
+    ) && item.as_table().is_some_and(Table::is_empty);
     let Some(span) = item.span().filter(|_| item.is_value() || empty_preference) else {
         return Ok(false);
     };
@@ -342,15 +346,28 @@ fn apply(doc: &mut DocumentMut, edit: Edit) -> Result<(), Error> {
         }
         value => (path, value),
     };
-    let clear_preference = path == ["code_agent", "default"] && value.is_null();
+    let clear_code_agent = path.first().map(String::as_str) == Some("code_agent")
+        && path.len() >= 2
+        && value.is_null();
     set_field(doc, &path, value)?;
-    if clear_preference
-        && doc
+    if clear_code_agent {
+        if path.len() >= 3
+            && path[1] == "layerfs"
+            && doc
+                .get("code_agent")
+                .and_then(|item| item.get("layerfs"))
+                .and_then(Item::as_table_like)
+                .is_some_and(|table| table.is_empty())
+        {
+            remove_assignment(doc, &["code_agent".into(), "layerfs".into()])?;
+        }
+        if doc
             .get("code_agent")
             .and_then(Item::as_table_like)
             .is_some_and(|table| table.is_empty())
-    {
-        remove_assignment(doc, &["code_agent".into()])?;
+        {
+            remove_assignment(doc, &["code_agent".into()])?;
+        }
     }
     Ok(())
 }

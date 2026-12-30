@@ -1,6 +1,7 @@
 import { isWindows, revealLabel } from '../platform';
 import { useCallback, useState } from 'react';
 import type { BackendState, Preferences } from '../../shared/desktop.js';
+import type { LayerfsStatus } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, CopyButton, ErrorLine, Fields, Icon, PresenceMark, useResource, type Notify } from '../components';
 import { codeAgentSummary } from '../configuration';
@@ -10,6 +11,18 @@ const loadLogs = () => api.logs();
 const phases = { starting: '正在启动', ready: '已连接', fatal: '启动失败', exited: '已断开', stopping: '正在停止' };
 const fileModes = { auto: '普通读取直接允许', ask: '每次询问', allow: '直接允许' };
 const shellModes = { auto: '自动判断', ask: '每次询问', allow: '直接允许' };
+
+function layerfsSummary(layerfs?: LayerfsStatus): string {
+  if (!layerfs) return '已关闭（默认）';
+  if (layerfs.enabled) {
+    return layerfs.available
+      ? '已开启' + (layerfs.version ? ' · v' + layerfs.version : '')
+      : '已开启 · 依赖不可用';
+  }
+  return layerfs.available
+    ? '已关闭（依赖可用' + (layerfs.version ? ' v' + layerfs.version : '') + '）'
+    : '已关闭（默认）';
+}
 
 export interface BypassControl {
   enabled: boolean;
@@ -105,6 +118,7 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
         ['版本', status.version + ' · 协议 ' + status.protocol], ['模型', status.model], ['时区', 'UTC' + status.timezone],
         ['全局 Bypass', status.features.bypass ? '已开启' : '已关闭'],
         ['Code Agent', codeAgentSummary(status.features)],
+        ['LayerFS', layerfsSummary(status.features.code_agent?.layerfs)],
         ['文件读写', status.features.files ? fileModes[status.features.files] : '未启用'],
         ['Shell', status.features.shell ? shellModes[status.features.shell] : '未启用'],
         ['MCP', status.features.mcp ? '已启用' : '未启用'],

@@ -125,3 +125,34 @@ it('keeps the preferred agent during a pending removal and restores redacted set
   expect(actions.textContent).not.toContain('保存更改');
   expect(panel.textContent).toContain('已隐藏整组内容');
 });
+
+it('parses features.code_agent.layerfs and renders the LayerFS settings card under Code Agent', async () => {
+  const layerfs = {
+    enabled: false, available: false, platform_supported: true, version: null,
+    reason: '未找到 layerfs 可执行文件，请安装 LayerFS 或在设置中指定正确命令。',
+  };
+  const withLayerfs = readStatus({ protocol: 4, features: { code_agent: { ...code_agent, layerfs } } });
+  expect(withLayerfs.features.code_agent?.layerfs).toEqual(layerfs);
+
+  const settings = { model: { name: 'offline' }, claude_code: {}, codex: {} };
+  bridge.configuration.mockResolvedValue({ ok: true, snapshot: { settings, revision: 'v1', default_prompt: '' } });
+  bridge.request.mockResolvedValue(withLayerfs);
+  await act(async () => root.render(createElement(SettingsScreen, {
+    backend: { phase: 'ready', status: withLayerfs, configPath: '', generation: 1, pid: null, error: null,
+      channels: null, proxyConfigured: false, retryAt: null, stoppingChannels: false },
+    prefs: { theme: 'system', sidebarCollapsed: false, sidebarWidth: 220, activityRailWidth: 300,
+      notifications: false, globalShortcut: false, openAtLogin: false, confirmQuit: false },
+    guard: { current: null }, entry: { page: 'code_agent' }, saved: vi.fn(), restart: vi.fn(), restarting: false,
+    needsRestart: false, actions, notify: vi.fn(), save: vi.fn(), openChannels: vi.fn(), now: 0, loginItemAvailable: false,
+  })));
+  const card = panel.querySelector<HTMLElement>('section[aria-label="LayerFS"]')!;
+  expect(card).toBeTruthy();
+  expect(card.textContent).toContain('已关闭（默认）');
+  expect(card.textContent).toContain('缺少依赖');
+  const toggle = card.querySelector<HTMLInputElement>('input[role="switch"]')!;
+  expect(toggle.checked).toBe(false);
+  act(() => toggle.click());
+  expect(card.textContent).toContain('待保存开启');
+  expect(actions.textContent).toContain('保存更改');
+});
+

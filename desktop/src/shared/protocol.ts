@@ -12,10 +12,19 @@ export interface CodeAgent {
   label: string;
   enabled: boolean;
 }
+export interface LayerfsStatus {
+  enabled: boolean;
+  available: boolean;
+  platform_supported: boolean;
+  version: string | null;
+  reason: string | null;
+}
+
 export interface CodeAgentStatus {
   configured_default: string | null;
   default: string | null;
   agents: (CodeAgent & { approval: 'auto' | 'ask' | null })[];
+  layerfs?: LayerfsStatus;
 }
 
 export interface Status {
@@ -615,6 +624,18 @@ function approvalMode(value: unknown) {
   return value === 'auto' || value === 'ask' || value === 'allow' ? value : null;
 }
 
+function readLayerfs(value: unknown): LayerfsStatus | undefined {
+  const data = record(value);
+  if (!data) return;
+  return {
+    enabled: data.enabled === true,
+    available: data.available === true,
+    platform_supported: data.platform_supported !== false,
+    version: asText(data.version),
+    reason: asText(data.reason),
+  };
+}
+
 function readCodeAgents(value: unknown): CodeAgentStatus | undefined {
   const data = record(value);
   if (!Array.isArray(data?.agents)) return;
@@ -629,7 +650,13 @@ function readCodeAgents(value: unknown): CodeAgentStatus | undefined {
     const approval = enabled && (agent.approval === 'ask' || agent.approval === 'auto') ? agent.approval : null;
     agents.push({ id: key, label, enabled, approval });
   }
-  return { configured_default: id(data.configured_default), default: id(data.default), agents };
+  const layerfs = readLayerfs(data.layerfs);
+  return {
+    configured_default: id(data.configured_default),
+    default: id(data.default),
+    agents,
+    ...(layerfs && { layerfs }),
+  };
 }
 
 export function readStatus(value: unknown): Status {

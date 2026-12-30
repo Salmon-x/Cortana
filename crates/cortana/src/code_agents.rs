@@ -1,21 +1,26 @@
 //! Code Agent discovery, preference and pre-execution routing.
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use async_trait::async_trait;
 use cortana_claude_code::ClaudeCode;
 use cortana_codex::Codex;
 use cortana_core::{
     BoxError, EntryKind, Hook, Message, RunContext, TapeEntry, TapeStore, Tool, ToolCall,
-    ToolDecision,
+    ToolDecision, ToolResult,
 };
 use cortana_live::{is_task, task_id, thread};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     app::{AppSettings, strip_interjection_frame},
     config::ClaudeCodeApproval,
+    layerfs::LayerfsManager,
     policy::owner_context,
 };
 
@@ -828,10 +833,16 @@ pub(crate) struct CodeAgentDispatcher {
     pub policy: CodeAgentPolicy,
     claude_code: Option<ClaudeCode>,
     codex: Option<Codex>,
+    layerfs: Option<LayerfsManager>,
+    in_flight: Mutex<HashMap<String, (CodeAgentId, String)>>,
 }
 
 impl CodeAgentDispatcher {
-    pub(crate) fn new(settings: &AppSettings, store: Arc<dyn TapeStore>) -> Self {
+    pub(crate) fn new(
+        settings: &AppSettings,
+        store: Arc<dyn TapeStore>,
+        layerfs: Option<LayerfsManager>,
+    ) -> Self {
         Self {
             store,
             policy: CodeAgentPolicy {
@@ -847,17 +858,87 @@ impl CodeAgentDispatcher {
             },
             claude_code: settings.claude_code.clone(),
             codex: settings.codex.clone(),
+            layerfs,
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
     pub(crate) fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.policy
+        let mut out: Vec<Arc<dyn Tool>> = self
+            .policy
             .enabled()
             .flat_map(|agent| match agent.id {
                 CodeAgentId::ClaudeCode => self.claude_code.as_ref().unwrap().tools(),
                 CodeAgentId::Codex => self.codex.as_ref().unwrap().tools(),
             })
-            .collect()
+            .collect();
+        if let Some(layerfs) = &self.layerfs {
+            out.extend(layerfs.tools());
+        }
+        out
+    }
+
+    async fn session_cwd(&self, id: CodeAgentId, session: &str) -> Option<PathBuf> {
+        let items = self.sessions(id).await.ok()?;
+        items.into_iter().find_map(|item| {
+            (item["id"].as_str() == Some(session))
+                .then(|| item["cwd"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+    }
+
+    async fn prepare_layerfs(&self, called: &CodeAgentSpec, call: &mut ToolCall) -> ToolDecision {
+        let Some(layerfs) = self.layerfs.as_ref().filter(|l| l.enabled()) else {
+            return ToolDecision::Proceed;
+        };
+        if let Some(session) = call.arguments["session"].as_str() {
+            let recorded_cwd = self.session_cwd(called.id, session).await;
+            return match layerfs
+                .prepare_resume_session(called.id, session, recorded_cwd.as_deref())
+                .await
+            {
+                Ok(ws_id) => {
+                    self.in_flight
+                        .lock()
+                        .unwrap()
+                        .insert(call.id.clone(), (called.id, ws_id));
+                    ToolDecision::Proceed
+                }
+                Err(err) => ToolDecision::Deny(format!(
+                    "LayerFS 工作区续接失败（已阻止直接操作原目录）：{err}"
+                )),
+            };
+        }
+        let Some(cwd_str) = call.arguments["cwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolDecision::Deny(
+                "已启用 LayerFS 工作区隔离，开启新会话必须提供有效的绝对路径 `cwd`（已阻止直接操作原目录）。"
+                    .into(),
+            );
+        };
+        let cwd = Path::new(cwd_str);
+        if !cwd.is_absolute() {
+            return ToolDecision::Deny(format!(
+                "已启用 LayerFS 工作区隔离，`cwd` 必须是绝对路径：{cwd_str}"
+            ));
+        }
+        let title = call.arguments["title"].as_str();
+        match layerfs.prepare_new_session(cwd, title).await {
+            Ok((ws_id, effective_cwd)) => {
+                call.arguments["cwd"] = json!(effective_cwd);
+                self.in_flight
+                    .lock()
+                    .unwrap()
+                    .insert(call.id.clone(), (called.id, ws_id));
+                ToolDecision::Proceed
+            }
+            Err(err) => ToolDecision::Deny(format!(
+                "LayerFS 工作区准备失败（已阻止直接操作原目录）：{err}"
+            )),
+        }
     }
 
     async fn owner_intent(&self, run: &RunContext) -> Result<AgentIntent, BoxError> {
@@ -1072,6 +1153,42 @@ impl Hook for CodeAgentDispatcher {
             // The tools distinguish omitted session IDs from empty strings.
             call.arguments["session"] = Value::Null;
         }
+        let decision = self.route_agent_call(run, called, call).await?;
+        if decision != ToolDecision::Proceed {
+            return Ok(decision);
+        }
+        Ok(self.prepare_layerfs(called, call).await)
+    }
+
+    async fn after_tool_call(
+        &self,
+        _run: &RunContext,
+        call: &ToolCall,
+        result: &ToolResult,
+    ) -> Result<(), BoxError> {
+        let Some((agent, ws_id)) = self.in_flight.lock().unwrap().remove(&call.id) else {
+            return Ok(());
+        };
+        let Some(layerfs) = self.layerfs.as_ref().filter(|l| l.enabled()) else {
+            return Ok(());
+        };
+        let session_id = serde_json::from_str::<Value>(&result.content)
+            .ok()
+            .and_then(|v| v.get("session").and_then(Value::as_str).map(str::to_owned));
+        layerfs
+            .finish_code_agent_turn(&ws_id, agent, session_id.as_deref())
+            .await;
+        Ok(())
+    }
+}
+
+impl CodeAgentDispatcher {
+    async fn route_agent_call(
+        &self,
+        run: &RunContext,
+        called: &CodeAgentSpec,
+        call: &ToolCall,
+    ) -> Result<ToolDecision, BoxError> {
         if let Some(session) = call.arguments["session"].as_str() {
             let owner = self.session_owner(called.id, session).await?;
             if is_task(run) {

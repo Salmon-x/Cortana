@@ -3,11 +3,11 @@ import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type RefObject,
 } from 'react';
 import type { ConfigEdit, ConfigSnapshot, ConfigTable, ConfigValue } from '../../shared/desktop.js';
-import type { Channels } from '../../shared/protocol.js';
+import type { Channels, LayerfsStatus } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, Confirm, ErrorLine, HeaderActions, Icon, type Notify } from '../components';
 import {
-  agentGroups, agentSelection, categories, codeAgents, firstIssue, groups, isOptionalSection, isTable, matchingSettings, nameIssue, serverGroups,
+  agentGroups, agentSelection, categories, codeAgents, firstIssue, groups, isOptionalSection, isTable, layerfsPathFields, matchingSettings, nameIssue, serverGroups,
   settingsChanges, tableAt, valueAt, withField, type SettingsPage, type SettingsTarget,
 } from '../configuration';
 import { GeneralSettings } from './settings';
@@ -87,6 +87,68 @@ function CodeAgentList({ draft, original, open }: {
         <Icon name="down" />
       </button>;
     })}
+  </section>;
+}
+
+function LayerfsSection({ section, status, requestedField }: {
+  section: { data: ConfigTable; original: ConfigTable; change: (path: string[], value: ConfigValue | undefined) => void; defaultPrompt: string };
+  status?: LayerfsStatus; requestedField?: string;
+}) {
+  const draftLayerfs = tableAt(section.data, ['code_agent', 'layerfs']);
+  const origLayerfs = tableAt(section.original, ['code_agent', 'layerfs']);
+  const enabled = draftLayerfs.enabled === true;
+  const saved = origLayerfs.enabled === true;
+  const active = status?.enabled === true;
+  const dirty = enabled !== saved;
+  const pendingRestart = status !== undefined && saved !== active;
+  const badge = dirty
+    ? { text: enabled ? '待保存开启' : '待保存关闭', tone: enabled ? 'accent' : '' }
+    : pendingRestart
+      ? { text: saved ? '已保存开启 · 重启后端后生效' : '已保存关闭 · 重启后端后生效', tone: saved ? 'accent' : '' }
+      : active
+        ? { text: '当前后端已开启', tone: 'accent' }
+        : { text: '已关闭（默认）', tone: '' };
+  const hasCustomPaths = ['command', 'root', 'mount_root'].some((key) => typeof draftLayerfs[key] === 'string' && draftLayerfs[key] !== '');
+  const targetedPath = !!requestedField && requestedField.startsWith('code_agent.layerfs.') && requestedField !== 'code_agent.layerfs.enabled';
+  const [pathsOpen, setPathsOpen] = useState(enabled || hasCustomPaths || targetedPath);
+  useEffect(() => {
+    if (targetedPath) setPathsOpen(true);
+  }, [targetedPath]);
+  const toggleEnabled = (checked: boolean) => {
+    const origRaw = valueAt(section.original, ['code_agent', 'layerfs', 'enabled']);
+    section.change(['code_agent', 'layerfs', 'enabled'], origRaw === undefined && !checked ? undefined : checked);
+  };
+
+  return <section className="surface config-group layerfs-settings" aria-label="LayerFS">
+    <header className="row-heading card-header">
+      <div className="grow"><h3>LayerFS</h3><p className="meta">可选工作区后端 · 修改保存并重启后端后生效</p></div>
+      <Badge tone={badge.tone as '' | 'accent'}>{badge.text}</Badge>
+    </header>
+    <label className="setting-row" data-field="code_agent.layerfs.enabled">
+      <span>启用 LayerFS 工作区<small>默认关闭，关闭并重启后端后完全恢复原流程。开启后由 Cortana 统一管理工作区创建、基线复用、并行 CoW 分叉、阶段快照回退、冲突检查与安全交付，Claude Code 与 Codex 均可在受管目录中工作。</small></span>
+      <input type="checkbox" role="switch" aria-label="启用 LayerFS 工作区" checked={enabled}
+        onChange={(event) => toggleEnabled(event.target.checked)} />
+    </label>
+    {status && <div className="layerfs-status" role="status">
+      <Badge tone={status.available ? 'accent' : !status.platform_supported ? 'danger' : ''}>
+        {status.available ? '依赖可用' + (status.version ? ' · v' + status.version : '') : !status.platform_supported ? '平台不支持' : '缺少依赖'}
+      </Badge>
+      <span className="meta">
+        {status.available
+          ? '本机 LayerFS 可执行文件已就绪，可用于并行隔离工作区与基线复用。'
+          : status.reason || '未找到 layerfs 可执行文件，开启后将拒绝执行而不会静默退回原目录。'}
+      </span>
+    </div>}
+    <p className="layerfs-boundaries">
+      安全边界：导入项目时自动过滤 .gitignore、凭据与敏感文件；依赖缺失或挂载异常时直接拒绝执行，绝不静默退回原目录写入；工作区默认挂载在数据目录之外。
+    </p>
+    <details className="layerfs-paths" open={pathsOpen} onToggle={(event) => setPathsOpen(event.currentTarget.open)}>
+      <summary className="row-heading">
+        <span className="grow">命令与目录设置（可选）</span>
+        <Icon name="down" />
+      </summary>
+      <FieldGroups {...section} groups={[{ ...layerfsPathFields, title: '' }]} />
+    </details>
   </section>;
 }
 
@@ -404,8 +466,10 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
               <FieldGroups {...section} groups={agentSpec ? agentGroups(agentSpec)
                 : server ? serverGroups(server, tableAt(servers, [server]))
                 : page === 'code_agent' ? [{ ...groups.code_agent[0], detail: selection.detail }] : groups[page]} />
-              {page === 'code_agent' && !agentSpec && <CodeAgentList draft={draft} original={original}
-                open={(id) => navigate({ page, agent: id })} />}
+              {page === 'code_agent' && !agentSpec && <>
+                <CodeAgentList draft={draft} original={original} open={(id) => navigate({ page, agent: id })} />
+                <LayerfsSection section={section} status={backend.status?.features.code_agent?.layerfs} requestedField={requestedField} />
+              </>}
             </>}
           </fieldset>}
       </div>

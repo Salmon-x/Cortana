@@ -56,11 +56,11 @@ impl FilePattern {
         }
     }
 
-    pub(super) fn asks(&self, display: &Path, resolved: &Path) -> bool {
+    pub(crate) fn asks(&self, display: &Path, resolved: &Path) -> bool {
         self.matches(&lexical(&self.path), &lexical(display)) || self.allows(resolved)
     }
 
-    pub(super) fn allows(&self, resolved: &Path) -> bool {
+    pub(crate) fn allows(&self, resolved: &Path) -> bool {
         // A symlink inside an allowed subtree must not authorize an unrelated target.
         resolve(&self.path).is_ok_and(|root| self.matches(&root, resolved))
     }

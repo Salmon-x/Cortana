@@ -47,6 +47,10 @@ impl ToolPolicy {
             .file_delivery
             .as_ref()
             .is_some_and(|(owners, policy)| owners.bypass() || policy.bypass);
+        let layerfs_enabled = settings
+            .layerfs
+            .as_ref()
+            .is_some_and(crate::layerfs::LayerfsManager::enabled);
         let guidance = |lark| {
             guidance(
                 bypass,
@@ -54,6 +58,7 @@ impl ToolPolicy {
                 has_shell,
                 settings.shell_approval,
                 agents,
+                layerfs_enabled,
                 files_mode,
                 settings.mcp.is_some(),
                 settings.mcp.as_ref().is_some_and(Mcp::has_site_servers),
@@ -126,6 +131,7 @@ fn guidance(
     has_shell: bool,
     shell_approval: Option<crate::policy::ApprovalMode>,
     agents: CodeAgentPolicy,
+    layerfs_enabled: bool,
     files_mode: Option<crate::policy::ApprovalMode>,
     has_mcp: bool,
     has_browser: bool,
@@ -251,6 +257,18 @@ fn guidance(
         if agents.codex.is_some() {
             prompt.push_str(" Codex approvals are single-use.");
         }
+    }
+    if layerfs_enabled {
+        prompt.push_str(
+            "\n- LayerFS workspace isolation is enabled (`[code_agent.layerfs].enabled = true`) for both Claude Code and Codex. \
+             Use `layerfs_workspace` to centrally manage isolated CoW workspaces: `create` imports a repository safely (excluding credentials, `.gitignore` artifacts, and unsafe links), \
+             `baseline_commit` saves prepared dependencies/build caches as a shared CoW baseline, `fork` opens parallel isolated workspaces from that baseline or a snapshot, \
+             `snapshot` and `restore` checkpoint and roll back stage state (including untracked files) while keeping the same mount path for session continuation, \
+             `diff` previews deliverable changes and conflicts against the source repository, `deliver` applies the selected result safely with conflict checks and approval, \
+             `recover` restores lost host mounts or rolls back interrupted deliveries after crashes, and `cleanup` reclaims unused workspaces/projects. \
+             Passing a source directory directly to `claude_code` or `codex` automatically mounts an isolated LayerFS workspace instead of writing to the source directory; \
+             if LayerFS is unavailable, calls fail explicitly without falling back to the original directory. Always deliver the chosen workspace via `layerfs_workspace` (`deliver`) before cleaning up.",
+        );
     }
     prompt.push_str("\n- Use `subagent` to work on independent pages, background windows or scoped files in parallel. Give each child its own target. Use macos_ui with a fresh window snapshot for background Mac input when available.");
     if has_shell {
@@ -406,6 +424,16 @@ impl FileToolGuard {
                 ManagedBy::ClaudeCode,
             )?);
         }
+        paths.push(GuardedPath::new(
+            data.join("layerfs-workspaces.json"),
+            false,
+            ManagedBy::Layerfs,
+        )?);
+        paths.push(GuardedPath::new(
+            data.join("layerfs"),
+            true,
+            ManagedBy::Layerfs,
+        )?);
         Ok(Self {
             config: FilesConfig {
                 home: settings.home.clone(),
@@ -499,6 +527,7 @@ enum ManagedBy {
     PendingWork,
     ClaudeCode,
     Codex,
+    Layerfs,
     LarkArchive,
     LarkAttachments,
 }
@@ -533,6 +562,9 @@ impl ManagedBy {
             }
             Self::ClaudeCode => {
                 "Use `claude_code_sessions` and `claude_code` instead of file tools for Claude Code sessions."
+            }
+            Self::Layerfs => {
+                "Use `layerfs_workspace` instead of file tools for Cortana's LayerFS workspace ledger and internal store."
             }
         }
     }
@@ -618,6 +650,7 @@ mod tests {
                     claude_code: claude.then_some(ClaudeCodeApproval::Ask),
                     codex: codex.then_some(ClaudeCodeApproval::Auto),
                 },
+                false,
                 None,
                 false,
                 false,
@@ -644,6 +677,7 @@ mod tests {
                 claude_code: Some(ClaudeCodeApproval::Auto),
                 codex: Some(ClaudeCodeApproval::Ask),
             },
+            true,
             None,
             false,
             false,
@@ -652,6 +686,7 @@ mod tests {
         assert!(guide.contains("default Code Agent is `codex`"));
         assert!(guide.contains("For Codex, Cortana asks the owner"));
         assert!(guide.contains("For Claude Code, Cortana automatically reviews"));
+        assert!(guide.contains("`layerfs_workspace`"));
     }
 
     #[test]
@@ -663,6 +698,7 @@ mod tests {
                 false,
                 None,
                 CodeAgentPolicy::default(),
+                false,
                 None,
                 false,
                 false,
@@ -691,6 +727,7 @@ mod tests {
                 claude_code: Some(ClaudeCodeApproval::Ask),
                 ..Default::default()
             },
+            false,
             Some(ApprovalMode::Allow),
             true,
             true,
@@ -723,6 +760,7 @@ mod tests {
             false,
             None,
             CodeAgentPolicy::default(),
+            false,
             None,
             false,
             false,

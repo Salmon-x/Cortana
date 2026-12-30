@@ -371,6 +371,7 @@ pub(crate) fn bound_owners(
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
+                layerfs: None,
                 files: None,
                 file_delivery: None,
                 shell: None,
