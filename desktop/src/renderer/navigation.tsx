@@ -128,6 +128,7 @@ function ViewLink({ page, links, shortcuts = false }: { page: View; links: Navig
   const ariaKeys = ariaShortcut(baseKey)
     + (page === 'settings' ? ' ' + ariaShortcut(',') : page === 'records' ? ' ' + ariaShortcut('F') : '');
   return <button type="button" className="menu-item" aria-current={view === page ? 'page' : undefined}
+    data-section-start={shortcuts && (page === 'mcp' || page === 'settings') || undefined}
     aria-label={label} aria-description={badge?.count ? `${badge.count} ${badge.label}` : undefined}
     aria-keyshortcuts={ariaKeys}
     title={`${label} · ${keys}`} onClick={() => navigate(page)}>
@@ -154,7 +155,7 @@ function RecentResultsSection({ results, timezone, onJump, onKeyDown }: {
         title={`${day} ${time} · ${title}`}>
         <Icon name="result" />
         <span className="result-title">{title}</span>
-        <span className="result-meta">{taskId != null && `#${taskId} · `}{shortDay} {time}</span>
+        <span className="result-meta">{taskId != null && `#${taskId} · `}<time dateTime={new Date(at).toISOString()}>{shortDay} {time}</time></span>
       </button>;
     })}
   </section>;

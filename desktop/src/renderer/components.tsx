@@ -46,6 +46,7 @@ const iconPaths = {
   refresh: <><path d="M19.5 12a7.5 7.5 0 1 1-2-5.1L19.5 9m0-4v4h-4"/></>,
   arrow: <path d="M6 12h12m-5-5 5 5-5 5"/>,
   reply: <path d="m10 5-7 6 7 6v-4c5.3 0 8.3 1.5 11 5.6C20.5 11.8 16.8 8.7 10 8.7Z"/>,
+  lock: <><rect x="5" y="10" width="14" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></>,
   shield: <path d="M12 3.8 19 7v5c0 4.1-2.8 6.7-7 8.4-4.2-1.7-7-4.3-7-8.4V7l7-3.2Zm-2.7 8.4 1.7 1.7 3.7-3.8"/>,
   check: <path d="m6 12 4 4 8-8"/>,
   down: <path d="m6 9 6 6 6-6"/>,
@@ -76,8 +77,8 @@ export function Badge({ children, tone = '' }: { children: ReactNode; tone?: 'ac
   return <span className={`badge ${tone}`}>{children}</span>;
 }
 
-export function Empty({ children }: { children: ReactNode }) {
-  return <p className="empty-state">{children}</p>;
+export function Empty({ children, loading = false }: { children: ReactNode; loading?: boolean }) {
+  return <p className="empty-state" role={loading ? 'status' : undefined}>{children}</p>;
 }
 
 export function ErrorLine({ children }: { children: ReactNode }) {
@@ -205,12 +206,12 @@ export function Confirm({ title, children, action, cancelLabel = '返回', onCan
   const ref = useRef<HTMLDialogElement>(null);
   const heading = useId();
   useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog className="confirm" ref={ref} aria-labelledby={heading} onCancel={(event) => {
+  return <dialog className="confirm" ref={ref} aria-labelledby={heading} aria-describedby={heading + '-detail'} onCancel={(event) => {
     event.preventDefault();
     onCancel();
   }}>
     <h2 id={heading}>{title}</h2>
-    <p>{children}</p>
+    <p id={heading + '-detail'}>{children}</p>
     <div className="actions end">
       <button className="button" autoFocus onClick={onCancel}>{cancelLabel}</button>
       <button className="button danger" onClick={onConfirm}>{action}</button>

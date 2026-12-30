@@ -99,7 +99,7 @@ export function PermissionGuide({ close, reply, bypassActive = false }: {
         <p>{!ready ? '系统设置 → 隐私与安全' : daemon ? '当前使用命令行版的后台进程，无需再找 Peekaboo.app。'
           : '你可以随时在系统设置中撤销权限。'}</p>
       </div>
-      <span className="permission-count" role="status">{loading ? '检查中…' : unknown ? '待确认'
+      <span className="permission-count" data-ready={ready && !loading || undefined} role="status">{loading ? '检查中…' : unknown ? '待确认'
         : daemon ? `后台可用 ${count}/2` : `已开启 ${count}/2`}</span>
     </header>
     {status && <>

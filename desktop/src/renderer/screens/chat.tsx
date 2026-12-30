@@ -11,7 +11,7 @@ import {
 import { api } from '../api';
 import { incomingFiles, type DraftAttachment } from '../attachments';
 import {
-  CopyButton, duringComposition, ErrorLine, Icon, LocalFileContext, Markdown, PresenceMark, PromptHtml,
+  CopyButton, duringComposition, Empty, ErrorLine, Icon, LocalFileContext, Markdown, PresenceMark, PromptHtml,
   useMinWidth, useViewportWidth, type OpenLocalFile,
 } from '../components';
 import {
@@ -217,7 +217,7 @@ function Composer({ busy, disabled, featureMenuOpen, value, box, onSend }: {
             aria-label={`移除附件 ${info.name}`} title="移除附件" onClick={() => files.remove(id)}><Icon name="close" /></button>
         </li>)}
       </ul>}
-      <div className="composer-actions">
+      <div className="composer-actions" role="group" aria-label="附件与命令">
         <button type="button" className="button quiet icon-button" title="添加附件" aria-label="添加附件"
           disabled={!canEditFiles || files.drafts.length >= maxAttachments}
           onClick={() => void files.pick().then(() => box.current?.focus())}><Icon name="plus" /></button>
@@ -940,7 +940,7 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, his
       {history?.more && <button className="button quiet history-load" disabled={paging} onClick={() => void earlier()}>
         {paging ? '载入中…' : '加载更早消息'}
       </button>}
-      {!history && !historyError && <p className="empty-state" role="status">载入对话…</p>}
+      {!history && !historyError && <Empty loading>载入对话…</Empty>}
       {empty && <header className="chat-empty">
         <PresenceMark /><h2>今天想做点什么？</h2>
       </header>}

@@ -88,6 +88,8 @@ it('renders fields from the schema and leaves every secret input blank', () => {
   }));
   const document = new DOMParser().parseFromString(html, 'text/html');
   const secret = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+  expect(secret.labels?.[0].textContent).toBe('Bot token');
+  expect(document.querySelector('.channel-field-label .badge')?.textContent).toBe('已安全保存');
   expect(secret.value).toBe('');
   expect(secret.placeholder).toBe('已设置 · 留空则不修改');
   expect(document.querySelector<HTMLButtonElement>('input[type="password"] + button')?.disabled).toBe(true);
@@ -181,6 +183,19 @@ it('keeps fractional Lark thresholds and advanced groups without resending uncha
   for (const text of ['-0.01', '1.01', 'NaN', 'Infinity', '']) expect(() => edit(text)).toThrow('最低置信度');
 });
 
+it('separates a retrying Lark channel from failures in the overview and sidebar count', () => {
+  const channels = readChannels({ channels: [
+    { ...raw, state: 'conflict' }, { ...rawLark, state: 'retrying', configured: true, enabled: true },
+  ] }, redactDiagnostic);
+  const html = renderToStaticMarkup(createElement(ChannelsScreen, {
+    channels, error: '', proxyConfigured: false, timezone: '+08:00', refresh: vi.fn(), actions: null,
+  }));
+  const overview = new DOMParser().parseFromString(html, 'text/html').querySelector('.channels-overview')!;
+  expect(overview.querySelector('.health-dot.warning')?.parentElement?.textContent).toBe('1 个通道重试中');
+  expect(overview.querySelector('.health-dot.danger')?.parentElement?.textContent).toBe('1 个通道需关注');
+  expect(channels.channels.filter(channelNeedsAttention).map(({ name }) => name)).toEqual(['telegram']);
+});
+
 it('shows Lark display names, polling settings, and the external host note', () => {
   const render = (state: 'running' | 'external') => renderToStaticMarkup(createElement(ChannelsScreen, {
     channels: readChannels({ revision: 'fixture', channels: [{ ...rawLark, state, enabled: true, configured: true }] }, redactDiagnostic),
@@ -193,6 +208,31 @@ it('shows Lark display names, polling settings, and the external host note', () 
   expect(running).toContain('轮询间隔');
   expect(running).toContain('30 秒');
   expect(render('external')).toContain('飞书当前由另一个进程轮询');
+});
+
+it.each([
+  ['failed', '401 Unauthorized', 'danger', '凭据被拒绝', '更新 token'],
+  ['failed', '该 bot 配置了 webhook。', 'danger', 'Webhook 冲突', null],
+  ['failed', '连接错误', 'danger', '通道无法启动', '重试'],
+  ['conflict', null, 'danger', '实例连接冲突', '重试'],
+  ['external', null, 'info', '由外部进程接管', null],
+  ['retrying', '连接超时', 'warning', '网络异常，正在自动重试', '立即重试'],
+  ['running', null, 'warning', '外部配置已更改', '应用'],
+] as const)('offers recovery for %s (%s)', (state, detail, tone, title, action) => {
+  const entry = { ...channel, state, detail, pending_reload: state === 'running' };
+  const html = renderToStaticMarkup(createElement(ChannelsScreen, {
+    channels: { ...snapshot, channels: [entry] }, error: '', proxyConfigured: false,
+    timezone: '+08:00', refresh: vi.fn(), actions: null,
+  }));
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const card = doc.querySelector('.channel-card[data-state="' + state + '"]')!;
+  const callout = card.querySelector('.channel-callout')!;
+  expect(callout.getAttribute('data-tone')).toBe(tone);
+  expect(callout.querySelector('strong')?.textContent).toBe(title);
+  if (detail) expect(callout.textContent).toContain(detail);
+  expect(card.querySelector('button.primary')?.textContent ?? null).toBe(action);
+  expect(card.querySelector('.channel-actions .quiet')?.textContent).toBe('查看诊断');
+  expect(card.querySelector('input[role="switch"]')?.getAttribute('aria-label')).toBe('启用 Telegram');
 });
 
 it('decodes only public agent fields on both status and ready', () => {

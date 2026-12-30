@@ -7,6 +7,7 @@ declare global {
 
 export const api: DesktopApi = {
   ...window.cortana,
+  mcpCatalog: async () => window.cortana?.mcpCatalog?.() ?? { servers: {} },
   request: async (method, ...args) => unwrapReply(await window.cortana.request(method, ...args)),
 };
 

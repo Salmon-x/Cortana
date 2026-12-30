@@ -83,12 +83,16 @@ body {
   backdrop-filter: var(--popover-lens);
   box-shadow: var(--lift);
 }
-.chat-surface.has-overlay > .activity-rail { background-color: var(--sheet); }
+.chat-surface.has-overlay > .activity-rail.overlay {
+  background-color: var(--sheet);
+  box-shadow: var(--lift), 0 0 0 1px var(--outline), 0 15px 38px -14px light-dark(#18221f38, #0009);
+}
 /* Keep transient menus at their final bounds. Never scale or fade a live backdrop
    through the translucent window as the menu is mounted or dismissed. */
 .feature-menu, .command-menu {
   contain: layout paint;
   backdrop-filter: var(--frost);
+  animation: none;
 }
 .has-overlay .activity-header:has(+ .activity-body[data-scrolled]) { border-bottom-color: var(--line); }
 .has-overlay .activity-body { mask-image: linear-gradient(#000 calc(100% - 14px), transparent); }
@@ -107,7 +111,12 @@ body {
 .welcome .composer-field {
   box-shadow: var(--lens-shadow), 0 7px 24px -7px light-dark(#315c4f21, #0003);
 }
-.composer-field:focus-within { background-color: var(--raised); }
+.composer-field:focus-within {
+  background-color: var(--raised);
+  outline: 1px solid color-mix(in srgb, var(--accent) 56%, transparent);
+  outline-offset: 0;
+  box-shadow: var(--lens-shadow), 0 0 0 4px var(--accent-wash);
+}
 .composer-field:has(.composer-attachments, .reply-draft) { backdrop-filter: var(--popover-lens); }
 .button.activity-pill.warning { background-color: var(--warn-wash); }
 :is(.toolbar-group, .composer-field):has(button:active:not(:disabled)) {
@@ -215,10 +224,19 @@ body {
     --outline: light-dark(#56585c, #b9bbbf);
     --edge: var(--outline);
   }
+  .composer-field:focus-within { outline: 2px solid var(--accent); }
 }
 @media (forced-colors: active) {
   select { appearance: auto; background: Field; padding-inline: 10px; }
   .setting-row input[role="switch"] { appearance: auto; }
   .setting-row input[role="switch"]::before, :is(.task-filters, .file-modes)::before { display: none; }
   button[aria-pressed="true"], button[aria-current] { outline: 2px solid Highlight; }
+  :is(.composer-field, .activity-rail.overlay, .feature-menu, .command-menu, .config-save-bar, .progress-recall-badge) {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .record-entry.selected-entry, .command-menu [aria-selected="true"] { border-color: Highlight; }
+  .composer-field:focus-within, :is(button, input, select, textarea, summary, a):focus-visible {
+    outline: 2px solid Highlight;
+  }
 }

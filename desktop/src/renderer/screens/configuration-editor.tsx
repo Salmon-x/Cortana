@@ -333,20 +333,21 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
   const section = { data: draft, original, change, defaultPrompt: snapshot?.default_prompt ?? '' };
   return <section className="settings-pane" aria-label="应用设置">
     <HeaderActions target={actions}>
-      {dirty ? <>
+      {dirty ? <div className="config-save-bar" role="group" aria-label="未保存的设置">
         <button className="button quiet" disabled={saving} onClick={() => setConfirm({
           title: '放弃所有修改？', message: '将恢复到这次编辑前的设置。', action: '放弃修改', proceed: () => reset(snapshot!),
         })}>放弃修改</button>
         <button className="button primary" disabled={saving || conflict} onClick={save} title={'保存所有更改 · ' + shortcut('S')}>
           <Icon name="check" />{saving ? '保存中…' : '保存更改'}
         </button>
-      </> : <button className={'button' + (needsRestart ? ' primary' : '')} disabled={restarting || backend.phase === 'stopping'} onClick={restart}>
+      </div> : <button className={'button' + (needsRestart ? ' primary' : '')} disabled={restarting || backend.phase === 'stopping'} onClick={restart}>
         <Icon name="refresh" />{restarting ? '正在重启…' : '重启后端'}
       </button>}
     </HeaderActions>
     <SettingsNav page={page} data={draft} channels={backend.phase === 'ready' ? backend.channels : null} navigate={navigate} modified={modified} />
     <div className="config-detail">
       {(issue || needsRestart && !dirty || snapshot?.issue || snapshot?.revision === 'missing') && <div className="config-notice" data-error={!!issue}>
+        <Icon name={issue || snapshot?.issue ? 'attention' : needsRestart ? 'check' : 'settings'} />
         <span className="grow" role={issue ? 'alert' : 'status'}>{issue ||
           (needsRestart ? '已保存，重启后端后生效。' : snapshot?.issue || '首次使用，填写主模型后即可创建配置。' + (setupOffset ? '时区将使用本机当前偏移 ' + setupOffset + '。' : ''))}</span>
         {(conflict || !snapshot && issue) && <button className="button" onClick={() => dirty ? setConfirm({
@@ -358,7 +359,8 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
           : page === 'permissions' ? <div className="surface config-group"><PermissionGuide key={backend.generation} bypassActive={activeBypass} /></div>
           : loading ? <p className="meta" role="status">正在读取设置…</p>
           : snapshot && <fieldset className="config-sections" disabled={saving}>
-            {activeBypass && ['files', 'shell', 'code_agent', 'mcp'].includes(page) && <div className="config-notice" role="status">
+            {activeBypass && ['files', 'shell', 'code_agent', 'mcp'].includes(page) && <div className="config-notice bypass-notice" role="status">
+              <Icon name="shield" />
               <span className="grow">当前后端已开启全局 Bypass：可由 Cortana 决定的授权将自动批准，以下原策略已保留，关闭全局 Bypass 并重启后端后恢复。</span>
             </div>}
             {optional && <div className="row-heading config-tool-title">

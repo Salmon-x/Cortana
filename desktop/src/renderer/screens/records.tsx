@@ -166,14 +166,15 @@ function CallInspector({ call, focused = false, query, onLocalFile }: {
   }, [call]);
   const formattedArgs = useMemo(() => call.arguments ? formatJsonDisplay(call.arguments) : '', [call.arguments]);
   const formattedOutput = useMemo(() => call.output ? formatJsonDisplay(call.output) : '', [call.output]);
-  const statusLabel = call.status === 'error' || call.is_error ? '出错' : call.status === 'pending' ? '未完成' : '完成';
+  const failed = call.status === 'error' || call.is_error;
+  const statusLabel = failed ? '出错' : call.status === 'pending' ? '未完成' : '完成';
 
   return <section className="inspector-call" data-call-id={call.call_id}
     data-focused-call={focused ? 'true' : undefined} data-status={call.status}>
     <header className="step-io-head inspector-call-head">
       <code className="record-tool-name"><Highlight text={call.name} query={query} /></code>
       { recall && <Badge tone={recall.state === 'error' ? 'danger' : recall.state === 'found' ? 'accent' : ''}>{recall.label}</Badge> }
-      <Badge tone={call.is_error ? 'danger' : call.status === 'pending' ? 'warning' : ''}>{statusLabel}</Badge>
+      <Badge tone={failed ? 'danger' : call.status === 'pending' ? 'warning' : ''}>{statusLabel}</Badge>
       {call.duration_ms != null && <span className="meta inspector-call-duration">{formatDuration(call.duration_ms)}</span>}
       {file && onLocalFile && <button type="button" className="button quiet record-file-btn"
         title={'在 Cortana 中打开：' + file.path} onClick={() => onLocalFile(file.path, file.fragment)}>
@@ -505,9 +506,11 @@ export function RecordsScreen({ timezone, actions, onLocalFile, searchRef }: {
         <input ref={searchRef} autoFocus aria-label="搜索记录" placeholder="搜索对话、工具调用与任务记录"
           value={query} onChange={(event) => setQuery(event.target.value)} />
       </label>
+      <button className="button primary" disabled={!query.trim() || searching} type="submit">{searching ? '搜索中…' : '搜索'}</button>
       <label className="check-label"><input type="checkbox" checked={scoped} disabled={!position}
         onChange={(event) => setScoped(event.target.checked)} />仅当前来源</label>
-      <button className="button primary" disabled={!query.trim() || searching} type="submit">{searching ? '搜索中…' : '搜索'}</button>
+      {position && <label className="check-label"><input type="checkbox" checked={showEvents}
+        onChange={(event) => setShowEvents(event.target.checked)} />显示事件</label>}
     </form>
     <ErrorLine>{searchError}</ErrorLine>
     {search && <section className="surface search-results" aria-label="搜索结果">
@@ -546,7 +549,7 @@ export function RecordsScreen({ timezone, actions, onLocalFile, searchRef }: {
       <aside className="split-nav" aria-label="记录来源">
         {!compact && <h2>来源</h2>}
         <ErrorLine>{tapes.error}</ErrorLine>
-        {tapes.loading && !tapes.data && <Empty>载入来源…</Empty>}
+        {tapes.loading && !tapes.data && <Empty loading>载入来源…</Empty>}
         {tapes.data && !tapes.data.tapes.length && <Empty>暂无历史记录。</Empty>}
         {compact && !!tapes.data?.tapes.length ? <select aria-label="选择记录来源" value={position?.tape ?? ''}
           onChange={(event) => changePosition({ tape: event.target.value })}>
@@ -560,10 +563,9 @@ export function RecordsScreen({ timezone, actions, onLocalFile, searchRef }: {
       <section className="split-reader record-reader" ref={reader} aria-label="记录内容">
         {position && <header className="reader-title row-heading">
           <strong className="grow">{tapeLabel(position.tape)}</strong>
-          <label className="check-label"><input type="checkbox" checked={showEvents} onChange={(event) => setShowEvents(event.target.checked)} />显示事件</label>
         </header>}
         <ErrorLine>{page.error}</ErrorLine>
-        {!currentPage && !page.error && (page.loading || !!position) && <Empty>载入记录…</Empty>}
+        {!currentPage && !page.error && (page.loading || !!position) && <Empty loading>载入记录…</Empty>}
         {currentPage && !visible.length && <Empty>{entries.length ? '本页只有事件。' : '这段记录没有条目。'}</Empty>}
         {visible.map((entry) => {
           const isFocused = matchesFocus(entry, position?.focus);
@@ -585,7 +587,7 @@ export function RecordsScreen({ timezone, actions, onLocalFile, searchRef }: {
       {showSideInspector && selectedEntry && <aside className="record-inspector" ref={inspector} aria-label="轨迹详情">
         <header className="inspector-header row-heading">
           <strong className="grow">{entryTitle(selectedEntry)}</strong>
-          <span className="meta">#{selectedEntry.id}</span>
+          <span className="meta inspector-id">#{selectedEntry.id}</span>
           <time className="meta" dateTime={new Date(selectedEntry.at).toISOString()}>{dateTime(selectedEntry.at, timezone)}</time>
           <button type="button" className="button quiet icon-button" aria-label="关闭轨迹详情" title="关闭轨迹详情"
             onClick={() => { setSelectedId(null); setInspectorClosed(true); }}>

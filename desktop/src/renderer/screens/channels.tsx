@@ -1,8 +1,8 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { isActiveChannel } from '../../shared/desktop.js';
 import { RpcError, type Channel, type ChannelField, type Channels, type SettingValue } from '../../shared/protocol.js';
 import { api } from '../api';
-import { addListEntry, channelDraft, settingsPatch, type FieldDraft } from '../channels';
+import { addListEntry, channelDraft, channelNeedsAttention, settingsPatch, type FieldDraft } from '../channels';
 import { Badge, Confirm, ErrorLine, Fields, HeaderActions, Icon, useClock } from '../components';
 import { errorText, localTime, secondsUntil } from '../format';
 
@@ -93,6 +93,10 @@ export function ChannelForm({ channel, operation, canSaveWithoutVerification, on
 
   return <form className="channel-form" aria-label={`${channel.label} 设置`} autoComplete="off" noValidate
     onSubmit={(event) => { event.preventDefault(); submit(true); }}>
+    <div className="channel-form-heading row-heading">
+      <Icon name="shield" />
+      <div className="grow"><h3>配置 {channel.label}</h3><p className="meta">敏感凭据仅写入本地配置，输入框默认留空不回显</p></div>
+    </div>
     <fieldset disabled={!!operation}>
       {channel.fields.filter((field) => !advanced(field)).map(fieldEditor)}
       {Array.from(groups, ([label, fields]) => <details key={label} className="channel-advanced">
@@ -191,10 +195,23 @@ function FieldEditor({ field, draft, secretSet, change }: {
       return <div className="channel-field"><span>{label}</span><p className="meta">暂不支持的字段类型。</p></div>;
   }
   return <div className="channel-field" data-kind={kind} data-channel-key={field.key}>
-    <label htmlFor={id}>{label}</label>
+    <div className="row-heading channel-field-label">
+      <label htmlFor={id}>{label}</label>
+      {kind === 'secret' && secretSet && <Badge tone="accent"><Icon name="shield" />已安全保存</Badge>}
+    </div>
     {input}
     {help && <p className="meta" id={describedBy}>{help}</p>}
   </div>;
+}
+
+function ChannelCallout({ tone, title, children, action }: {
+  tone: 'danger' | 'warning' | 'info'; title: string; children: ReactNode; action?: ReactNode;
+}) {
+  return <aside className="channel-callout" data-tone={tone}>
+    <Icon name={tone === 'info' ? 'external' : 'attention'} />
+    <div className="grow"><strong>{title}</strong>{children}</div>
+    {action}
+  </aside>;
 }
 
 function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refresh, focusField }: {
@@ -284,7 +301,12 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
   const interval = channel.settings.poll_interval_secs;
   const blocked = !!operation || !revision;
 
-  return <article className="surface channel-card" aria-labelledby={heading} ref={card}>
+  const retry = state === 'conflict' || state === 'retrying' || (state === 'failed' && !webhook && !rejected);
+  const setup = rejected || !channel.configured;
+  const diagnosticLevel = channel.recent.some(({ level }) => /^error$/i.test(level)) ? 'danger'
+    : channel.recent.some(({ level }) => /^warn(ing)?$/i.test(level)) ? 'warning' : '';
+
+  return <article className="surface channel-card" data-state={state} aria-labelledby={heading} ref={card}>
     <header className="row-heading card-header">
       <span className="item-icon"><Icon name="channels" /></span>
       <h2 className="grow" id={heading}>{channel.label}</h2>
@@ -298,10 +320,30 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
           }} />
       </label>
     </header>
-    {channel.pending_reload && <div className="channel-banner">
-      <span>配置文件中的 {channel.label} 设置已更改</span>
-      <button className="button" disabled={!!operation} onClick={restart}>应用</button>
-    </div>}
+    {channel.pending_reload && <ChannelCallout tone="warning" title="外部配置已更改"
+      action={<button className="button primary" disabled={!!operation} onClick={restart}>应用</button>}>
+      <p>配置文件中的 {channel.label} 设置已更改</p>
+    </ChannelCallout>}
+    {state === 'external' && <ChannelCallout tone="info" title="由外部进程接管">
+      {telegram ? <p>桌面应用不会同时连接，以免消息被两边分走。停止那个进程后，这里会自动接管。可以在运行它的终端按 <kbd>Ctrl-C</kbd>。</p>
+        : lark ? <p>飞书当前由另一个进程轮询。退出该进程后，桌面应用会自动接管。</p>
+        : <p>{channel.detail || '退出该进程后再从桌面连接。'}</p>}
+    </ChannelCallout>}
+    {state === 'conflict' && <ChannelCallout tone="danger" title="实例连接冲突">
+      <p>{telegram ? 'Telegram 报告另一个程序正在使用这个 bot token，已停止连接。' : channel.detail}</p>
+      <p>请停止其他实例，再重试连接。</p>
+    </ChannelCallout>}
+    {state === 'failed' && <ChannelCallout tone="danger"
+      title={webhook ? 'Webhook 冲突' : rejected ? '凭据被拒绝' : '通道无法启动'}>
+      {(webhook || rejected) && failure && failure !== 'Telegram 拒绝了这个 token' && <p>{failure}</p>}
+      {webhook ? <p>这个 bot 仍配置了 webhook。移除 webhook 后，Cortana 才能接收消息。</p>
+        : rejected ? <><p>Telegram 拒绝了这个 token</p><p>请从 BotFather 获取有效的 token，然后更新设置。</p></>
+        : <><p>{failure || '通道启动失败。'}</p><p>请检查设置和诊断记录，再重试连接。</p></>}
+    </ChannelCallout>}
+    {state === 'retrying' && <ChannelCallout tone="warning" title="网络异常，正在自动重试">
+      {lastError && <p>{lastError}</p>}
+      <p>可以等待自动恢复，或在网络恢复后立即重试。</p>
+    </ChannelCallout>}
     <Fields rows={[
       ['运行于', runningWhere(channel, now)],
       ...(telegram ? [['允许的用户', `${Array.isArray(users) ? users.length : 0} 人`],
@@ -309,35 +351,28 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
       ...(lark ? [['自动代答', channel.settings.auto_reply === true ? '开启' : '关闭'],
         ['轮询间隔', typeof interval === 'number' ? `${interval} 秒` : '—']] as const : []),
     ]} />
-    {telegram && state === 'external' && <p className="channel-note">
-      桌面应用不会同时连接，以免消息被两边分走。停止那个进程后，这里会自动接管。可以在运行它的终端按 <kbd>Ctrl-C</kbd>。
-    </p>}
-    {lark && state === 'external' && <p className="channel-note">
-      飞书当前由另一个进程轮询。退出该进程后，桌面应用会自动接管。
-    </p>}
-    {telegram && state === 'conflict'  && <p className="channel-note">Telegram 报告另一个程序正在使用这个 bot token，已停止连接。</p>}
-    {state === 'failed' && <p className="channel-note">
-      {webhook ? '这个 bot 仍配置了 webhook。移除 webhook 后，Cortana 才能接收消息。'
-        : rejected ? 'Telegram 拒绝了这个 token' : failure || '通道启动失败。'}
-    </p>}
-    {state === 'retrying' && lastError && <p className="channel-note">{lastError}</p>}
-    {!telegram && !lark && state !== 'failed' && state !== 'retrying' && channel.detail && <p className="channel-note">{channel.detail}</p>}
+    {!telegram && !lark && !['failed', 'retrying', 'external', 'conflict'].includes(state) && channel.detail &&
+      <p className="channel-note">{channel.detail}</p>}
     <div className="actions channel-actions">
-      {!editing && !!channel.fields.length && <button className={`button ${channel.configured && !rejected ? '' : 'primary'}`}
+      {retry && <button className={setup ? 'button' : 'button primary'} disabled={!!operation} onClick={restart}>
+        {operation === 'restart' ? '正在重试…' : state === 'retrying' ? '立即重试' : '重试'}
+      </button>}
+      {!editing && !!channel.fields.length && <button className={setup ? 'button primary' : 'button'}
         disabled={blocked} onClick={openForm}>
         {rejected ? '更新 token' : channel.configured ? '编辑设置' : `设置 ${channel.label}`}
       </button>}
-      {(state === 'conflict' || state === 'retrying' || (state === 'failed' && !webhook && !rejected)) &&
-        <button className="button" disabled={!!operation} onClick={restart}>
-          {operation === 'restart' ? '正在重试…' : state === 'retrying' ? '立即重试' : '重试'}
-        </button>}
       <button className="button quiet" aria-controls={diagnostics} aria-expanded={showDiagnostics}
-        onClick={() => setShowDiagnostics(!showDiagnostics)}>{showDiagnostics ? '收起诊断' : '查看诊断'}</button>
+        onClick={() => setShowDiagnostics(!showDiagnostics)}>
+        {diagnosticLevel && <span aria-hidden="true" className={'health-dot ' + diagnosticLevel} />}
+        {showDiagnostics ? '收起诊断' : '查看诊断'}
+      </button>
     </div>
     {showDiagnostics && <section className="channel-diagnostics" id={diagnostics} aria-label="诊断记录">
       {channel.recent.length ? <ul>{channel.recent.map(({ at, level, text }, index) => {
         const time = localTime(at, timezone);
-        return <li key={index}><span className="meta">{time.day} {time.time} · {level}</span><p>{text}</p></li>;
+        const levelTone = /^error$/i.test(level) ? 'danger' : /^warn(ing)?$/i.test(level) ? 'warning' : '';
+        return <li key={index}><time className="meta">{time.day} {time.time}</time>
+          <Badge tone={levelTone}>{level}</Badge><p>{text}</p></li>;
       })}</ul> : <p className="meta">暂无诊断记录</p>}
     </section>}
     {issue && (issue.code === 'revision_conflict'
@@ -371,6 +406,11 @@ export function ChannelsScreen({ channels, error, proxyConfigured, timezone, ref
   }, [refresh]);
   const now = useClock(!!channels?.channels.some((channel) => channel.name !== 'desktop' &&
     (isActiveChannel(channel) || channel.state === 'external')));
+  const remote = channels?.channels.filter(({ name }) => name !== 'desktop') ?? [];
+  const running = remote.filter(({ state }) => state === 'running').length;
+  const retrying = remote.filter(({ state }) => state === 'retrying').length;
+  const attention = remote.filter(channelNeedsAttention);
+  const attentionTone = attention.some(({ state }) => state === 'failed' || state === 'conflict') ? 'danger' : 'warning';
   return <section className="pane-scroll channels-pane" aria-label="通道管理">
     <HeaderActions target={actions}>
       <button className="button" onClick={() => void refresh()}><Icon name="refresh" />刷新</button>
@@ -379,16 +419,23 @@ export function ChannelsScreen({ channels, error, proxyConfigured, timezone, ref
     {error && <div className="actions"><ErrorLine>{error}</ErrorLine>
       <button className="button" onClick={() => void refresh()}>重新加载通道</button>
     </div>}
-    <article className="surface channel-card" aria-labelledby="desktop-channel-title">
+    <div className="channels-overview">
+      <span><i className="health-dot accent" />桌面常驻</span>
+      {channels && <span><i className={'health-dot' + (running ? ' accent' : '')} />{running} 个远程通道运行中</span>}
+      {retrying > 0 && <span><i className="health-dot warning" />{retrying} 个通道重试中</span>}
+      {attention.length > 0 && <span><i className={'health-dot ' + attentionTone} />{attention.length} 个通道需关注</span>}
+    </div>
+    <article className="surface channel-card channel-card-local" aria-labelledby="desktop-channel-title">
       <div className="row-heading">
         <span className="item-icon"><Icon name="desktop" /></span>
-        <h2 className="grow" id="desktop-channel-title">桌面</h2>
+        <h2 id="desktop-channel-title">桌面</h2>
+        <p className="meta grow">桌面对话由这个窗口接收。</p>
         <Badge tone="accent">始终开启</Badge>
       </div>
-      <p className="channel-note">桌面对话由这个窗口接收。</p>
     </article>
     {!channels && !error && <p className="meta" role="status">正在加载通道…</p>}
-    {channels?.channels.filter(({ name }) => name !== 'desktop').map((channel) =>
+    {remote.length > 0 && <h2 className="channel-group-label">外部消息通道</h2>}
+    {channels && remote.map((channel) =>
       <ChannelCard key={channel.name} channel={channel} revision={channels.revision} now={now}
         timezone={timezone} proxyConfigured={proxyConfigured} refresh={refresh} focusField={focusField} />)}
   </section>;

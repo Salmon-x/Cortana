@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { readStatus } from '../src/shared/protocol';
 import { initialConversation } from '../src/renderer/conversation';
 import { Sidebar } from '../src/renderer/navigation';
-import { SettingsScreen } from '../src/renderer/screens/configuration-editor';
+import { SettingsScreen, type LeaveSettings } from '../src/renderer/screens/configuration-editor';
 import { ClaudeScreen } from '../src/renderer/screens/work';
 
 const bridge = vi.hoisted(() => ({
@@ -59,6 +59,18 @@ it.each([
   expect(markup.includes('aria-label="Code Agent"')).toBe(enabled);
 });
 
+it.each(['/Users/sample/long project/src/workspace', 'C:\\Users\\sample\\long project\\workspace\\'])('keeps the full directory accessible for %s', async (cwd) => {
+  bridge.request.mockResolvedValue({ enabled: true, agents, sessions: [{
+    id: 'sample', agent: 'codex', agent_label: 'Codex', cwd, title: 'Test', turns: 3,
+    last_used: 100, last_request: 'check', last_reply: 'done', context_tokens: 400, running: false,
+  }] });
+  await act(async () => root.render(createElement(ClaudeScreen, { notify: vi.fn(), actions, configure: vi.fn() })));
+  const path = panel.querySelector<HTMLElement>('.session-card summary .path')!;
+  expect(path.textContent).toBe('workspace');
+  expect(path.title).toBe(cwd);
+  expect(panel.querySelector('.session-summaries code')?.textContent).toBe(cwd);
+});
+
 it('filters a shared ID, resumes and reveals the selected agent, and links settings', async () => {
   const sessions = agents.map((agent) => ({
     id: 'same', agent: agent.id, agent_label: agent.label, cwd: '/repo/' + agent.id, title: 'Test',
@@ -97,12 +109,13 @@ it('keeps the preferred agent during a pending removal and restores redacted set
     claude_code: { args: [], approval: 'auto' }, codex: { args: null, approval: 'ask' } };
   bridge.configuration.mockResolvedValue({ ok: true, snapshot: { settings, revision: 'v1', default_prompt: '' } });
   bridge.request.mockResolvedValue(status);
+  const guard = { current: null as LeaveSettings | null };
   await act(async () => root.render(createElement(SettingsScreen, {
     backend: { phase: 'ready', status, configPath: '', generation: 1, pid: null, error: null,
       channels: null, proxyConfigured: false, retryAt: null, stoppingChannels: false },
     prefs: { theme: 'system', sidebarCollapsed: false, sidebarWidth: 220, activityRailWidth: 300,
       notifications: false, globalShortcut: false, openAtLogin: false, confirmQuit: false },
-    guard: { current: null }, entry: { page: 'general' }, saved: vi.fn(), restart: vi.fn(), restarting: false,
+    guard, entry: { page: 'general' }, saved: vi.fn(), restart: vi.fn(), restarting: false,
     needsRestart: false, actions, notify: vi.fn(), save: vi.fn(), openChannels: vi.fn(), now: 0, loginItemAvailable: false,
   })));
   expect(panel.querySelector('.backend-details')?.textContent).toContain('Codex（默认）、Claude Code');
@@ -120,8 +133,19 @@ it('keeps the preferred agent during a pending removal and restores redacted set
   expect(button('配置 Codex').textContent).toContain('待停用');
   expect(panel.querySelector<HTMLSelectElement>('[data-field="code_agent.default"] select')?.value).toBe('codex');
   expect(panel.querySelector('[aria-label="Code Agent"] [aria-label="未保存"]')).toBeTruthy();
+  expect(actions.querySelector('.config-save-bar .primary')?.textContent).toBe('保存更改');
+  const leave = vi.fn();
+  act(() => guard.current!(leave));
+  const dialog = panel.querySelector('dialog')!;
+  expect(dialog.querySelector('h2')?.textContent).toBe('放弃未保存的设置？');
+  expect(dialog.getAttribute('aria-describedby')).toBe(dialog.querySelector('p')?.id);
+  act(() => { dialog.dispatchEvent(new Event('cancel', { cancelable: true })); });
+  expect(leave).not.toHaveBeenCalled();
+  expect(panel.querySelector('dialog')).toBeNull();
+  expect(button('配置 Codex').textContent).toContain('待停用');
   act(() => button('配置 Codex').click());
   act(() => button('恢复配置').click());
   expect(actions.textContent).not.toContain('保存更改');
+  expect(guard.current).toBeNull();
   expect(panel.textContent).toContain('已隐藏整组内容');
 });

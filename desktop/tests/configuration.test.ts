@@ -35,6 +35,27 @@ it('keeps untouched secrets and nested parameters out of targeted edits', () => 
     .toEqual([{ path: ['mcp', 'servers', 'notes'], value: null }]);
 });
 
+it('marks protected keys, environment variables and headers without filling in a saved value', () => {
+  const remote = { type: 'http', headers: { Authorization: null } };
+  const data = { model: { api_key: null }, shell: { env: { TOKEN: null } }, mcp: { servers: { remote } } };
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    flushSync(() => root.render(createElement(FieldGroups, {
+      data, original: data, defaultPrompt: '', change: () => {},
+      groups: [...groups.model, ...groups.shell, ...serverGroups('remote', remote)],
+    })));
+    expect(container.querySelector<HTMLInputElement>('[data-field="model.api_key"] .icon + input[type="password"]')?.value).toBe('');
+    for (const name of ['shell.env', 'mcp.servers.remote.headers']) {
+      const pair = container.querySelector(`[data-field="${name}"] .protected-value`);
+      expect(pair?.textContent).toBe('已设置');
+      expect(pair?.querySelector('svg')).toBeTruthy();
+    }
+  } finally {
+    root.unmount();
+  }
+});
+
 it('offers only the budget and compaction settings for topics, even with a legacy judge', () => {
   const source = { topic: { provider: 'typesafe', judge_model: 'jev-latest', api_key: null } };
   expect(groups.topic.some((group) => group.title === '话题判断')).toBe(false);

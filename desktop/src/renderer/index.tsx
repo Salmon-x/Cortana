@@ -5,7 +5,7 @@ import { activityRailBounds, resolveRailWidths, sidebarBounds } from '../shared/
 import { api } from './api';
 import { channelNeedsAttention } from './channels';
 import type { SettingsTarget } from './configuration';
-import { Badge, ErrorLine, Icon, LocalFileContext, PresenceMark, useClock, useMinWidth, useViewportWidth, type Notify } from './components';
+import { Badge, Icon, LocalFileContext, PresenceMark, useClock, useMinWidth, useViewportWidth, type Notify } from './components';
 import { promptKey } from './conversation';
 import { FileViewer, useFileViewer } from './file-viewer';
 import { GlassFilters } from './glass';
@@ -76,6 +76,8 @@ function App() {
     : pending ? 'prompt' : sleeping || sleep.pending ? 'sleeping' : busy ? 'busy' : runningTasks ? 'working' : 'idle';
   const showSettings = phase !== 'stopping' && view === 'settings' && !!backend && !!prefs;
   const connecting = phase !== 'stopping' && !showSettings && (!ready || view === 'settings');
+  const connectionIssue = desktop.startupError || backend?.error;
+  const disconnected = phase === 'fatal' || phase === 'exited';
   const viewer = useFileViewer();
   const { close: closeViewer } = viewer;
   const viewerOpen = !!viewer.state;
@@ -300,22 +302,25 @@ function App() {
         <PresenceMark state="busy" />
         <h2>{backend?.stoppingChannels ? '正在停止通道…' : '正在停止后端…'}</h2>
       </section> : connecting ? <section className="connection-screen">
-          <PresenceMark state={presence} />
+        <div className={disconnected || connectionIssue ? 'surface recovery-card' : 'connection-status'}>
+          <PresenceMark state={connectionIssue ? 'offline' : presence} />
           <h2>{missingConfig ? '配置主模型' : desktop.startupError || phase === 'fatal' ? 'Cortana 启动失败' : phase === 'exited' ? '后端已断开' : '正在连接 Cortana'}</h2>
           {missingConfig ? <p className="meta">填写主模型名称、接口地址和密钥，保存后重启后端即可开始对话。</p>
-            : <ErrorLine>{desktop.startupError || backend?.error}</ErrorLine>}
-          {retryAt !== null && <p className="meta" role="status">{secondsUntil(retryAt, now)} 秒后重试</p>}
-          {(phase === 'fatal' || phase === 'exited') && <>
-            {backend?.configPath && <p className="path meta">{backend.configPath}</p>}
+            : connectionIssue && <p className="recovery-diagnostic" data-tone="danger" role="alert">
+              <Icon name="attention" /><span className="grow">{connectionIssue}</span>
+            </p>}
+          {disconnected && backend?.configPath && <code className="path recovery-path">{backend.configPath}</code>}
+          {retryAt !== null && <p className="meta recovery-retry" role="status"><Icon name="clock" />{secondsUntil(retryAt, now)} 秒后重试</p>}
+          {disconnected &&
             <div className="actions">
-              <button className="button" onClick={() => navigate('settings', undefined, { page: 'model' })}>编辑设置</button>
-              <button className="button quiet" onClick={openConfig}>打开配置文件</button>
+              <button className="button" onClick={() => navigate('settings', undefined, { page: 'model' })}><Icon name="settings" />编辑设置</button>
+              <button className="button" onClick={openConfig}>打开配置文件</button>
               <button className="button primary" disabled={restarting} onClick={() => void restart()}>
                 <Icon name="refresh" />{restarting ? '正在重连…' : phase === 'fatal' ? '重试' : '重新连接'}
               </button>
-            </div>
-          </>}
-        </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuButton} peekaboo={peekaboo}
+            </div>}
+        </div>
+      </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuButton} peekaboo={peekaboo}
           presence={presence} presenceLabel={presenceLabels[presence]} onSearch={searchRecords}
           onLocalFile={viewer.open} fileViewerDocked={fileViewerDocked}
           sidebarOpen={sidebar} preferredSidebarWidth={preferredSidebarWidth} preferredActivityWidth={preferredActivityWidth}

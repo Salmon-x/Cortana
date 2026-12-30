@@ -89,8 +89,9 @@ function Pairs({ entries, field, path, change }: { entries: ConfigTable; field: 
       const hidden = value === null || !extra || /api[_-]?key|secret|token$|password|authorization/i.test(name);
       return <div key={name} className="config-pair">
         <button type="button" className="pair-edit" aria-label={'编辑' + title + ' ' + name} onClick={() => setEditing(name)}>
-          <code>{name}</code><span>{hidden ? value === null ? '已设置' : '待保存' :
-            typeof value === 'string' ? value || '空文本' : JSON.stringify(value)}</span>
+          <code>{name}</code>
+          {hidden ? <span className="protected-value"><Icon name="lock" />{value === null ? '已设置' : '待保存'}</span>
+            : <span>{typeof value === 'string' ? value || '空文本' : JSON.stringify(value)}</span>}
           <Icon name="edit" />
         </button>
         <button type="button" className="button quiet icon-button" title={'移除' + title + ' ' + name}
@@ -172,7 +173,7 @@ function Editor({ data, original, group, field, defaultPrompt, change }: {
     </select>;
   } else if (mode === 'list' && current === null) {
     input = <div className="actions">
-      <span className="meta grow">参数可能包含凭据，已隐藏整组内容。</span>
+      <span className="meta grow"><Icon name="lock" /> 参数可能包含凭据，已隐藏整组内容。</span>
       <button className="button" type="button" onClick={() => set([''])}>替换参数</button>
       <button className="button quiet" type="button" onClick={() => set(undefined)}>移除参数</button>
     </div>;
@@ -199,6 +200,7 @@ function Editor({ data, original, group, field, defaultPrompt, change }: {
     </div>;
   } else if (secret) {
     input = <div className="config-secret">
+      {current === null && <Icon name="lock" />}
       <input {...control} type="password" spellCheck={false} autoComplete="new-password"
         value={typeof current === 'string' ? current : ''}
         placeholder={current === null ? '已设置 · 输入新值即可更换' : before === null ? '保存后移除' : '未设置'}

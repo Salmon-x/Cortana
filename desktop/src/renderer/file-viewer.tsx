@@ -179,19 +179,19 @@ export function FileViewer({ viewer, canDock, notify }: {
           <button className="file-path" title={path} aria-label="复制路径" onClick={copy}>
             <span>{preview?.displayPath ?? path}</span><Icon name="copy" />
           </button>
-          {preview && <span>{directory ? '文件夹' : kinds[preview.kind]} · {fileSize(preview.size)}</span>}
+          {preview && <span className="file-size">{directory ? '文件夹' : kinds[preview.kind]} · {fileSize(preview.size)}</span>}
         </div>
       </div>
       {(preview?.kind === 'html' || preview?.kind === 'markdown') && <div className="file-modes" role="group" aria-label="显示模式">
         <button aria-pressed={mode === 'preview'} onClick={() => setMode('preview')}>预览</button>
         <button aria-pressed={mode === 'source'} onClick={() => setMode('source')}>{preview.kind === 'html' ? '源码' : '原文'}</button>
       </div>}
-      <div className="toolbar-group">
+      <div className="toolbar-group file-actions" role="group" aria-label="文件操作">
         <ToolbarButton label="刷新" icon="refresh" onClick={refresh} />
         {preview && !directory && <ToolbarButton label="用默认应用打开" icon="external" onClick={external} />}
         {preview && <ToolbarButton label={revealLabel} icon="folder" onClick={reveal} />}
+        {canDock && <ToolbarButton label={docked ? '全宽预览' : '分栏预览'} icon={docked ? 'expand' : 'panelRight'} onClick={toggleExpanded} />}
       </div>
-      {canDock && <ToolbarButton label={docked ? '全宽预览' : '分栏预览'} icon={docked ? 'expand' : 'panelRight'} onClick={toggleExpanded} />}
       <ToolbarButton label="关闭预览" icon="close" onClick={close} />
     </header>
     {content()}

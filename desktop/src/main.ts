@@ -11,6 +11,7 @@ import { editConfiguration } from './main/configuration.js';
 import { batchUpdates } from './main/updates.js';
 import { attachmentPreview, inspectFiles, isAttachmentPath } from './main/attachments.js';
 import { FilePreviewService } from './main/files.js';
+import { readMcpCatalog } from './main/mcp-catalog.js';
 import { MemoryNotes } from './main/memory.js';
 import { appPath, macPermissions, permissionAction } from './main/permissions.js';
 import { dragPermissionApp, permissionIcon, showPermissionPanel } from './main/permission-drag.js';
@@ -503,6 +504,10 @@ function configureIpc() {
     nativeTheme.themeSource = updated.theme;
     if (updated.globalShortcut !== oldShortcut) configureShortcut();
     return updated;
+  });
+  handle('mcp-catalog', () => {
+    const root = backend.state.status?.data_dir;
+    return root ? readMcpCatalog(root) : { servers: {} };
   });
   handle('memory-list', async (query: string) => (await notes())?.list(query) ?? []);
   handle('memory-read', async (path: string) => {

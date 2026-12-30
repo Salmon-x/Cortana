@@ -22,6 +22,7 @@ const api: DesktopBridge = {
   macPermissions: () => ipcRenderer.invoke('desktop:mac-permissions'),
   dragPermissionApp: () => ipcRenderer.invoke('desktop:drag-permission-app'),
   permissionAction: (action) => ipcRenderer.invoke('desktop:permission-action', action),
+  mcpCatalog: () => ipcRenderer.invoke('desktop:mcp-catalog'),
   memoryList: (query) => ipcRenderer.invoke('desktop:memory-list', query),
   memoryRead: (path) => ipcRenderer.invoke('desktop:memory-read', path),
   pathForFile: (file) => webUtils.getPathForFile(file),

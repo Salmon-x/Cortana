@@ -2,7 +2,7 @@ import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } 
 import { toolFiles } from '../../shared/local-files.js';
 import type { StepToolTrace, StepTrace, TaskActiveRun, TaskTrace, ToolActivity, TurnTrace } from '../../shared/protocol.js';
 import { api } from '../api';
-import { CopyButton, ErrorLine, Icon, LocalFileContext, useClock } from '../components';
+import { Badge, CopyButton, ErrorLine, Icon, LocalFileContext, useClock } from '../components';
 import { compactPath, errorText, formatDuration, formatJsonDisplay, formatTokens, localClockTime } from '../format';
 import { isRecallTool, recallInfo, summarizeRecall } from './recall';
 
@@ -437,9 +437,9 @@ export function TurnProgress({
 }
 
 export function TaskTraceLoader({
-  taskId, replyId, onlyIfSingle = false, timezone, label = '查看执行步骤',
+  taskId, replyId, onlyIfSingle = false, timezone, label = '查看执行步骤', showOutcome = false,
 }: {
-  taskId: number; replyId?: number | null; onlyIfSingle?: boolean; timezone: string; label?: string;
+  taskId: number; replyId?: number | null; onlyIfSingle?: boolean; timezone: string; label?: string; showOutcome?: boolean;
 }) {
   const [state, setState] = useState<
     | { phase: 'idle' }
@@ -468,13 +468,21 @@ export function TaskTraceLoader({
     if (state.trace.ambiguous) {
       return <p className="meta task-trace-note">该重复任务的历史消息未记录执行次序，无法唯一对应本次步骤。</p>;
     }
-    return <TurnProgress
-      trace={state.trace}
-      timezone={timezone}
-      defaultOpen={true}
-      resumed={state.trace.resumed}
-      ariaLabel={`任务 #${taskId} 执行步骤`}
-    />;
+    const { status } = state.trace;
+    return <>
+      {showOutcome && <div className="row-heading meta">最近执行
+        <Badge tone={status === 'error' ? 'danger' : status === 'interrupted' ? 'warning' : 'accent'}>
+          {{ ok: '已完成', error: '已失败', interrupted: '已中断', running: '运行中' }[status]}
+        </Badge>
+      </div>}
+      <TurnProgress
+        trace={state.trace}
+        timezone={timezone}
+        defaultOpen={true}
+        resumed={state.trace.resumed}
+        ariaLabel={`任务 #${taskId} 执行步骤`}
+      />
+    </>;
   }
 
   return <div className="task-trace-loader">

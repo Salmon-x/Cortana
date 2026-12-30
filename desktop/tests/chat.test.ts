@@ -11,6 +11,7 @@ import { conversationReducer, initialConversation, type Conversation } from '../
 import { ChatScreen } from '../src/renderer/screens/chat';
 import { FileViewer, useFileViewer } from '../src/renderer/file-viewer';
 import { McpScreen } from '../src/renderer/screens/mcp';
+import { MemoryScreen } from '../src/renderer/screens/memory';
 import { FeatureMenu, Sidebar } from '../src/renderer/navigation';
 import { TurnProgress } from '../src/renderer/screens/progress';
 import { RecordsScreen } from '../src/renderer/screens/records';
@@ -19,6 +20,7 @@ import { useDesktop, useMessageDraft } from '../src/renderer/use-desktop';
 
 const bridge = vi.hoisted(() => ({
   request: vi.fn(), subscribe: vi.fn(), snapshot: vi.fn(), copy: vi.fn(),
+  memoryList: vi.fn(), memoryRead: vi.fn(),
   pathForFile: vi.fn(), inspectFiles: vi.fn(), pickFiles: vi.fn(), attachmentPreview: vi.fn(), revealAttachment: vi.fn(),
   previewFile: vi.fn(), closeFilePreview: vi.fn(), openLocalFile: vi.fn(), revealLocalFile: vi.fn(),
 }));
@@ -750,6 +752,28 @@ it('shows task origin, repeat interval, and running status', async () => {
   expect(card.querySelector('.badge')?.textContent).toBe('运行中');
 });
 
+it('keeps the note category and byte count in sync between the tree and preview', async () => {
+  const notes = [
+    { path: 'procedures/build.md', bytes: 1024, label: '程序性记忆', size: '1 KiB' },
+    { path: 'skills/tools.md', bytes: 256, label: '通用技能', size: '256 B' },
+    { path: 'SHORT-TERM.md', bytes: 0, label: '未核实', size: '0 B' },
+  ];
+  bridge.memoryList.mockResolvedValue(notes);
+  bridge.memoryRead.mockResolvedValue('');
+  await act(async () => root.render(createElement(MemoryScreen, {
+    sleeping: false, sleep: { pending: false, summary: null, error: '', run: vi.fn() }, notify: vi.fn(), actions: null,
+  })));
+  expect(container.querySelector('.note-tree h2')?.textContent).toBe('笔记 · 3');
+  for (const { path, label, size } of notes) {
+    const button = container.querySelector<HTMLButtonElement>(`.file-link[title="${path}"]`)!;
+    await act(async () => button.click());
+    expect(button.querySelector('.badge')?.textContent).toBe(label);
+    expect(container.querySelector('.note-reader .path')?.textContent).toBe(path);
+    expect(container.querySelector('.note-reader .badge')?.textContent).toBe(label);
+    expect(container.querySelector('.note-size')?.textContent).toBe(size);
+  }
+});
+
 it('shows the loaded tools returned by a parameterless MCP status request', async () => {
   bridge.request.mockResolvedValue({
     enabled: true, enabled_servers: 0, configured: 0, servers: [],
@@ -888,7 +912,10 @@ it('opens streaming, completed, task and tool targets, using an activity overlay
   expect(container.querySelector('.activity-rail')).toBeNull();
   await act(async () => container.querySelector<HTMLButtonElement>('.activity-pill')!.click());
   expect(container.querySelector('.chat-surface.has-overlay > .activity-rail')).not.toBeNull();
+  expect(container.querySelector('.activity-rail.overlay button[aria-keyshortcuts="Escape"]')).not.toBeNull();
   expect(container.querySelector('.composer textarea')).not.toBeNull();
+  await key(container.querySelector('textarea')!, 'Escape');
+  expect(container.querySelector('.activity-rail')).toBeNull();
   await emit(
     { event: 'tool_started', turn: 'a', call_id: 'write', name: 'file_write', summary: 'out/report.html', arguments: '{}' },
     { event: 'tool_finished', turn: 'a', call_id: 'write', name: 'file_write', output: 'OK', is_error: false },

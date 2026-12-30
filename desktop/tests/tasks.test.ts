@@ -384,6 +384,7 @@ it('renders expanded task substeps within the progress depth budget and shows de
   const card = container.querySelector('.task-card[data-task-id="9"]')!;
   expect(card.querySelector('.badge')?.textContent).toBe('运行中');
   expect(card.textContent).toContain('有 2 项待确认审批，任务仍在后台继续执行');
+  expect(card.querySelector('.task-callout strong')?.textContent).toBe('2 项待确认审批');
   expect(card.textContent).toContain('第 1 步 · 正在运行 shell');
   expect(card.textContent).toContain('make');
   const progress = card.querySelector('.progress')!;
@@ -401,6 +402,24 @@ it('renders expanded task substeps within the progress depth budget and shows de
   expect(Math.max(...[...progress.querySelectorAll('*')].filter((node) => !node.closest('svg')).map(depth))).toBeLessThanOrEqual(9);
 });
 
+it('opens the matching confirmation without cancelling a waiting task', async () => {
+  const onReview = vi.fn();
+  bridge.request.mockResolvedValue({ tasks: [makeTask(42, {
+    active_run: { started_at: baseAt, waiting_approval: true, pending_approvals: 0, steps: [] },
+  })] });
+  await act(async () => root.render(createElement(TasksScreen, {
+    timezone: '+08:00', notify: vi.fn(), actions: null, approvals: new Map([[42, 'prompt-42']]), onReview,
+  })));
+  const card = container.querySelector('.task-card')!;
+  expect(card.querySelector('.task-status .warning')?.textContent).toBe('等待确认');
+  const review = card.querySelector<HTMLButtonElement>('.actions .primary')!;
+  expect(review.textContent).toBe('查看待确认请求');
+  expect(card.querySelector('.actions .danger-text')?.textContent).toBe('取消任务');
+  await act(async () => review.click());
+  expect(onReview).toHaveBeenCalledWith('prompt-42');
+  expect(bridge.request).not.toHaveBeenCalledWith('task_cancel', expect.anything());
+});
+
 it('shows retry timing and the failure summary for a waiting task', async () => {
   const retry = { attempts: 2, max_attempts: 9, next_retry: baseAt + 60_000, status: 503, error: '上游服务错误' };
   bridge.request.mockImplementation(async (method: string) => method === 'tasks' ? {
@@ -416,12 +435,23 @@ it('shows retry timing and the failure summary for a waiting task', async () => 
   expect(retrying.querySelector('.task-time')?.textContent).toContain('下次重试');
   expect(retrying.querySelector('time')?.textContent).toBe(dateTime(retry.next_retry, '+08:00'));
   expect(retrying.textContent).toContain('第 2/9 次失败，等待重试：上游服务错误');
+  expect(retrying.querySelector('.task-callout p')?.textContent).toBe(retry.error);
   const delivering = container.querySelector('.task-card[data-task-id="2"]')!;
   expect(delivering.querySelector('.badge')?.textContent).toBe('待投递');
   expect(delivering.textContent).not.toContain('下次重试');
   const running = container.querySelector('.task-card[data-task-id="3"]')!;
   expect(running.querySelector('.badge')?.textContent).toBe('运行中');
   expect(running.textContent).not.toContain('下次重试');
+});
+
+it.each([['ok', '已完成', 'accent'], ['error', '已失败', 'danger']])('keeps the last run outcome %s separate from the current schedule', async (status, label, tone) => {
+  bridge.request.mockImplementation(async (method: string) => method === 'tasks'
+    ? { tasks: [makeTask(1, { running: false })] }
+    : { trace: { status, steps: [] } });
+  await act(async () => root.render(createElement(TasksScreen, { timezone: '+08:00', notify: vi.fn(), actions: null })));
+  await act(async () => container.querySelector<HTMLButtonElement>('.task-history-trace .progress-toggle')!.click());
+  expect(container.querySelector('.task-status .badge')?.textContent).toBe('等待执行');
+  expect(container.querySelector('.task-history-trace .badge.' + tone)?.textContent).toBe(label);
 });
 
 it('opens and closes ActivityRail from live task events without lagging on activity ticks or wiping cards on transient refresh errors', async () => {

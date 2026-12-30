@@ -1,18 +1,21 @@
 import { revealLabel } from '../platform';
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
 import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useMinWidth, useResource, type Notify } from '../components';
-import { errorText, noteLink, type NoteLocation } from '../format';
+import { errorText, fileSize, noteLink, type NoteLocation } from '../format';
 
 type Note = { path: string; bytes: number };
 type TreeItem = { name: string; path: string; children?: TreeItem[] };
 
-function isSkill(path: string) {
-  return path.startsWith('skills/');
+function category(path: string) {
+  if (path === 'SHORT-TERM.md') return '未核实';
+  if (path.startsWith('procedures/')) return '程序性记忆';
+  if (path.startsWith('skills/')) return '通用技能';
 }
 
-function isProcedure(path: string) {
-  return path.startsWith('procedures/');
+function NoteBadge({ path }: { path: string }) {
+  const label = category(path);
+  return label ? <Badge tone={label === '未核实' ? 'warning' : 'accent'}>{label}</Badge> : null;
 }
 
 function fileTree(notes: Note[]) {
@@ -38,7 +41,7 @@ function fileTree(notes: Note[]) {
 
 function treeRows(items: TreeItem[], selected: string | undefined, onSelect: (path: string) => void, depth = 0): ReactNode[] {
   return items.flatMap((item) => {
-    const style = { paddingInlineStart: 8 + Math.min(depth, 5) * 10 };
+    const style = { paddingInlineStart: 9 + Math.min(depth, 4) * 14 };
     if (item.children) {
       return [<li className="folder-label" style={style} key={item.path}><Icon name="folder" />{item.name}</li>,
         ...treeRows(item.children, selected, onSelect, depth + 1)];
@@ -46,9 +49,7 @@ function treeRows(items: TreeItem[], selected: string | undefined, onSelect: (pa
     return <li key={item.path}>
       <button className="file-link" style={style} aria-current={selected === item.path ? 'true' : undefined}
         title={item.path} onClick={() => onSelect(item.path)}><Icon name="file" /><span>{item.name}</span>
-        {item.path === 'SHORT-TERM.md' && <Badge tone="warning">未核实</Badge>}
-        {isProcedure(item.path) && <Badge>程序性记忆</Badge>}
-        {isSkill(item.path) && <Badge>通用技能</Badge>}
+        <NoteBadge path={item.path} />
       </button>
     </li>;
   });
@@ -73,7 +74,9 @@ export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: b
   const loadNote = useCallback(() => path ? api.memoryRead(path) : Promise.resolve(''), [path]);
   const list = useResource(loadList);
   const note = useResource(loadNote, undefined, !!path);
-  const selectedInList = list.data?.some((item) => item.path === path);
+  const selected = list.data?.find((item) => item.path === path);
+  const bytes = useMemo(() => selected?.bytes ?? (note.data == null ? null : new TextEncoder().encode(note.data).byteLength),
+    [selected, note.data]);
   const wasSleeping = useRef(sleeping || sleep.pending);
   const working = sleeping || sleep.pending;
 
@@ -124,27 +127,29 @@ export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: b
       <summary>记忆整理结果</summary><Markdown text={sleep.summary} />
     </details>}
     <div className="split surface">
-      <aside className="split-nav" aria-label="记忆笔记">
-        {!compact && <h2>笔记</h2>}
+      <aside className="split-nav note-tree" aria-label="记忆笔记">
+        {!compact && <h2>{query ? '匹配笔记' : '笔记'}{list.data && ' · ' + list.data.length}</h2>}
         <ErrorLine>{list.error}</ErrorLine>
-        {list.loading && !list.data && <Empty>载入笔记…</Empty>}
+        {list.loading && !list.data && <Empty loading>载入笔记…</Empty>}
         {list.data && !list.data.length && <Empty>{query ? '没有匹配的笔记。' : '记忆目录中还没有笔记。'}</Empty>}
         {!!list.data?.length && (compact
-          ? <select aria-label="选择记忆笔记" value={selectedInList ? path : ''} onChange={(event) => select(event.target.value)}>
-            {!selectedInList && <option value="" disabled>选择笔记</option>}
-            {list.data.map((note) => <option key={note.path} value={note.path}>
-              {note.path}{note.path === 'SHORT-TERM.md' && ' · 未核实'}{isProcedure(note.path) && ' · 程序性记忆'}{isSkill(note.path) && ' · 通用技能'}
-            </option>)}
+          ? <select aria-label="选择记忆笔记" value={selected ? path : ''} onChange={(event) => select(event.target.value)}>
+            {!selected && <option value="" disabled>选择笔记</option>}
+            {list.data.map(({ path }) => {
+              const label = category(path);
+              return <option key={path} value={path}>{path}{label && ' · ' + label}</option>;
+            })}
           </select>
           : <ul className="file-tree">{treeRows(fileTree(list.data), path, select)}</ul>)}
       </aside>
       <section className="split-reader note-reader" ref={reader} aria-label="笔记内容">
-        {path && !(compact && selectedInList) && <header className="reader-title"><span className="path" title={path}>{path}</span>
-          {path === 'SHORT-TERM.md' && <Badge tone="warning">未核实</Badge>}
-          {path && isProcedure(path) && <Badge>程序性记忆</Badge>}
-          {path && isSkill(path) && <Badge>通用技能</Badge>}</header>}
+        {path && <header className="reader-title">
+          <Icon name="file" /><span className="path" title={path}>{path}</span>
+          <NoteBadge path={path} />
+          {bytes != null && <span className="meta note-size">{fileSize(bytes)}</span>}
+        </header>}
         <ErrorLine>{note.error || linkError}</ErrorLine>
-        {note.loading && note.data === null && <Empty>载入内容…</Empty>}
+        {note.loading && note.data === null && <Empty loading>载入内容…</Empty>}
         {note.data != null && <Markdown text={note.data} onRelative={openLink} fragment={location?.fragment} />}
         {!path && !list.loading && <Empty>选择一份笔记阅读。</Empty>}
       </section>

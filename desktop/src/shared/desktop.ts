@@ -1,4 +1,4 @@
-import type { Channel, Channels, Method, ProtocolEvent, PublicAttachment, RequestArgs, Result, RpcReply, Status } from './protocol.js';
+import type { Channel, Channels, McpPrompt, Method, ProtocolEvent, PublicAttachment, RequestArgs, Result, RpcReply, Status } from './protocol.js';
 
 export const sidebarBounds = { defaultWidth: 220, min: 184, max: 320 } as const;
 export const activityRailBounds = { defaultWidth: 304, min: 268, max: 460 } as const;
@@ -158,6 +158,57 @@ export type FilePreview = {
   | { kind: 'unsupported'; reason: 'directory' | 'too-large' | 'binary' }
 );
 
+/** Display-only projection of the local MCP discovery cache. */
+export interface McpCatalog {
+  servers: Record<string, McpCatalogServer>;
+}
+
+/** Cached capabilities, independent of the server's live connection state. */
+export interface McpCatalogServer {
+  fetched_at: number | null;
+  expires_at: number | null;
+  protocol: string | null;
+  server_info: { name: string; version?: string } | null;
+  instructions: string | null;
+  has_resources: boolean;
+  tools: McpCatalogTool[];
+  prompts: McpCatalogPromptSummary[];
+  resource_templates: McpCatalogResourceTemplate[];
+}
+
+/** A tool summary without raw schemas, examples or defaults. */
+export interface McpCatalogTool {
+  name: string;
+  title: string | null;
+  description: string | null;
+  annotations: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  } | null;
+  parameters: McpCatalogParameter[];
+}
+
+/** One top-level input property. */
+export interface McpCatalogParameter {
+  name: string;
+  type: string;
+  required: boolean;
+  description: string | null;
+}
+
+/** A prompt's server is the enclosing catalog key. */
+export type McpCatalogPromptSummary = Omit<McpPrompt, 'server'>;
+
+/** Resource metadata only, without resource contents. */
+export interface McpCatalogResourceTemplate {
+  uriTemplate: string;
+  name: string;
+  description: string | null;
+  mimeType: string | null;
+}
+
 export interface DesktopApi {
   snapshot(): Promise<{
     backend: BackendState; preferences: Preferences; navigation: string | null; loginItemAvailable: boolean;
@@ -173,6 +224,8 @@ export interface DesktopApi {
   /** Start a native file drag of this application's bundle. */
   dragPermissionApp(): Promise<void>;
   permissionAction(action: PermissionAction): Promise<void>;
+  /** Read display metadata from the backend's current data directory. */
+  mcpCatalog: () => Promise<McpCatalog>;
   memoryList(query: string): Promise<{ path: string; bytes: number }[]>;
   memoryRead(path: string): Promise<string>;
   pathForFile(file: File): string;

@@ -116,7 +116,7 @@ export function TasksScreen({
       {onCompose && <button type="button" className="button primary" aria-expanded={creating}
         onClick={() => { setCreating(!creating); resetList(); }}><Icon name="plus" />新任务</button>}
     </HeaderActions>
-    {onCompose && creating && <section className="task-start">
+    {onCompose && creating && <section className="surface task-start">
       <h2>想让我做什么？</h2>
       <p>选择一个开头，在对话里补充细节后发送。</p>
       <TaskStarters onChoose={onCompose} />
@@ -132,12 +132,12 @@ export function TasksScreen({
         placeholder="搜索任务、编号或来源" value={query} onChange={(event) => { setQuery(event.target.value); resetList(); }} /></label>
     </div>}
     <ErrorLine>{error}</ErrorLine>
-    {!loaded && loading && <Empty>载入任务…</Empty>}
-    {loaded && !tasks.length && !creating && <div className="work-empty">
+    {!loaded && loading && <Empty loading>载入任务…</Empty>}
+    {loaded && !tasks.length && !creating && <div className="surface work-empty">
       <Icon name="tasks" /><h2>目前没有待执行的任务。</h2>
       {onCompose && <><p>可以在对话中告诉我什么时候做什么。</p><TaskStarters onChoose={onCompose} /></>}
     </div>}
-    {tasks.length > 0 && !matches.length && <div className="work-empty">
+    {tasks.length > 0 && !matches.length && <div className="surface work-empty">
       <Icon name="search" /><h2>{query.trim() ? '没有匹配的任务' : '这里暂时没有任务'}</h2>
       <button className="button quiet" onClick={() => { setQuery(''); setFilter('all'); resetList(); }}>查看全部任务</button>
     </div>}
@@ -152,7 +152,7 @@ export function TasksScreen({
       const group = taskGroup(task, approvals);
       const attention = group === 'attention';
       const time = task.running ? run?.started_at : task.pending_delivery ? null : next;
-      return <article className="task-card" key={task.id} data-task-id={task.id}>
+      return <article className="surface task-card" key={task.id} data-task-id={task.id}>
         <span className="item-icon" data-group={group}><Icon name={attention ? 'attention'
           : task.running ? 'active' : task.every_minutes ? 'repeat' : 'clock'} /></span>
         <TaskPrompt text={task.prompt} focused={taskFocus === task.id} />
@@ -163,17 +163,22 @@ export function TasksScreen({
           </p>
         </div>
         <div className="task-status">
-          <Badge tone={attention ? 'warning' : task.running ? 'accent' : ''}>{badgeText}</Badge>
+          <Badge tone={run?.waiting_approval || task.pending_delivery || retry ? 'warning' : task.running ? 'accent' : ''}>{badgeText}</Badge>
           {time != null && <div className="task-time">
             <span>{retry ? '下次重试' : task.running ? '开始于' : '下次执行'}</span>
             <time dateTime={new Date(time).toISOString()}>{dateTime(time, timezone)}</time>
           </div>}
         </div>
-        {retry && <p className="meta">第 {retry.attempts}/{retry.max_attempts} 次失败，等待重试：{retry.error}</p>}
+        {retry && <div className="task-callout" data-tone="warning">
+          <Icon name="attention" />
+          <div className="grow"><strong>第 {retry.attempts}/{retry.max_attempts} 次失败，等待重试：</strong><p>{retry.error}</p></div>
+        </div>}
+        {task.running && run && (run.waiting_approval || run.pending_approvals > 0) && <div className="task-callout task-approval-note">
+          <Icon name="shield" />
+          <span className="grow">{run.waiting_approval ? '任务正在等待你的答复。'
+            : <>有 <strong>{run.pending_approvals} 项待确认审批</strong>，任务仍在后台继续执行。</>}</span>
+        </div>}
         {task.running && run && <div className="task-live-progress">
-          {!run.waiting_approval && run.pending_approvals > 0 && <p className="meta task-approval-note">
-            有 {run.pending_approvals} 项待确认审批，任务仍在后台继续执行。
-          </p>}
           <TurnProgress
             trace={{ status: 'running', started_at: run.started_at, usage: run.usage, steps: run.steps }}
             timezone={timezone}
@@ -186,10 +191,10 @@ export function TasksScreen({
           />
         </div>}
         {!task.running && task.has_history && <div className="task-history-trace">
-          <TaskTraceLoader taskId={task.id} timezone={timezone} label="查看最近执行步骤" />
+          <TaskTraceLoader taskId={task.id} timezone={timezone} label="查看最近执行步骤" showOutcome />
         </div>}
         {(task.cancellable || (approval && onReview)) && <div className="actions end">
-          {approval && onReview && <button className="button" onClick={() => onReview(approval)}>
+          {approval && onReview && <button className="button primary" onClick={() => onReview(approval)}>
             <Icon name="shield" />查看待确认请求</button>}
           {task.cancellable && <button className="button quiet danger-text" onClick={() => setConfirm(task)} disabled={cancelling === task.id}>取消任务</button>}
         </div>}
@@ -223,8 +228,8 @@ export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; a
       <button className="button" disabled={loading} onClick={() => void refresh()}><Icon name="refresh" />刷新</button>
     </HeaderActions>
     <ErrorLine>{error}</ErrorLine>
-    {!data && loading && <Empty>载入会话…</Empty>}
-    {data && !data.enabled && <div className="work-empty"><Icon name="code" /><h2>Code Agent 尚未启用</h2>
+    {!data && loading && <Empty loading>载入会话…</Empty>}
+    {data && !data.enabled && <div className="surface work-empty"><Icon name="code" /><h2>Code Agent 尚未启用</h2>
       <button className="button primary" onClick={configure}>前往设置</button></div>}
     {data?.enabled && !data.sessions.length && <Empty>还没有 Code Agent 会话。</Empty>}
     {!!data?.sessions.length && <div className="work-toolbar">
@@ -233,7 +238,7 @@ export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; a
         {[{ id: '', label: '全部' }, ...agents].map(({ id, label }) => <button key={id} type="button"
           aria-pressed={active === id} onClick={() => { setFilter(id); setLimit(pageSize); }}>{label}</button>)}
       </div>}
-      <span className="meta">{data.sessions.length} 个会话 · {data.sessions.filter((session) => session.running).length} 个运行中</span>
+      <span className="meta session-count" role="status">{sessions.length} 个会话 · {sessions.filter((session) => session.running).length} 个运行中</span>
       <label className="search-input"><Icon name="search" /><input type="search" aria-label="搜索会话"
         placeholder="搜索标题、目录、代理或会话 ID" value={query} onChange={(event) => { setQuery(event.target.value); setLimit(pageSize); }} /></label>
     </div>}
@@ -241,7 +246,9 @@ export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; a
     {sessions.slice(0, limit).map((session) => <details className="surface session-card" key={session.agent + ':' + session.id} open={(data?.sessions.length ?? 0) <= 2}>
       <summary className="row-heading card-header">
         <span className="item-icon"><Icon name="code" /></span>
-        <div className="grow"><h2>{session.title || '未命名会话'}</h2><p className="meta path">{session.cwd}</p></div>
+        <div className="grow"><h2>{session.title || '未命名会话'}</h2>
+          <p className="meta path" title={session.cwd}>{session.cwd.split(/[\\/]/).filter(Boolean).at(-1) || session.cwd}</p>
+        </div>
         <Badge>{session.agent_label}</Badge>
         <Badge tone={session.running ? 'accent' : ''}>{session.running ? '运行中' : '空闲'}</Badge>
         <Icon name="down" />
@@ -250,10 +257,11 @@ export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; a
         ['最近使用', relativeTime(session.last_used)], ['轮数', String(session.turns)],
         ['上下文', session.context_tokens == null ? '—' : session.context_tokens.toLocaleString('zh-CN') + ' token'],
       ]} />
-      {(session.last_request != null || session.last_reply != null) && <dl className="session-summaries">
+      <dl className="session-summaries">
+        <div><dt>工作目录</dt><dd><code>{session.cwd}</code></dd></div>
         {session.last_request != null && <div><dt>最近请求</dt><dd>{session.last_request}</dd></div>}
         {session.last_reply != null && <div><dt>最近回复</dt><dd>{session.last_reply}</dd></div>}
-      </dl>}
+      </dl>
       <div className="actions">
         <CopyButton label="复制会话 ID" text={session.id} />
         <ResumeCommand session={session} />

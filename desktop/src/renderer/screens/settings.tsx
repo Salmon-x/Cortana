@@ -37,11 +37,10 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
     : `已断开 · ${secondsUntil(backend.retryAt, now)} 秒后重试`;
   const activeBypass = status ? status.features.bypass : bypass?.active === true;
   const bypassPendingRestart = !!bypass && !bypass.loading && bypass.saved !== activeBypass;
-  const bypassBadge = !bypass || bypass.loading ? { text: activeBypass ? '当前后端已开启' : '已关闭（默认）', tone: activeBypass ? 'accent' : '' }
-    : bypass.dirty ? { text: bypass.enabled ? '待保存开启' : '待保存关闭', tone: bypass.enabled ? 'accent' : '' }
-    : bypassPendingRestart ? { text: bypass.saved ? '已保存开启 · 重启后端后生效' : '已保存关闭 · 重启后端后生效', tone: bypass.saved ? 'accent' : '' }
-    : activeBypass ? { text: '当前后端已开启', tone: 'accent' }
-    : { text: '已关闭（默认）', tone: '' };
+  const bypassWarning = activeBypass || bypass?.enabled || bypass?.saved;
+  const bypassBadge = bypass?.dirty && !bypass.loading ? (bypass.enabled ? '待保存开启' : '待保存关闭')
+    : bypassPendingRestart ? (bypass.saved ? '已保存开启 · 重启后端后生效' : '已保存关闭 · 重启后端后生效')
+    : activeBypass ? '当前后端已开启' : '已关闭（默认）';
 
   return <>
     <section className="surface settings-group">
@@ -64,19 +63,21 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
         <input type="checkbox" role="switch" checked={prefs.confirmQuit}
           onChange={(event) => action(save({ confirmQuit: event.target.checked }))} /></label>
     </section>
-    {bypass && <section className="surface settings-group bypass-settings" aria-label="全局 Bypass">
+    {bypass && <section className="surface settings-group bypass-settings" aria-label="全局 Bypass" data-warning={bypassWarning || undefined}>
       <header className="row-heading card-header">
+        <span className="item-icon"><Icon name="shield" /></span>
         <div className="grow"><h2>全局 Bypass</h2><p className="meta">修改保存并重启后端后生效 · 保留各项原策略</p></div>
-        <Badge tone={bypassBadge.tone as '' | 'accent'}>{bypassBadge.text}</Badge>
+        <Badge tone={bypassWarning ? 'warning' : ''}>{bypassBadge}</Badge>
       </header>
       <label className="setting-row" data-field="bypass">
-        <span>开启全局 Bypass<small>开启后，所有可由 Cortana 决定的工具、文件、Shell、MCP、浏览器、飞书回复、后台窗口、Claude Code 与 Codex 授权将自动批准（审计记为 bypass），不再向你发起审批；关闭并重启后端后恢复原有各模块策略。</small></span>
+        <span>开启全局 Bypass<small>开启后，Cortana 会自动批准它能决定的所有授权，包括工具、文件、Shell、MCP、浏览器、飞书回复、后台窗口、Claude Code 和 Codex。审计记录会标记为 bypass。关闭并重启后端后，各模块恢复原有策略。</small></span>
         <input type="checkbox" role="switch" aria-label="开启全局 Bypass"
           disabled={bypass.loading || bypass.saving} checked={bypass.enabled}
           onChange={(event) => bypass.onChange(event.target.checked)} />
       </label>
       <p className="bypass-boundaries">
-        仍保留的边界：已停用模块与工具过滤、你已拒绝的操作、子代理/通道/受管存储作用域、业务与页面校验、macOS 系统权限与 OAuth 登录；绝不代你回答真实信息、密钥、登录或提问。
+        <strong>仍保留的边界</strong>
+        已停用的模块、工具过滤和你已拒绝的操作仍受限制。子代理、通道和受管存储的访问范围、业务与页面校验、{isWindows ? 'Windows' : 'macOS'} 系统权限及 OAuth 登录要求保持不变。涉及真实信息、密钥、登录或提问时，仍需你本人处理。
       </p>
     </section>}
     <section className="surface settings-group">

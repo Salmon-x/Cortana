@@ -123,6 +123,9 @@ it('shows truthful global bypass states across OFF, pending save, pending restar
   const onChange = await render(false, false, false, 1);
   expect(document.body.textContent).toContain('全局 Bypass');
   expect(document.body.textContent).toContain('已关闭（默认）');
+  const warning = () => document.querySelector('.bypass-settings[data-warning] .badge.warning');
+  expect(warning()).toBeNull();
+  expect(document.querySelector('.bypass-boundaries strong')?.textContent).toBe('仍保留的边界');
   const toggle = document.querySelector<HTMLInputElement>('input[aria-label="开启全局 Bypass"]');
   expect(toggle?.checked).toBe(false);
   await act(async () => { toggle!.click(); });
@@ -131,10 +134,12 @@ it('shows truthful global bypass states across OFF, pending save, pending restar
   // 2. Toggled ON in draft, not saved yet
   await render(true, false, false, 1);
   expect(document.body.textContent).toContain('待保存开启');
+  expect(warning()?.textContent).toBe('待保存开启');
 
   // 3. Saved ON in config.toml, backend still running with OFF
   await render(true, true, false, 1);
   expect(document.body.textContent).toContain('已保存开启 · 重启后端后生效');
+  expect(warning()).not.toBeNull();
 
   // 4. Backend restarted (new generation) with bypass = true active
   await render(true, true, true, 2);
@@ -144,6 +149,9 @@ it('shows truthful global bypass states across OFF, pending save, pending restar
   // 5. Saved OFF in config.toml, backend still running with ON
   await render(false, false, true, 2);
   expect(document.body.textContent).toContain('已保存关闭 · 重启后端后生效');
+  expect(warning()).not.toBeNull();
+  await render(false, false, false, 3);
+  expect(warning()).toBeNull();
 });
 
 it('clarifies in PermissionGuide that macOS system permissions are independent of global bypass', async () => {

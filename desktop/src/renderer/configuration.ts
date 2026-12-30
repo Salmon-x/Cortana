@@ -138,7 +138,7 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
       number('idle_minutes', '空闲后断开（分钟）', '10', 0, '填 0 保持连接。'),
       number('max_result_chars', '工具结果字符上限', '20000', 1),
       number('max_images', '工具结果图片上限', '3', 0, '填 0 关闭图片保存和附加。'),
-      number('max_mounted', '每个话题最多挂载工具数', '16', 1),
+      number('max_mounted', '每个上下文最多挂载工具数', '16', 1),
     ] },
   ],
 };
@@ -174,7 +174,7 @@ export function serverGroups(name: string, server: ConfigTable): Group[] {
     { title: '工具与资源', path, fields: [
       list('include', '仅包含的工具', '工具名称或匹配规则'), list('exclude', '排除的工具', '工具名称或匹配规则'),
       number('max_tools', '工具数量上限', '100', 1), list('always_load', '常驻工具', '工具名称'),
-      toggle('mount', '允许按话题挂载', false), toggle('resources', '可读取资源', true), toggle('prompts', '可使用提示词', true),
+      toggle('mount', '允许按上下文挂载', false), toggle('resources', '可读取资源', true), toggle('prompts', '可使用提示词', true),
     ] },
     { title: '权限', path, fields: [
       select('approval', '默认审批方式', [['', '询问'], ['allow', '允许']]),

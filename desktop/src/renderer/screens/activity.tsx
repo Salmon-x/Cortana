@@ -31,7 +31,7 @@ function OpenPromptCard({ prompt, answer, disabled }: {
     <PromptHtml html={prompt.html} />
     {prompt.buttons.map((row, index) => <div className="actions prompt-options" key={index}>
       {row.map((button) => <button key={button.data} type="button"
-        className={'button ' + (button.data === 'allow' ? 'primary' : button.data === 'deny' ? 'quiet deny' : '')}
+        className={'button ' + (button.data === 'allow' ? 'primary' : button.data === 'deny' ? 'deny' : '')}
         disabled={disabled} onClick={() => submit({ button: button.data })}>{button.label}</button>)}
     </div>)}
     <form className="prompt-answer" onSubmit={(event) => {
@@ -118,7 +118,7 @@ function ActivityTaskCard({ task, now, onTasks }: {
         <Badge tone="warning">{run.pending_approvals} 项待确认</Badge>}
       {run?.resumed && <Badge>中断后继续</Badge>}
       {recall && recallBadge && <span className="progress-recall-badge" data-recall-state={recall.state} title={recallBadge}>
-        <Icon name="memory" />{recallBadge}
+        <Icon name="memory" /><span className="progress-recall-label">{recallBadge}</span>
       </span>}
       {errors > 0 && <Badge tone="danger">{errors} 项出错</Badge>}
     </div>}
@@ -237,7 +237,7 @@ export function ActivityRail({ open, docked = false, width = activityRailBounds.
     .filter(Boolean).join(' · ');
   const hasOtherActivity = hasReplies || runningTasks > 0 || organizingMemory;
 
-  return <aside className="activity-rail" aria-label="右侧活动栏">
+  return <aside className={docked ? 'activity-rail' : 'activity-rail overlay'} aria-label="右侧活动栏">
     {docked && onDragWidth && onCommitWidth && <ResizeHandle
       side="right"
       label="调整右侧活动栏宽度"
@@ -250,8 +250,10 @@ export function ActivityRail({ open, docked = false, width = activityRailBounds.
     />}
     <header className="activity-header">
       <h2>{pending.length > 0 && !hasOtherActivity ? '等你确认' : '正在处理'}</h2>
-      <button type="button" className="button quiet icon-button" aria-label="收起活动栏" title="收起活动栏"
-        onClick={onCollapse}><Icon name="panelRight" /></button>
+      {!docked && <kbd aria-hidden="true">Esc</kbd>}
+      <button type="button" className="button quiet icon-button" aria-label="收起活动栏"
+        title={docked ? '收起活动栏' : '收起活动栏 · Esc'} aria-keyshortcuts={docked ? undefined : 'Escape'}
+        onClick={onCollapse}><Icon name={docked ? 'panelRight' : 'close'} /></button>
     </header>
     <div className="activity-body">
       {pending.length > 0 && <section className="activity-section activity-prompts" aria-label="待确认" ref={promptsRef} tabIndex={-1}>
