@@ -59,6 +59,13 @@ pub(crate) struct ProjectRecord {
     /// Working-tree file manifest at import time (excluding `.git/**`), used for conflict checks.
     #[serde(default)]
     pub(crate) base_manifest: BTreeMap<String, ManifestEntry>,
+    /// Whether `.gitignore`-matched files were included when staging this import.
+    #[serde(default)]
+    pub(crate) include_ignored: bool,
+    /// Marked true once `source_root` has drifted (after delivery or external edits) so new sessions
+    /// import a fresh baseline without disturbing existing workspaces on this older project.
+    #[serde(default)]
+    pub(crate) superseded: bool,
     /// Count of files excluded during filtered staging.
     #[serde(default)]
     pub(crate) excluded_count: usize,
@@ -108,6 +115,15 @@ pub(crate) struct DeliveryBackupItem {
     /// Original POSIX mode when `existed_before` and regular file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<u32>,
+    /// Live manifest fingerprint of `source_root/<rel_path>` immediately before delivery ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_before: Option<ManifestEntry>,
+    /// Manifest fingerprint of the payload delivery planned to write (`None` for Delete).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) written_entry: Option<ManifestEntry>,
+    /// Whether this delivery operation deletes `rel_path` from `source_root`.
+    #[serde(default)]
+    pub(crate) was_delete: bool,
 }
 
 /// Active delivery transaction persisted before touching `source_root` so crashes roll back safely.
@@ -229,12 +245,15 @@ impl Ledger {
         id
     }
 
-    /// Find the most recent project imported from `source_root`.
-    pub(crate) fn find_project_by_source(&self, source_root: &Path) -> Option<&ProjectRecord> {
+    /// Find the most recent non-superseded project imported from `source_root`.
+    pub(crate) fn find_active_project_by_source(
+        &self,
+        source_root: &Path,
+    ) -> Option<&ProjectRecord> {
         self.projects
             .iter()
             .rev()
-            .find(|proj| same(&proj.source_root, source_root))
+            .find(|proj| !proj.superseded && same(&proj.source_root, source_root))
     }
 
     /// Find a project by ID or full LayerFS project name.

@@ -15,9 +15,10 @@ mod tools;
 mod tests;
 
 use std::{
+    collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex, RwLock},
 };
 
 use cortana_core::{RunContext, Tool};
@@ -36,7 +37,7 @@ use deliver::{
     apply_delivery_ops, classify_diff_items, create_delivery_backup, prepare_delivery_plan,
     rollback_pending_delivery,
 };
-use stage::{is_sensitive_path, stage_source};
+use stage::{scan_source_manifest, stage_source, validate_import_source};
 use store::{Ledger, ProjectRecord, SnapshotRecord, WorkspaceRecord, WorkspaceState, now_ms};
 
 /// RAII cleanup guard for transient staging and export scratch directories.
@@ -48,6 +49,38 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// RAII busy lease held while a Code Agent turn is actively executing inside a workspace.
+///
+/// Automatically decrements the workspace's active-turn count on drop, even if the turn future
+/// is cancelled or unwinds before `after_tool_call` runs.
+pub(crate) struct BusyWorkspaceGuard {
+    inner: Arc<Inner>,
+    workspace_id: String,
+}
+
+impl Drop for BusyWorkspaceGuard {
+    fn drop(&mut self) {
+        let mut busy = self.inner.busy.lock().unwrap();
+        if let Some(count) = busy.get_mut(&self.workspace_id) {
+            if *count <= 1 {
+                busy.remove(&self.workspace_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Read-only metadata linking a Code Agent session to its LayerFS workspace and source repository.
+#[derive(Clone, Debug)]
+pub(crate) struct LayerfsSessionMeta {
+    pub(crate) workspace_id: String,
+    pub(crate) project_id: String,
+    pub(crate) source_root: PathBuf,
+    pub(crate) mount_path: PathBuf,
+    pub(crate) state: WorkspaceState,
+}
+
 /// Centralized manager for Cortana's optional LayerFS workspace lifecycle.
 #[derive(Clone)]
 pub(crate) struct LayerfsManager(Arc<Inner>);
@@ -55,11 +88,13 @@ pub(crate) struct LayerfsManager(Arc<Inner>);
 struct Inner {
     config: LayerfsConfig,
     cli: LayerfsCli,
+    data_dir: PathBuf,
     ledger_path: PathBuf,
     backup_root: PathBuf,
     local_policy: LocalPolicy,
     owners: Arc<Owners>,
     lock: Mutex<()>,
+    busy: StdMutex<HashMap<String, usize>>,
     availability: RwLock<LayerfsAvailability>,
 }
 
@@ -76,11 +111,13 @@ impl LayerfsManager {
         Self(Arc::new(Inner {
             config,
             cli,
+            data_dir: data_dir.to_path_buf(),
             ledger_path: data_dir.join("layerfs-workspaces.json"),
             backup_root: data_dir.join("layerfs").join("delivery-backups"),
             local_policy,
             owners,
             lock: Mutex::new(()),
+            busy: StdMutex::new(HashMap::new()),
             availability: RwLock::new(initial),
         }))
     }
@@ -88,6 +125,167 @@ impl LayerfsManager {
     /// Whether `[code_agent.layerfs].enabled` is true for this backend process.
     pub(crate) fn enabled(&self) -> bool {
         self.0.config.enabled
+    }
+
+    /// Acquire a RAII busy lease for `workspace_id` while a Code Agent turn is running inside it.
+    pub(crate) fn acquire_busy(&self, workspace_id: &str) -> BusyWorkspaceGuard {
+        let mut busy = self.0.busy.lock().unwrap();
+        *busy.entry(workspace_id.to_owned()).or_insert(0) += 1;
+        BusyWorkspaceGuard {
+            inner: Arc::clone(&self.0),
+            workspace_id: workspace_id.to_owned(),
+        }
+    }
+
+    /// Whether any Code Agent turn is currently executing inside `workspace_id`.
+    pub(crate) fn is_busy(&self, workspace_id: &str) -> bool {
+        self.0
+            .busy
+            .lock()
+            .unwrap()
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn require_not_busy(&self, workspace_id: &str, action: &str) -> Result<(), LayerfsError> {
+        if self.is_busy(workspace_id) {
+            return Err(LayerfsError::Invalid(format!(
+                "工作区 `{workspace_id}` 正在运行 Code Agent，禁止执行 `{action}`。请等待当前会话结束后再操作。"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Look up LayerFS workspace/source metadata for a Code Agent session without invoking the CLI.
+    pub(crate) fn session_metadata(
+        &self,
+        agent: CodeAgentId,
+        session_id: &str,
+        recorded_cwd: Option<&Path>,
+    ) -> Option<LayerfsSessionMeta> {
+        let ledger = Ledger::load(&self.0.ledger_path).ok()?;
+        let ws = ledger
+            .find_workspace_for_session(agent, session_id)
+            .or_else(|| {
+                let cwd = recorded_cwd?;
+                ledger.find_workspace_by_path(cwd).or_else(|| {
+                    let resolved = fs::canonicalize(cwd).ok()?;
+                    ledger.find_workspace_by_path(&resolved)
+                })
+            })?;
+        let project = ledger.find_project(&ws.project_id)?;
+        Some(LayerfsSessionMeta {
+            workspace_id: ws.id.clone(),
+            project_id: project.id.clone(),
+            source_root: project.source_root.clone(),
+            mount_path: ws.mount_path.clone(),
+            state: ws.state,
+        })
+    }
+
+    /// Return all recorded LayerFS workspace mount paths whose `source_root` (or `mount_path`) is
+    /// related to `query_cwd` (same directory, parent, or descendant), without invoking the CLI.
+    pub(crate) fn matching_mount_paths_for_cwd(&self, query_cwd: &Path) -> Vec<PathBuf> {
+        let Ok(ledger) = Ledger::load(&self.0.ledger_path) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut mounts = Vec::new();
+        for ws in &ledger.workspaces {
+            let source_matches = ledger
+                .find_project(&ws.project_id)
+                .is_some_and(|proj| paths_related(&proj.source_root, query_cwd));
+            let mount_matches = paths_related(&ws.mount_path, query_cwd);
+            if (source_matches || mount_matches) && seen.insert(ws.mount_path.clone()) {
+                mounts.push(ws.mount_path.clone());
+            }
+        }
+        mounts
+    }
+
+    /// Guard Code Agent tool calls when LayerFS is turned OFF (`enabled = false`) so old
+    /// LayerFS-managed sessions or paths inside `mount_root` cannot silently write into
+    /// unmounted/empty mount directories.
+    pub(crate) fn guard_when_disabled(
+        &self,
+        agent: CodeAgentId,
+        session: Option<&str>,
+        recorded_cwd: Option<&Path>,
+        explicit_cwd: Option<&Path>,
+    ) -> Result<(), LayerfsError> {
+        let ledger = Ledger::load(&self.0.ledger_path).unwrap_or_default();
+
+        if let Some(sid) = session {
+            if let Some(ws) = ledger.find_workspace_for_session(agent, sid) {
+                let source_hint = ledger
+                    .find_project(&ws.project_id)
+                    .map(|p| p.source_root.display().to_string())
+                    .unwrap_or_else(|| "源项目目录".to_owned());
+                return Err(LayerfsError::Invalid(format!(
+                    "LayerFS 已关闭，禁止续接旧的 LayerFS 受管会话 `{sid}`（工作区 `{}`，原挂载点 `{}`），防止误写入未挂载的空目录。请重新开启「设置 → Code Agent → LayerFS」后再续接，或直接在源目录 `{source_hint}` 开启新会话。",
+                    ws.id,
+                    ws.mount_path.display()
+                )));
+            }
+            if let Some(cwd) = recorded_cwd {
+                if let Some(ws) = find_ws_any_path(&ledger, cwd) {
+                    let source_hint = ledger
+                        .find_project(&ws.project_id)
+                        .map(|p| p.source_root.display().to_string())
+                        .unwrap_or_else(|| "源项目目录".to_owned());
+                    return Err(LayerfsError::Invalid(format!(
+                        "LayerFS 已关闭，会话 `{sid}` 记录的工作目录 `{}` 属于 LayerFS 工作区 `{}`，已阻止续接以防误写入未挂载的空目录。请重新开启 LayerFS 后再续接，或在源目录 `{source_hint}` 开启新会话。",
+                        cwd.display(),
+                        ws.id
+                    )));
+                }
+                if self.is_layerfs_managed_dir(cwd) {
+                    return Err(LayerfsError::Invalid(format!(
+                        "LayerFS 已关闭，会话 `{sid}` 记录的工作目录 `{}` 位于 LayerFS 挂载/存储目录内，已阻止续接以防误写入未挂载的空目录。请重新开启 LayerFS 后再续接，或在源项目目录开启新会话。",
+                        cwd.display()
+                    )));
+                }
+            }
+        }
+
+        if let Some(cwd) = explicit_cwd {
+            if let Some(ws) = find_ws_any_path(&ledger, cwd) {
+                let source_hint = ledger
+                    .find_project(&ws.project_id)
+                    .map(|p| p.source_root.display().to_string())
+                    .unwrap_or_else(|| "源项目目录".to_owned());
+                return Err(LayerfsError::Invalid(format!(
+                    "LayerFS 已关闭，禁止在 LayerFS 工作区挂载目录 `{}`（工作区 `{}`）中启动会话，防止误写入未挂载的空目录。请在源目录 `{source_hint}` 开启新会话，或重新开启 LayerFS。",
+                    cwd.display(),
+                    ws.id
+                )));
+            }
+            if self.is_layerfs_managed_dir(cwd) {
+                return Err(LayerfsError::Invalid(format!(
+                    "LayerFS 已关闭，禁止在 LayerFS 挂载/存储目录 `{}` 中启动会话，防止误写入未挂载的空目录。请在源项目目录开启新会话，或重新开启 LayerFS。",
+                    cwd.display()
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn is_layerfs_managed_dir(&self, candidate: &Path) -> bool {
+        let resolved_cand =
+            fs::canonicalize(candidate).unwrap_or_else(|_| normalize_lex(candidate));
+        for root in [&self.0.config.mount_root, &self.0.config.root] {
+            let resolved_root = fs::canonicalize(root).unwrap_or_else(|_| normalize_lex(root));
+            if under(candidate, root)
+                || under(&resolved_cand, root)
+                || under(&resolved_cand, &resolved_root)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Re-probe LayerFS binary and platform availability asynchronously.
@@ -121,6 +319,7 @@ impl LayerfsManager {
 
     fn excluded_roots(&self, extra: Option<&Path>) -> Vec<PathBuf> {
         let mut roots = vec![
+            self.0.data_dir.clone(),
             self.0.config.root.clone(),
             self.0.config.mount_root.clone(),
             self.0.backup_root.clone(),
@@ -192,6 +391,7 @@ impl LayerfsManager {
                     "baseline_commit": p.baseline_commit,
                     "baseline_note": p.baseline_note,
                     "manifest_files": p.base_manifest.len(),
+                    "superseded": p.superseded,
                     "excluded_count": p.excluded_count,
                     "created_at": p.created_at,
                 })
@@ -250,6 +450,7 @@ impl LayerfsManager {
                 "last_commit": ws.last_commit,
                 "title": ws.title,
                 "state": ws.state,
+                "busy": self.is_busy(&ws.id),
                 "delivered_commit": ws.delivered_commit,
                 "snapshots": ws.snapshots,
                 "sessions": ws.sessions,
@@ -281,7 +482,7 @@ impl LayerfsManager {
         }))
     }
 
-    /// Import `source` (or reuse an existing project) and mount an isolated workspace.
+    /// Import `source` (or reuse an existing up-to-date project) and mount an isolated workspace.
     pub(crate) async fn create_workspace(
         &self,
         source: &Path,
@@ -293,32 +494,44 @@ impl LayerfsManager {
         self.require_available().await?;
         self.0.cli.ensure_home_and_store().await?;
 
-        let canonical_source = fs::canonicalize(source).map_err(|err| {
-            LayerfsError::Invalid(format!("源目录不可访问（{}）：{err}", source.display()))
-        })?;
-        if !canonical_source.is_dir() {
-            return Err(LayerfsError::Invalid(format!(
-                "源路径不是目录：{}",
-                source.display()
-            )));
-        }
-        if hidden_path(source)
-            || is_sensitive_path(&self.0.local_policy.paths, source)
-            || is_sensitive_path(&self.0.local_policy.paths, &canonical_source)
-        {
-            return Err(LayerfsError::Invalid(format!(
-                "源目录位于受保护或敏感位置，拒绝创建 LayerFS 工作区：{}",
-                source.display()
-            )));
-        }
+        let base_excluded = self.excluded_roots(None);
+        let canonical_source =
+            validate_import_source(source, &self.0.local_policy.paths, &base_excluded)?;
 
         let _guard = self.0.lock.lock().await;
         let mut ledger = Ledger::load(&self.0.ledger_path)?;
 
+        let mut superseded_project_id: Option<String> = None;
         let existing_project = if fresh_project {
             None
+        } else if let Some(candidate) = ledger
+            .find_active_project_by_source(&canonical_source)
+            .cloned()
+        {
+            if candidate.include_ignored != include_ignored {
+                None
+            } else {
+                // Verify the source directory has not changed since this project was imported.
+                let live_manifest = scan_source_manifest(
+                    &canonical_source,
+                    &self.0.local_policy.paths,
+                    &base_excluded,
+                    candidate.include_ignored,
+                )?;
+                if live_manifest == candidate.base_manifest {
+                    Some(candidate)
+                } else {
+                    // Non-destructively retire the stale baseline for *new* sessions while leaving
+                    // all existing workspaces and branches on the older project completely intact.
+                    if let Some(proj_mut) = ledger.find_project_mut(&candidate.id) {
+                        proj_mut.superseded = true;
+                    }
+                    superseded_project_id = Some(candidate.id);
+                    None
+                }
+            }
         } else {
-            ledger.find_project_by_source(&canonical_source).cloned()
+            None
         };
 
         let (project, imported_files, excluded_count, excluded_samples, reused_project) =
@@ -366,6 +579,8 @@ impl LayerfsManager {
                     baseline_commit: None,
                     baseline_note: None,
                     base_manifest: staged.manifest,
+                    include_ignored,
+                    superseded: false,
                     excluded_count: staged.excluded_count,
                 };
                 ledger.projects.push(record.clone());
@@ -408,6 +623,8 @@ impl LayerfsManager {
             "base_commit": ws.base_commit,
             "reused_project": reused_project,
             "reused_baseline": reused_baseline,
+            "reimported_due_to_source_change": superseded_project_id.is_some(),
+            "superseded_project_id": superseded_project_id,
             "imported_files": imported_files,
             "excluded_count": excluded_count,
             "excluded_samples": excluded_samples,
@@ -424,9 +641,14 @@ impl LayerfsManager {
         let _guard = self.0.lock.lock().await;
         let mut ledger = Ledger::load(&self.0.ledger_path)?;
 
-        let ws = self
-            .ensure_mounted_locked(&mut ledger, workspace_id)
-            .await?;
+        let target_id = ledger
+            .find_workspace(workspace_id)
+            .ok_or_else(|| LayerfsError::Invalid(format!("未找到工作区：{workspace_id}")))?
+            .id
+            .clone();
+        self.require_not_busy(&target_id, "baseline_commit")?;
+
+        let ws = self.ensure_mounted_locked(&mut ledger, &target_id).await?;
         let project = ledger
             .find_project(&ws.project_id)
             .ok_or_else(|| LayerfsError::Invalid(format!("未找到项目：{}", ws.project_id)))?
@@ -628,9 +850,14 @@ impl LayerfsManager {
         let _guard = self.0.lock.lock().await;
         let mut ledger = Ledger::load(&self.0.ledger_path)?;
 
-        let ws = self
-            .ensure_mounted_locked(&mut ledger, workspace_id)
-            .await?;
+        let target_id = ledger
+            .find_workspace(workspace_id)
+            .ok_or_else(|| LayerfsError::Invalid(format!("未找到工作区：{workspace_id}")))?
+            .id
+            .clone();
+        self.require_not_busy(&target_id, "restore")?;
+
+        let ws = self.ensure_mounted_locked(&mut ledger, &target_id).await?;
         let project = ledger
             .find_project(&ws.project_id)
             .ok_or_else(|| LayerfsError::Invalid(format!("未找到项目：{}", ws.project_id)))?
@@ -849,9 +1076,14 @@ impl LayerfsManager {
         let _guard = self.0.lock.lock().await;
         let mut ledger = Ledger::load(&self.0.ledger_path)?;
 
-        let ws = self
-            .ensure_mounted_locked(&mut ledger, workspace_id)
-            .await?;
+        let target_id = ledger
+            .find_workspace(workspace_id)
+            .ok_or_else(|| LayerfsError::Invalid(format!("未找到工作区：{workspace_id}")))?
+            .id
+            .clone();
+        self.require_not_busy(&target_id, "deliver")?;
+
+        let ws = self.ensure_mounted_locked(&mut ledger, &target_id).await?;
         let project = ledger
             .find_project(&ws.project_id)
             .ok_or_else(|| LayerfsError::Invalid(format!("未找到项目：{}", ws.project_id)))?
@@ -1018,10 +1250,40 @@ impl LayerfsManager {
         }
 
         let _ = fs::remove_dir_all(&backup_dir);
+        let all_deliverable_count = classify_diff_items(
+            &project,
+            Some(&ws.mount_path),
+            &raw_diff,
+            &self.0.local_policy.paths,
+            None,
+            include_ignored,
+        )
+        .0
+        .len();
+        let selected_deliverable_count = classify_diff_items(
+            &project,
+            Some(&ws.mount_path),
+            &raw_diff,
+            &self.0.local_policy.paths,
+            selected_paths,
+            include_ignored,
+        )
+        .0
+        .len();
+        let full_delivery =
+            selected_paths.is_none() || selected_deliverable_count >= all_deliverable_count;
+
         let now = now_ms();
+        // `source_root` now contains delivered edits, so mark this project superseded for future
+        // *new* sessions without touching any existing workspaces/branches on the old project.
+        if let Some(proj_mut) = ledger.find_project_mut(&project.id) {
+            proj_mut.superseded = true;
+        }
         if let Some(ws_mut) = ledger.find_workspace_mut(&ws.id) {
-            ws_mut.state = WorkspaceState::Delivered;
-            ws_mut.delivered_commit = Some(delivery_commit.clone());
+            if full_delivery {
+                ws_mut.state = WorkspaceState::Delivered;
+                ws_mut.delivered_commit = Some(delivery_commit.clone());
+            }
             ws_mut.updated_at = now;
         }
         ledger.save(&self.0.ledger_path)?;
@@ -1031,6 +1293,7 @@ impl LayerfsManager {
             "workspace_id": ws.id,
             "source_root": project.source_root,
             "delivery_commit": delivery_commit,
+            "partial_delivery": !full_delivery,
             "applied": planned_summary,
             "skipped_identical": plan.skipped_identical,
             "ignored_count": plan.ignored_paths.len(),
@@ -1048,6 +1311,7 @@ impl LayerfsManager {
         let mut ledger = Ledger::load(&self.0.ledger_path)?;
 
         let mut rolled_back_deliveries = Vec::new();
+        let mut preserved_third_party = Vec::new();
         let mut errors = Vec::new();
 
         // 1. Roll back any interrupted delivery transactions left on disk after a crash.
@@ -1055,7 +1319,16 @@ impl LayerfsManager {
         let mut remaining_pending = Vec::new();
         for pending in pending_list {
             match rollback_pending_delivery(&pending) {
-                Ok(()) => rolled_back_deliveries.push(pending.tx_id),
+                Ok(report) => {
+                    if !report.preserved_third_party.is_empty() {
+                        preserved_third_party.push(json!({
+                            "tx_id": pending.tx_id,
+                            "paths": report.preserved_third_party,
+                            "backup_dir": pending.backup_dir,
+                        }));
+                    }
+                    rolled_back_deliveries.push(pending.tx_id);
+                }
                 Err(err) => {
                     errors.push(format!("回滚中断交付 {} 失败：{err}", pending.tx_id));
                     remaining_pending.push(pending);
@@ -1065,7 +1338,8 @@ impl LayerfsManager {
         ledger.pending_deliveries = remaining_pending;
         ledger.save(&self.0.ledger_path)?;
 
-        // 2. Verify and re-mount any lost active workspaces at their exact original `mount_path`.
+        // 2. Verify and re-mount any lost active workspaces at their exact original `mount_path`,
+        //    never disturbing workspaces currently running a Code Agent turn.
         let target_ids: Vec<String> = ledger
             .workspaces
             .iter()
@@ -1079,7 +1353,12 @@ impl LayerfsManager {
 
         let mut recovered = Vec::new();
         let mut already_healthy = Vec::new();
+        let mut skipped_busy = Vec::new();
         for ws_id in target_ids {
+            if self.is_busy(&ws_id) {
+                skipped_busy.push(ws_id);
+                continue;
+            }
             match self.check_or_remount_locked(&mut ledger, &ws_id).await {
                 Ok((ws, was_remounted)) => {
                     if was_remounted {
@@ -1100,7 +1379,9 @@ impl LayerfsManager {
         Ok(json!({
             "recovered": recovered,
             "already_healthy": already_healthy,
+            "skipped_busy": skipped_busy,
             "rolled_back_deliveries": rolled_back_deliveries,
+            "preserved_third_party": preserved_third_party,
             "errors": errors,
         }))
     }
@@ -1118,6 +1399,7 @@ impl LayerfsManager {
         let _guard = self.0.lock.lock().await;
         let mut ledger = Ledger::load(&self.0.ledger_path)?;
 
+        let single_target = workspace_id.is_some();
         let target_ws_ids: Vec<String> = if let Some(ws_id) = workspace_id {
             let ws = ledger
                 .find_workspace(ws_id)
@@ -1159,6 +1441,39 @@ impl LayerfsManager {
             if ws.state == WorkspaceState::Archived {
                 continue;
             }
+            if self.is_busy(&ws.id) {
+                if single_target {
+                    return Err(LayerfsError::Invalid(format!(
+                        "工作区 `{}` 正在运行 Code Agent，禁止执行 `cleanup`。请等待当前会话结束后再清理。",
+                        ws.id
+                    )));
+                }
+                skipped.push(json!({
+                    "workspace_id": ws.id,
+                    "reason": "工作区正在运行 Code Agent，已跳过清理。",
+                }));
+                continue;
+            }
+
+            if !discard {
+                if let Ok(status) = self.0.cli.workspace_status(&ws.layerfs_workspace).await
+                    && status.has_changes
+                {
+                    skipped.push(json!({
+                        "workspace_id": ws.id,
+                        "reason": "存在未提交改动；如需放弃请传 discard=true，或先 snapshot/deliver。",
+                    }));
+                    continue;
+                }
+                if self.has_undelivered_committed_work(&project, &ws).await {
+                    skipped.push(json!({
+                        "workspace_id": ws.id,
+                        "reason": "存在未交付的已提交改动（含自动检查点）；为防丢失工作已跳过清理，请先 deliver 交付或传 discard=true 确认放弃。",
+                    }));
+                    continue;
+                }
+            }
+
             if let Err(err) = self
                 .0
                 .cli
@@ -1341,7 +1656,46 @@ impl LayerfsManager {
         Ok(mounted.id)
     }
 
-    /// Record session binding and take a fast (<2 ms) durability checkpoint after a Code Agent turn.
+    /// Return true if `ws` has committed changes beyond `base_commit` that have not been fully
+    /// delivered to `source_root` (excluding workspaces sitting solely at the project's shared
+    /// prepared baseline).
+    async fn has_undelivered_committed_work(
+        &self,
+        project: &ProjectRecord,
+        ws: &WorkspaceRecord,
+    ) -> bool {
+        if ws.last_commit == ws.base_commit {
+            return false;
+        }
+        if ws.delivered_commit.as_deref() == Some(ws.last_commit.as_str()) {
+            return false;
+        }
+        if project.baseline_commit.as_deref() == Some(ws.last_commit.as_str()) {
+            return false;
+        }
+        match self
+            .0
+            .cli
+            .commit_diff(
+                &project.layerfs_project,
+                &ws.last_commit,
+                &ws.base_commit,
+                false,
+            )
+            .await
+        {
+            Ok(items) => items.iter().any(|item| {
+                let rel = item.path.trim_matches('/');
+                item.entry_type != "dir"
+                    && !rel.is_empty()
+                    && !rel.split('/').any(|comp| comp == ".git")
+            }),
+            // Fail safe: if diff cannot be inspected, assume undelivered work exists.
+            Err(_) => true,
+        }
+    }
+
+    /// Record session binding and take a durability checkpoint after a Code Agent turn.
     pub(crate) async fn finish_code_agent_turn(
         &self,
         workspace_id: &str,
@@ -1580,6 +1934,40 @@ impl LayerfsManager {
         let updated = ledger.find_workspace(&ws.id).cloned().unwrap_or(ws);
         Ok((updated, true))
     }
+}
+
+fn find_ws_any_path<'a>(ledger: &'a Ledger, cwd: &Path) -> Option<&'a WorkspaceRecord> {
+    if let Some(ws) = ledger.find_workspace_by_path(cwd) {
+        return Some(ws);
+    }
+    let norm = fs::canonicalize(cwd).unwrap_or_else(|_| normalize_lex(cwd));
+    ledger.find_workspace_by_path(&norm).or_else(|| {
+        ledger.workspaces.iter().rev().find(|w| {
+            let wm =
+                fs::canonicalize(&w.mount_path).unwrap_or_else(|_| normalize_lex(&w.mount_path));
+            under(&norm, &wm)
+        })
+    })
+}
+
+fn normalize_lex(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn paths_related(a: &Path, b: &Path) -> bool {
+    let ra = fs::canonicalize(a).unwrap_or_else(|_| normalize_lex(a));
+    let rb = fs::canonicalize(b).unwrap_or_else(|_| normalize_lex(b));
+    ra.starts_with(&rb) || rb.starts_with(&ra)
 }
 
 fn resolve_snapshot_target(

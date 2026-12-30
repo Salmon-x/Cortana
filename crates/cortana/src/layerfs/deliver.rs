@@ -340,6 +340,16 @@ pub(crate) async fn prepare_delivery_plan(
     })
 }
 
+/// Outcome of rolling back a failed or interrupted delivery transaction.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RollbackReport {
+    /// Relative paths cleanly restored to their pre-delivery state (or removed if newly created).
+    pub(crate) restored: Vec<String>,
+    /// Relative paths intentionally left untouched because a third party modified/created them
+    /// after delivery started; backups remain on disk for manual inspection.
+    pub(crate) preserved_third_party: Vec<String>,
+}
+
 /// Build backup copies before mutating `source_root`, returning a crash-recoverable [`PendingDelivery`].
 pub(crate) fn create_delivery_backup(
     tx_id: &str,
@@ -354,6 +364,13 @@ pub(crate) fn create_delivery_backup(
     for (idx, op) in ops.iter().enumerate() {
         let rel = op.rel_path();
         let src = source_root.join(rel);
+        let (written_entry, was_delete) = match op {
+            PlannedOp::Write {
+                workspace_entry, ..
+            } => (Some(workspace_entry.clone()), false),
+            PlannedOp::Delete { .. } => (None, true),
+        };
+        let expected_before = inspect_manifest_entry(&src)?;
         match fs::symlink_metadata(&src) {
             Ok(meta) if meta.file_type().is_file() => {
                 let backup_path = backup_dir.join(format!("item-{idx}.bak"));
@@ -364,6 +381,9 @@ pub(crate) fn create_delivery_backup(
                     backup_path: Some(backup_path),
                     symlink_target: None,
                     mode: Some(file_mode(&meta)),
+                    expected_before,
+                    written_entry,
+                    was_delete,
                 });
             }
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -374,6 +394,9 @@ pub(crate) fn create_delivery_backup(
                     backup_path: None,
                     symlink_target: Some(target),
                     mode: None,
+                    expected_before,
+                    written_entry,
+                    was_delete,
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -383,6 +406,9 @@ pub(crate) fn create_delivery_backup(
                     backup_path: None,
                     symlink_target: None,
                     mode: None,
+                    expected_before: None,
+                    written_entry,
+                    was_delete,
                 });
             }
             Ok(_) => {
@@ -406,7 +432,8 @@ pub(crate) fn create_delivery_backup(
 
 /// Apply all planned operations atomically, re-verifying source digests right before each write.
 ///
-/// On any failure, automatically rolls back every change using `pending`.
+/// On any failure, automatically rolls back every change using `pending` while refusing to
+/// clobber concurrent third-party writes in `source_root`.
 pub(crate) fn apply_delivery_ops(
     source_root: &Path,
     ops: &[PlannedOp],
@@ -480,23 +507,83 @@ pub(crate) fn apply_delivery_ops(
     })();
 
     if let Err(err) = apply_result {
-        let rollback_err = rollback_pending_delivery(pending).err();
-        return Err(match rollback_err {
-            Some(rb) => LayerfsError::Invalid(format!(
+        return Err(match rollback_pending_delivery(pending) {
+            Ok(report) if !report.preserved_third_party.is_empty() => {
+                LayerfsError::Invalid(format!(
+                    "{err}；回滚检测到第三方并发写入，已保留未覆盖路径：{}（原备份保留在 {}）",
+                    report.preserved_third_party.join(", "),
+                    pending.backup_dir.display()
+                ))
+            }
+            Ok(_) => err,
+            Err(rb) => LayerfsError::Invalid(format!(
                 "{err}；回滚备份时亦出现异常：{rb}（备份保留在 {}）",
                 pending.backup_dir.display()
             )),
-            None => err,
         });
     }
     Ok(())
 }
 
-/// Restore `source_root` to its pre-delivery state from a [`PendingDelivery`] journal.
-pub(crate) fn rollback_pending_delivery(pending: &PendingDelivery) -> Result<(), LayerfsError> {
+/// Restore `source_root` to its pre-delivery state from a [`PendingDelivery`] journal,
+/// never overwriting or deleting files concurrently written/changed by a third party.
+pub(crate) fn rollback_pending_delivery(
+    pending: &PendingDelivery,
+) -> Result<RollbackReport, LayerfsError> {
+    let mut report = RollbackReport::default();
     let mut first_err: Option<LayerfsError> = None;
+
     for item in pending.items.iter().rev() {
         let dest = pending.source_root.join(&item.rel_path);
+        if check_parent_symlink_escape(&pending.source_root, &dest).is_some() {
+            report.preserved_third_party.push(item.rel_path.clone());
+            continue;
+        }
+
+        // Inspect live target safely without treating a concurrently created directory as an error.
+        let live_now = match fs::symlink_metadata(&dest) {
+            Ok(meta) if !meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+                report.preserved_third_party.push(item.rel_path.clone());
+                continue;
+            }
+            Ok(_) => match inspect_manifest_entry(&dest) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(LayerfsError::Io(err));
+                }
+                continue;
+            }
+        };
+
+        // Guard against clobbering concurrent third-party writes whenever journal fingerprints exist.
+        let has_fingerprints =
+            item.expected_before.is_some() || item.written_entry.is_some() || item.was_delete;
+        if has_fingerprints {
+            if live_now == item.expected_before {
+                // Already matches pre-delivery state (write/delete never applied or already restored).
+                continue;
+            }
+            let matches_our_effect = if item.was_delete {
+                live_now.is_none()
+            } else {
+                live_now == item.written_entry
+            };
+            if !matches_our_effect {
+                // Third party concurrently modified, replaced, or created this path — preserve it!
+                report.preserved_third_party.push(item.rel_path.clone());
+                continue;
+            }
+        }
+
         let res: Result<(), LayerfsError> = if item.existed_before {
             if let Some(parent) = dest.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -526,18 +613,23 @@ pub(crate) fn rollback_pending_delivery(pending: &PendingDelivery) -> Result<(),
                 Err(err) => Err(LayerfsError::Io(err)),
             }
         };
-        if let Err(err) = res
-            && first_err.is_none()
-        {
-            first_err = Some(err);
+        match res {
+            Ok(()) => report.restored.push(item.rel_path.clone()),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
     }
-    if first_err.is_none() {
+
+    // Only delete backup files when every path rolled back cleanly without third-party preservation.
+    if first_err.is_none() && report.preserved_third_party.is_empty() {
         let _ = fs::remove_dir_all(&pending.backup_dir);
     }
     match first_err {
         Some(err) => Err(err),
-        None => Ok(()),
+        None => Ok(report),
     }
 }
 
@@ -570,7 +662,7 @@ fn sibling_tmp_path(dest: &Path, tag: &str) -> PathBuf {
 }
 
 fn is_git_internal(rel: &str) -> bool {
-    rel == ".git" || rel.starts_with(".git/")
+    rel.split('/').any(|comp| comp == ".git")
 }
 
 fn is_safe_rel_path(rel: &str) -> bool {

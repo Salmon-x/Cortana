@@ -1,6 +1,6 @@
 //! Code Agent discovery, preference and pre-execution routing.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
 };
@@ -10,7 +10,7 @@ use cortana_claude_code::ClaudeCode;
 use cortana_codex::Codex;
 use cortana_core::{
     BoxError, EntryKind, Hook, Message, RunContext, TapeEntry, TapeStore, Tool, ToolCall,
-    ToolDecision, ToolResult,
+    ToolContext, ToolDecision, ToolError, ToolResult, ToolSpec,
 };
 use cortana_live::{is_task, task_id, thread};
 use regex::Regex;
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     app::{AppSettings, strip_interjection_frame},
     config::ClaudeCodeApproval,
-    layerfs::LayerfsManager,
+    layerfs::{BusyWorkspaceGuard, LayerfsManager},
     policy::owner_context,
 };
 
@@ -828,13 +828,198 @@ fn latest_task_turn(entries: &[TapeEntry]) -> Option<AgentIntent> {
     Some(parse_agent_intent(&messages.join("\n")))
 }
 
+struct InFlightTurn {
+    agent: CodeAgentId,
+    workspace_id: String,
+    _busy: BusyWorkspaceGuard,
+}
+
+type InFlightMap = Arc<Mutex<HashMap<String, InFlightTurn>>>;
+
+/// Wraps `claude_code` / `codex` so an active busy lease is held through the turn + post-turn
+/// durability checkpoint and released immediately if the tool future is cancelled or dropped.
+struct AgentTurnTool {
+    inner: Arc<dyn Tool>,
+    in_flight: InFlightMap,
+    layerfs: Option<LayerfsManager>,
+}
+
+struct DropReleaseGuard {
+    in_flight: InFlightMap,
+    call_id: String,
+    armed: bool,
+}
+
+impl Drop for DropReleaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.in_flight.lock().unwrap().remove(&self.call_id);
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for AgentTurnTool {
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<String, ToolError> {
+        let mut release = DropReleaseGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            call_id: ctx.call.id.clone(),
+            armed: true,
+        };
+        let out = self.inner.call(ctx, args).await;
+        let turn = self.in_flight.lock().unwrap().remove(&ctx.call.id);
+        release.armed = false;
+        if let Some(turn) = turn {
+            if let Some(layerfs) = self.layerfs.as_ref().filter(|l| l.enabled()) {
+                let session_id = out
+                    .as_ref()
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| v.get("session").and_then(Value::as_str).map(str::to_owned));
+                // `turn._busy` stays held across the durability checkpoint and drops even on cancel.
+                layerfs
+                    .finish_code_agent_turn(&turn.workspace_id, turn.agent, session_id.as_deref())
+                    .await;
+            }
+            drop(turn);
+        }
+        out
+    }
+}
+
+/// Wraps `claude_code_sessions` / `codex_sessions` so querying by a source repository `cwd`
+/// also discovers sessions executed inside LayerFS mounts imported from that source, and
+/// annotates LayerFS-managed sessions with `source_root` and workspace metadata.
+struct SessionsLookupTool {
+    agent: CodeAgentId,
+    inner: Arc<dyn Tool>,
+    layerfs: LayerfsManager,
+}
+
+impl SessionsLookupTool {
+    fn annotate(&self, item: &mut Value) {
+        let Some(obj) = item.as_object_mut() else {
+            return;
+        };
+        let Some(sid) = obj.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let recorded_cwd = obj.get("cwd").and_then(Value::as_str).map(Path::new);
+        if let Some(meta) = self.layerfs.session_metadata(self.agent, sid, recorded_cwd) {
+            obj.insert("layerfs_managed".into(), Value::Bool(true));
+            obj.insert("source_root".into(), json!(meta.source_root));
+            obj.insert("layerfs_workspace".into(), json!(meta.workspace_id));
+            obj.insert("layerfs_project".into(), json!(meta.project_id));
+            obj.insert("layerfs_state".into(), json!(meta.state));
+            obj.insert("layerfs_mount_path".into(), json!(meta.mount_path));
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionsLookupTool {
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<String, ToolError> {
+        // Single-session detail view: delegate directly and enrich if LayerFS-managed.
+        if args.get("session").and_then(Value::as_str).is_some() {
+            let raw = self.inner.call(ctx, args).await?;
+            let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+                return Ok(raw);
+            };
+            self.annotate(&mut val);
+            return Ok(val.to_string());
+        }
+
+        // Directory-filtered list mode: merge direct `cwd` matches + matching LayerFS mount matches.
+        if let Some(cwd_str) = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mounts = self
+                .layerfs
+                .matching_mount_paths_for_cwd(Path::new(cwd_str));
+            if mounts.is_empty() {
+                let raw = self.inner.call(ctx, args).await?;
+                let Ok(mut items) = serde_json::from_str::<Vec<Value>>(&raw) else {
+                    return Ok(raw);
+                };
+                for item in &mut items {
+                    self.annotate(item);
+                }
+                return Ok(serde_json::to_string(&items)?);
+            }
+
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 50) as usize;
+
+            let raw_direct = self.inner.call(ctx, args.clone()).await?;
+            let mut merged: Vec<Value> = serde_json::from_str(&raw_direct).unwrap_or_default();
+            let mut seen: HashSet<String> = merged
+                .iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+
+            for mount in mounts {
+                let sub_args = json!({ "cwd": mount, "limit": limit });
+                if let Ok(raw_mount) = self.inner.call(ctx, sub_args).await
+                    && let Ok(mount_items) = serde_json::from_str::<Vec<Value>>(&raw_mount)
+                {
+                    for item in mount_items {
+                        let id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if !id.is_empty() && seen.insert(id) {
+                            merged.push(item);
+                        }
+                    }
+                }
+            }
+
+            for item in &mut merged {
+                self.annotate(item);
+            }
+            merged.sort_by(|a, b| {
+                let la = a.get("last_used").and_then(Value::as_u64).unwrap_or(0);
+                let lb = b.get("last_used").and_then(Value::as_u64).unwrap_or(0);
+                lb.cmp(&la)
+            });
+            merged.truncate(limit);
+            return Ok(serde_json::to_string(&merged)?);
+        }
+
+        // Unfiltered list mode: delegate and enrich LayerFS-managed entries.
+        let raw = self.inner.call(ctx, args).await?;
+        let Ok(mut items) = serde_json::from_str::<Vec<Value>>(&raw) else {
+            return Ok(raw);
+        };
+        for item in &mut items {
+            self.annotate(item);
+        }
+        Ok(serde_json::to_string(&items)?)
+    }
+}
+
 pub(crate) struct CodeAgentDispatcher {
     store: Arc<dyn TapeStore>,
     pub policy: CodeAgentPolicy,
     claude_code: Option<ClaudeCode>,
     codex: Option<Codex>,
     layerfs: Option<LayerfsManager>,
-    in_flight: Mutex<HashMap<String, (CodeAgentId, String)>>,
+    in_flight: InFlightMap,
 }
 
 impl CodeAgentDispatcher {
@@ -859,7 +1044,7 @@ impl CodeAgentDispatcher {
             claude_code: settings.claude_code.clone(),
             codex: settings.codex.clone(),
             layerfs,
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -867,9 +1052,31 @@ impl CodeAgentDispatcher {
         let mut out: Vec<Arc<dyn Tool>> = self
             .policy
             .enabled()
-            .flat_map(|agent| match agent.id {
-                CodeAgentId::ClaudeCode => self.claude_code.as_ref().unwrap().tools(),
-                CodeAgentId::Codex => self.codex.as_ref().unwrap().tools(),
+            .flat_map(|agent| {
+                let raw = match agent.id {
+                    CodeAgentId::ClaudeCode => self.claude_code.as_ref().unwrap().tools(),
+                    CodeAgentId::Codex => self.codex.as_ref().unwrap().tools(),
+                };
+                raw.into_iter().map(move |t| -> Arc<dyn Tool> {
+                    let name = t.spec().name;
+                    if name == agent.tool {
+                        Arc::new(AgentTurnTool {
+                            inner: t,
+                            in_flight: Arc::clone(&self.in_flight),
+                            layerfs: self.layerfs.clone(),
+                        })
+                    } else if name == agent.sessions_tool
+                        && let Some(layerfs) = self.layerfs.clone()
+                    {
+                        Arc::new(SessionsLookupTool {
+                            agent: agent.id,
+                            inner: t,
+                            layerfs,
+                        })
+                    } else {
+                        t
+                    }
+                })
             })
             .collect();
         if let Some(layerfs) = &self.layerfs {
@@ -888,9 +1095,31 @@ impl CodeAgentDispatcher {
     }
 
     async fn prepare_layerfs(&self, called: &CodeAgentSpec, call: &mut ToolCall) -> ToolDecision {
-        let Some(layerfs) = self.layerfs.as_ref().filter(|l| l.enabled()) else {
+        let Some(layerfs) = self.layerfs.as_ref() else {
             return ToolDecision::Proceed;
         };
+        if !layerfs.enabled() {
+            let session = call.arguments["session"].as_str();
+            let recorded_cwd = if let Some(sid) = session {
+                self.session_cwd(called.id, sid).await
+            } else {
+                None
+            };
+            let explicit_cwd = call.arguments["cwd"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
+            return match layerfs.guard_when_disabled(
+                called.id,
+                session,
+                recorded_cwd.as_deref(),
+                explicit_cwd,
+            ) {
+                Ok(()) => ToolDecision::Proceed,
+                Err(err) => ToolDecision::Deny(err.to_string()),
+            };
+        }
         if let Some(session) = call.arguments["session"].as_str() {
             let recorded_cwd = self.session_cwd(called.id, session).await;
             return match layerfs
@@ -898,10 +1127,15 @@ impl CodeAgentDispatcher {
                 .await
             {
                 Ok(ws_id) => {
-                    self.in_flight
-                        .lock()
-                        .unwrap()
-                        .insert(call.id.clone(), (called.id, ws_id));
+                    let busy = layerfs.acquire_busy(&ws_id);
+                    self.in_flight.lock().unwrap().insert(
+                        call.id.clone(),
+                        InFlightTurn {
+                            agent: called.id,
+                            workspace_id: ws_id,
+                            _busy: busy,
+                        },
+                    );
                     ToolDecision::Proceed
                 }
                 Err(err) => ToolDecision::Deny(format!(
@@ -929,10 +1163,15 @@ impl CodeAgentDispatcher {
         match layerfs.prepare_new_session(cwd, title).await {
             Ok((ws_id, effective_cwd)) => {
                 call.arguments["cwd"] = json!(effective_cwd);
-                self.in_flight
-                    .lock()
-                    .unwrap()
-                    .insert(call.id.clone(), (called.id, ws_id));
+                let busy = layerfs.acquire_busy(&ws_id);
+                self.in_flight.lock().unwrap().insert(
+                    call.id.clone(),
+                    InFlightTurn {
+                        agent: called.id,
+                        workspace_id: ws_id,
+                        _busy: busy,
+                    },
+                );
                 ToolDecision::Proceed
             }
             Err(err) => ToolDecision::Deny(format!(
@@ -1166,7 +1405,7 @@ impl Hook for CodeAgentDispatcher {
         call: &ToolCall,
         result: &ToolResult,
     ) -> Result<(), BoxError> {
-        let Some((agent, ws_id)) = self.in_flight.lock().unwrap().remove(&call.id) else {
+        let Some(turn) = self.in_flight.lock().unwrap().remove(&call.id) else {
             return Ok(());
         };
         let Some(layerfs) = self.layerfs.as_ref().filter(|l| l.enabled()) else {
@@ -1175,9 +1414,11 @@ impl Hook for CodeAgentDispatcher {
         let session_id = serde_json::from_str::<Value>(&result.content)
             .ok()
             .and_then(|v| v.get("session").and_then(Value::as_str).map(str::to_owned));
+        // Hold `turn._busy` until the post-turn durability checkpoint completes.
         layerfs
-            .finish_code_agent_turn(&ws_id, agent, session_id.as_deref())
+            .finish_code_agent_turn(&turn.workspace_id, turn.agent, session_id.as_deref())
             .await;
+        drop(turn);
         Ok(())
     }
 }

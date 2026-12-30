@@ -10,12 +10,13 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Component, Path, PathBuf},
+    process::Command,
 };
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use crate::policy::{LocalPaths, PathClass, hidden_path, under};
+use crate::policy::{LocalPaths, PathClass, hidden_path, same, under};
 
 use super::{
     cli::LayerfsError,
@@ -24,9 +25,50 @@ use super::{
 
 const MAX_EXCLUDED_SAMPLES: usize = 20;
 
-/// Minimal safe local `.git/config` (no remotes, no credentials, no hooks).
-const SAFE_GIT_CONFIG: &str =
-    "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n";
+/// Minimal safe local `.git/config` (no remotes, no credentials, no hooks, no reflogs, no GPG).
+const SAFE_GIT_CONFIG: &str = "\
+[core]
+\trepositoryformatversion = 0
+\tfilemode = true
+\tbare = false
+\tlogallrefupdates = false
+\tautocrlf = false
+\thooksPath = /dev/null
+[commit]
+\tgpgsign = false
+[tag]
+\tgpgsign = false
+";
+
+/// Exact-match broad system / shared directories that must never be auto-imported as a project root.
+const BROAD_EXACT_DIRS: &[&str] = &[
+    "/Users",
+    "/home",
+    "/var",
+    "/tmp",
+    "/private",
+    "/private/tmp",
+    "/private/var",
+    "/opt",
+    "/Volumes",
+    "/Applications",
+];
+
+/// System directories whose entire subtrees must never be imported as a project root.
+const BROAD_SUBTREE_DIRS: &[&str] = &["/System", "/Library", "/usr", "/bin", "/sbin", "/etc"];
+
+/// Broad personal top-level folders directly under `$HOME` (exact match; projects *inside*
+/// e.g. `$HOME/Documents/GitHub/repo` remain allowed).
+const BROAD_HOME_EXACT_CHILDREN: &[&str] = &[
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Public",
+    "Applications",
+];
 
 /// Summary produced by [`stage_source`].
 #[derive(Debug)]
@@ -197,13 +239,16 @@ impl IgnoreMatcher {
 }
 
 /// Stage a safely filtered copy of `source_root` into empty directory `staging_dir`.
-pub(crate) fn stage_source(
+/// Validate that `source_root` is a safe, specific project directory suitable for LayerFS import.
+///
+/// Rejects sensitive paths, filesystem roots, broad system/home folders (`$HOME`, `/tmp`,
+/// `$HOME/Desktop`, `$HOME/Documents`, `$HOME/Downloads`, `$HOME/Library`, etc.), and any
+/// directory overlapping or enclosing LayerFS/Cortana internal roots.
+pub(crate) fn validate_import_source(
     source_root: &Path,
-    staging_dir: &Path,
     paths: &LocalPaths,
     excluded_roots: &[PathBuf],
-    include_ignored: bool,
-) -> Result<StagedProject, LayerfsError> {
+) -> Result<PathBuf, LayerfsError> {
     if hidden_path(source_root) {
         return Err(LayerfsError::Invalid(
             "源目录路径包含不可见控制字符，已拒绝导入。".into(),
@@ -230,12 +275,128 @@ pub(crate) fn stage_source(
             source_root.display()
         )));
     }
+    if canonical.parent().is_none() {
+        return Err(LayerfsError::Invalid(
+            "源目录不能是文件系统根目录，拒绝自动导入 LayerFS。".into(),
+        ));
+    }
+
+    for dir in BROAD_EXACT_DIRS {
+        let p = Path::new(dir);
+        let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if same(&canonical, p) || same(&canonical, &resolved) {
+            return Err(LayerfsError::Invalid(format!(
+                "源目录范围过大（{}），拒绝自动导入 LayerFS；请指定具体的项目根目录。",
+                source_root.display()
+            )));
+        }
+    }
+    for dir in BROAD_SUBTREE_DIRS {
+        let p = Path::new(dir);
+        let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if under(&canonical, p) || under(&canonical, &resolved) {
+            return Err(LayerfsError::Invalid(format!(
+                "源目录位于系统目录（{}），拒绝自动导入 LayerFS；请指定具体的项目根目录。",
+                source_root.display()
+            )));
+        }
+    }
+
+    let mut home_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(h) = &paths.home {
+        home_candidates.push(h.clone());
+    }
+    if let Some(env_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        home_candidates.push(PathBuf::from(env_home));
+    }
+    for raw_home in home_candidates {
+        let home = fs::canonicalize(&raw_home).unwrap_or(raw_home);
+        if same(&canonical, &home) {
+            return Err(LayerfsError::Invalid(format!(
+                "源目录是用户主目录 HOME（{}），拒绝整目录自动导入 LayerFS；请指定具体的项目根目录。",
+                source_root.display()
+            )));
+        }
+        let home_lib = home.join("Library");
+        let home_lib_resolved = fs::canonicalize(&home_lib).unwrap_or_else(|_| home_lib.clone());
+        if under(&canonical, &home_lib) || under(&canonical, &home_lib_resolved) {
+            return Err(LayerfsError::Invalid(format!(
+                "源目录位于用户 Library 目录（{}），拒绝自动导入 LayerFS。",
+                source_root.display()
+            )));
+        }
+        for child in BROAD_HOME_EXACT_CHILDREN {
+            let folder = home.join(child);
+            let folder_resolved = fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+            if same(&canonical, &folder) || same(&canonical, &folder_resolved) {
+                return Err(LayerfsError::Invalid(format!(
+                    "源目录是范围过大的个人根目录（{}），拒绝整目录自动导入 LayerFS；请指定其中的具体项目目录。",
+                    source_root.display()
+                )));
+            }
+        }
+    }
+
+    for root in excluded_roots {
+        let resolved_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if under(&canonical, root) || under(&canonical, &resolved_root) {
+            return Err(LayerfsError::Invalid(format!(
+                "源目录位于 LayerFS/Cortana 内部或挂载目录内（{}），拒绝导入。",
+                source_root.display()
+            )));
+        }
+        if under(root, &canonical) || under(&resolved_root, &canonical) {
+            return Err(LayerfsError::Invalid(format!(
+                "源目录包含 LayerFS/Cortana 内部数据或挂载目录（{}），范围过大，拒绝自动导入。",
+                source_root.display()
+            )));
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// Compute the live filtered manifest of `source_root` using the exact same rules as [`stage_source`]
+/// without copying files or synthesizing `.git`.
+pub(crate) fn scan_source_manifest(
+    source_root: &Path,
+    paths: &LocalPaths,
+    excluded_roots: &[PathBuf],
+    include_ignored: bool,
+) -> Result<BTreeMap<String, ManifestEntry>, LayerfsError> {
+    let canonical = validate_import_source(source_root, paths, excluded_roots)?;
+    let mut ignore = IgnoreMatcher::from_root(&canonical);
+    let mut state = StageState {
+        source_root: &canonical,
+        staging_dir: None,
+        paths,
+        excluded_roots,
+        include_ignored,
+        manifest: BTreeMap::new(),
+        imported_files: 0,
+        excluded_count: 0,
+        excluded_samples: Vec::new(),
+    };
+    stage_dir(&canonical, "", &mut ignore, &mut state)?;
+    Ok(state.manifest)
+}
+
+/// Copy `source_root` into `staging_dir` after enforcing security, `.gitignore`, and special-file rules,
+/// and return the working-tree SHA-256 manifest (excluding `.git/**`).
+pub(crate) fn stage_source(
+    source_root: &Path,
+    staging_dir: &Path,
+    paths: &LocalPaths,
+    excluded_roots: &[PathBuf],
+    include_ignored: bool,
+) -> Result<StagedProject, LayerfsError> {
+    let canonical = validate_import_source(source_root, paths, excluded_roots)?;
     fs::create_dir_all(staging_dir)?;
 
     let mut ignore = IgnoreMatcher::from_root(&canonical);
     let mut state = StageState {
         source_root: &canonical,
-        staging_dir,
+        staging_dir: Some(staging_dir),
         paths,
         excluded_roots,
         include_ignored,
@@ -246,7 +407,7 @@ pub(crate) fn stage_source(
     };
 
     stage_dir(&canonical, "", &mut ignore, &mut state)?;
-    stage_git_metadata(&canonical, staging_dir, &mut state)?;
+    synthesize_offline_git(&canonical, staging_dir, &mut state)?;
 
     Ok(StagedProject {
         manifest: state.manifest,
@@ -258,7 +419,7 @@ pub(crate) fn stage_source(
 
 struct StageState<'a> {
     source_root: &'a Path,
-    staging_dir: &'a Path,
+    staging_dir: Option<&'a Path>,
     paths: &'a LocalPaths,
     excluded_roots: &'a [PathBuf],
     include_ignored: bool,
@@ -304,8 +465,12 @@ fn stage_dir(
         };
         let src_path = entry.path();
 
-        // `.git` is handled separately via sanitized metadata import.
-        if rel == ".git" {
+        // Never copy any source `.git` directory/file (root `.git` is synthesized cleanly offline;
+        // nested `.git` metadata is skipped completely).
+        if name == ".git" {
+            if rel != ".git" {
+                state.record_excluded(&rel, "跳过嵌套 .git 元数据");
+            }
             continue;
         }
         if is_os_noise(name) {
@@ -339,19 +504,25 @@ fn stage_dir(
                 state.record_excluded(&rel, ".gitignore 忽略目录");
                 continue;
             }
-            let dest_dir = state.staging_dir.join(&rel);
-            fs::create_dir_all(&dest_dir)?;
+            if let Some(staging_dir) = state.staging_dir {
+                let dest_dir = staging_dir.join(&rel);
+                fs::create_dir_all(&dest_dir)?;
+            }
             stage_dir(&src_path, &rel, &mut local_ignore, state)?;
         } else if ftype.is_file() {
             if !state.include_ignored && local_ignore.is_ignored(&rel, false) {
                 state.record_excluded(&rel, ".gitignore 忽略文件");
                 continue;
             }
-            let dest_file = state.staging_dir.join(&rel);
-            if let Some(parent) = dest_file.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let sha256 = copy_and_hash_file(&src_path, &dest_file, &meta)?;
+            let sha256 = if let Some(staging_dir) = state.staging_dir {
+                let dest_file = staging_dir.join(&rel);
+                if let Some(parent) = dest_file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                copy_and_hash_file(&src_path, &dest_file, &meta)?
+            } else {
+                hash_file(&src_path)?
+            };
             let mode = file_mode(&meta);
             state.manifest.insert(
                 rel,
@@ -372,11 +543,13 @@ fn stage_dir(
                 state.record_excluded(&rel, "越界或敏感符号链接");
                 continue;
             }
-            let dest_link = state.staging_dir.join(&rel);
-            if let Some(parent) = dest_link.parent() {
-                fs::create_dir_all(parent)?;
+            if let Some(staging_dir) = state.staging_dir {
+                let dest_link = staging_dir.join(&rel);
+                if let Some(parent) = dest_link.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                create_symlink(&target, &dest_link)?;
             }
-            create_symlink(&target, &dest_link)?;
             let sha256 = hash_bytes(target.to_string_lossy().as_bytes());
             state.manifest.insert(
                 rel,
@@ -395,86 +568,113 @@ fn stage_dir(
     Ok(())
 }
 
-/// Import minimal, remote-free, hook-free `.git` metadata when `source_root/.git` is a regular dir.
-fn stage_git_metadata(
+/// Synthesize a clean single-commit offline `.git` repository inside `staging_dir` whenever
+/// `source_root/.git` exists (directory or worktree gitfile), without copying any source `.git`
+/// objects, history, reflogs, `FETCH_HEAD`, remotes, credentials, or hooks.
+fn synthesize_offline_git(
     source_root: &Path,
     staging_dir: &Path,
     state: &mut StageState<'_>,
 ) -> Result<(), LayerfsError> {
-    let git_dir = source_root.join(".git");
-    let Ok(meta) = fs::symlink_metadata(&git_dir) else {
-        return Ok(());
-    };
-    if !meta.file_type().is_dir() {
-        // Git worktree `.git` files point outside `source_root`; skip cleanly.
-        state.record_excluded(".git", "非本地目录（如 worktree 指针）");
+    if fs::symlink_metadata(source_root.join(".git")).is_err() {
         return Ok(());
     }
+    state.record_excluded(
+        ".git",
+        "不导入源 .git 对象/历史/日志/FETCH_HEAD/凭据，改建干净离线基线仓库",
+    );
+
+    run_clean_git(
+        staging_dir,
+        &["-c", "init.defaultBranch=main", "init", "-q", "--template="],
+    )?;
+
     let dest_git = staging_dir.join(".git");
-    fs::create_dir_all(&dest_git)?;
-
-    let mut entries: Vec<_> = fs::read_dir(&git_dir)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name_os = entry.file_name();
-        let Some(name) = name_os.to_str() else {
-            continue;
-        };
-        let rel = format!(".git/{name}");
-        // Never import hooks, raw config (may contain remote URL tokens or hooksPath),
-        // credentials, reflogs (emails), or submodules.
-        if matches!(
-            name,
-            "hooks"
-                | "config"
-                | "credentials"
-                | "FETCH_HEAD"
-                | "ORIG_HEAD"
-                | "logs"
-                | "modules"
-                | "worktrees"
-        ) {
-            state.record_excluded(&rel, "剥离 Git 凭据/钩子/远端配置");
-            continue;
-        }
-        let src = entry.path();
-        let dest = dest_git.join(name);
-        copy_git_subtree(&src, &dest, &rel, state)?;
-    }
-
-    // Write a minimal sanitized local `.git/config` so `git status`/`git diff` work offline.
+    let _ = fs::remove_dir_all(dest_git.join("hooks"));
+    let _ = fs::remove_dir_all(dest_git.join("logs"));
     fs::write(dest_git.join("config"), SAFE_GIT_CONFIG)?;
+
+    // Only already-filtered files exist in `staging_dir`; `-f` ensures force-tracked files matching
+    // `.gitignore` also start clean in `git status` while new ignored files remain ignored later.
+    run_clean_git(
+        staging_dir,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "add",
+            "-A",
+            "-f",
+        ],
+    )?;
+    run_clean_git(
+        staging_dir,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.logAllRefUpdates=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "user.name=Cortana",
+            "-c",
+            "user.email=cortana@local",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "--no-gpg-sign",
+            "-m",
+            "LayerFS workspace baseline",
+        ],
+    )?;
+
+    // Strip any incidental logs or commit message scratch files.
+    let _ = fs::remove_dir_all(dest_git.join("logs"));
+    let _ = fs::remove_file(dest_git.join("COMMIT_EDITMSG"));
     Ok(())
 }
 
-fn copy_git_subtree(
-    src: &Path,
-    dest: &Path,
-    rel: &str,
-    state: &mut StageState<'_>,
-) -> Result<(), LayerfsError> {
-    let meta = fs::symlink_metadata(src)?;
-    let ftype = meta.file_type();
-    if is_sensitive_path(state.paths, src) {
-        state.record_excluded(rel, "敏感 Git 内部路径");
-        return Ok(());
+fn run_clean_git(dir: &Path, args: &[&str]) -> Result<(), LayerfsError> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Cortana")
+        .env("GIT_AUTHOR_EMAIL", "cortana@local")
+        .env("GIT_COMMITTER_NAME", "Cortana")
+        .env("GIT_COMMITTER_EMAIL", "cortana@local");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(var);
     }
-    if ftype.is_dir() {
-        fs::create_dir_all(dest)?;
-        for child in fs::read_dir(src)? {
-            let child = child?;
-            let Some(name) = child.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            copy_git_subtree(
-                &child.path(),
-                &dest.join(&name),
-                &format!("{rel}/{name}"),
-                state,
-            )?;
-        }
-    } else if ftype.is_file() {
-        fs::copy(src, dest)?;
+    let output = cmd.output().map_err(|err| {
+        LayerfsError::Invalid(format!(
+            "在工作区暂存目录初始化干净离线 .git 基线失败（无法执行 git）：{err}"
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(LayerfsError::Invalid(format!(
+            "初始化干净离线 .git 基线失败（git {}）：{}",
+            args.join(" "),
+            stderr.trim()
+        )));
     }
     Ok(())
 }
