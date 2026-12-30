@@ -5,7 +5,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { FieldGroups } from '../src/renderer/screens/setting-fields';
 import { expect, it } from 'vitest';
-import { agentGroups, agentSelection, categories, codeAgents, codeAgentSummary, fieldPath, firstIssue, groups, matchingSettings, nameIssue, serverGroups,
+import { agentGroups, agentSelection, categories, codeAgents, codeAgentSummary, fieldPath, firstIssue, groups, layerfsPathFields, matchingSettings, nameIssue, serverGroups,
   settingsChanges, tableAt, valueAt, withField } from '../src/renderer/configuration';
 import type { ConfigTable } from '../src/shared/desktop';
 
@@ -63,7 +63,7 @@ it('keeps internal context routing terminology out of settings copy', () => {
     title: '上下文与压缩', keywords: '上下文 摘要 预算 压缩 token',
   });
   const sections = [
-    ...Object.values(groups).flat(), ...codeAgents.flatMap(agentGroups),
+    ...Object.values(groups).flat(), ...codeAgents.flatMap(agentGroups), layerfsPathFields,
     ...serverGroups('local', {}), ...serverGroups('remote', { type: 'http', auth: 'oauth' }),
   ];
   for (const { title, detail, fields } of sections) {
@@ -342,4 +342,33 @@ it('finds global bypass in settings search and toggles it bidirectionally withou
   expect(disabled.files).toEqual(legacy.files);
   expect(disabled.shell).toEqual(legacy.shell);
   expect(settingsChanges(legacy, withField(enabled, ['bypass'], undefined))).toEqual([]);
+});
+
+it('finds LayerFS under Code Agent, validates optional paths, and toggles cleanly without touching agents', () => {
+  expect(matchingSettings('LayerFS', {})).toContainEqual({
+    page: 'code_agent', title: 'LayerFS 工作区', field: 'code_agent.layerfs.enabled', section: 'Code Agent',
+  });
+  for (const field of ['code_agent.layerfs.command', 'code_agent.layerfs.root', 'code_agent.layerfs.mount_root']) {
+    expect(matchingSettings(field, {})[0]).toMatchObject({ page: 'code_agent', field, section: 'LayerFS' });
+  }
+  const base: ConfigTable = {
+    model: { name: 'test' },
+    claude_code: { approval: 'ask' },
+    codex: { approval: 'auto' },
+  };
+  const enabled = withField(base, ['code_agent', 'layerfs', 'enabled'], true);
+  expect(settingsChanges(base, enabled)).toEqual([{ path: ['code_agent', 'layerfs', 'enabled'], value: true }]);
+  expect(enabled.claude_code).toEqual(base.claude_code);
+  expect(enabled.codex).toEqual(base.codex);
+  expect(settingsChanges(base, withField(enabled, ['code_agent', 'layerfs', 'enabled'], undefined))).toEqual([]);
+
+  const disabled = withField(enabled, ['code_agent', 'layerfs', 'enabled'], false);
+  expect(settingsChanges(enabled, disabled)).toEqual([{ path: ['code_agent', 'layerfs', 'enabled'], value: false }]);
+
+  expect(firstIssue({ ...base, code_agent: { layerfs: { enabled: true, command: '   ' } } }, base))
+    .toMatchObject({ page: 'code_agent', path: ['code_agent', 'layerfs', 'command'] });
+  expect(firstIssue({ ...base, code_agent: { layerfs: { enabled: true, mount_root: '   ' } } }, base))
+    .toMatchObject({ page: 'code_agent', path: ['code_agent', 'layerfs', 'mount_root'] });
+  expect(firstIssue({ ...base, code_agent: { layerfs: { enabled: true, command: '/tmp/layerfs', mount_root: '/tmp/mounts' } } }, base))
+    .toBeUndefined();
 });

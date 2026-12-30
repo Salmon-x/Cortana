@@ -24,11 +24,12 @@ pub(crate) use judge::{
 pub(crate) use owner_context::LarkReplyTarget;
 #[cfg(windows)]
 pub(crate) use paths::strip_root;
-pub(crate) use paths::{LocalPaths, hidden_path, hides_command_text, invisible, same, under};
+pub(crate) use paths::{
+    LocalPaths, PathClass, hidden_path, hides_command_text, invisible, same, under,
+};
 pub(crate) use rules::{FilePattern, FileRules, ShellRules};
 pub(crate) use secrets::{contains_secret, redact_secrets};
 
-use paths::PathClass;
 use shell::CommandLine;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]

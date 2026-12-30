@@ -81,6 +81,7 @@ fn test_settings(dir: &Path) -> AppSettings {
         claude_code_approval: None,
         codex: None,
         codex_approval: None,
+        layerfs: None,
         files: None,
         file_delivery: None,
         shell: None,

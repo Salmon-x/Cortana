@@ -122,6 +122,7 @@ fn build_with_judge(temp: &Temp, model: Arc<dyn Model>, judge: Arc<dyn Model>) -
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
+                layerfs: None,
                 files: None,
                 file_delivery: None,
                 shell: None,

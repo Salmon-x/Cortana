@@ -6,9 +6,10 @@ use std::{
 };
 
 use crate::code_agents::{CodeAgentId, CodeAgentPolicy};
+use crate::layerfs::{LayerfsConfig, default_mount_root, validate_mount_root};
 use crate::policy::{
     ApprovalMode, FilePattern, FileRules, JUDGE_CHOICES, LocalPaths, LocalPolicy, ShellRules,
-    hides_command_text,
+    hidden_path, hides_command_text,
 };
 use cortana_channel_lark::LarkConfig;
 use cortana_channel_telegram::{DEFAULT_API_BASE, TelegramConfig};
@@ -124,6 +125,8 @@ pub(super) struct Config {
     pub codex: Option<CodexConfig>,
     /// How Cortana handles Codex permissions and questions.
     pub codex_approval: ClaudeCodeApproval,
+    /// Optional LayerFS workspace backend settings (`[code_agent.layerfs]`).
+    pub layerfs: LayerfsConfig,
     pub files: Option<FilesConfig>,
     pub local_policy: LocalPolicy,
     pub shell: Option<ShellSetup>,
@@ -374,6 +377,14 @@ impl Config {
                 lookup,
             )?,
         };
+        let code_agent = file.code_agent.unwrap_or_default();
+        let layerfs = code_agent.layerfs.unwrap_or_default().resolve(
+            &data_dir,
+            config_path,
+            home.as_deref(),
+            &local_policy.paths,
+            lookup,
+        )?;
         let files = local_policy.files_enabled.then(|| FilesConfig {
             home,
             images_dir: data_dir.join("file-images"),
@@ -399,11 +410,12 @@ impl Config {
             max_steps,
             telegram: settings,
             lark,
-            configured_default: file.code_agent.and_then(|settings| settings.default),
+            configured_default: code_agent.default,
             claude_code,
             claude_code_approval,
             codex,
             codex_approval,
+            layerfs,
             files,
             local_policy,
             shell,
@@ -855,10 +867,91 @@ pub(crate) enum ClaudeCodeApproval {
     Ask,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodeAgentSettings {
     default: Option<CodeAgentId>,
+    layerfs: Option<LayerfsSettings>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayerfsSettings {
+    #[serde(default)]
+    enabled: bool,
+    command: Option<String>,
+    root: Option<String>,
+    mount_root: Option<String>,
+}
+
+impl LayerfsSettings {
+    fn resolve(
+        self,
+        data_dir: &Path,
+        config_path: &Path,
+        home: Option<&Path>,
+        paths: &LocalPaths,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<LayerfsConfig, BoxError> {
+        let expand_opt = |raw: Option<String>, field: &str| -> Result<Option<PathBuf>, BoxError> {
+            let Some(value) = raw else {
+                return Ok(None);
+            };
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(format!("code_agent.layerfs.{field} must be nonempty when set").into());
+            }
+            let expanded = crate::expand::expand(trimmed, lookup)
+                .map_err(|_| format!("code_agent.layerfs.{field} could not be expanded"))?;
+            let expanded = expanded.trim();
+            if expanded.is_empty() {
+                return Err(format!("code_agent.layerfs.{field} must be nonempty when set").into());
+            }
+            let path = expand_tilde(expanded, home);
+            if hidden_path(&path) {
+                return Err(
+                    format!("code_agent.layerfs.{field} contains invisible characters").into(),
+                );
+            }
+            Ok(Some(path))
+        };
+
+        let command =
+            expand_opt(self.command, "command")?.unwrap_or_else(|| PathBuf::from("layerfs"));
+        let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+        let root = match expand_opt(self.root, "root")? {
+            Some(path) if path.is_absolute() => path,
+            Some(path) => config_dir.join(path),
+            None => data_dir.join("layerfs").join("store"),
+        };
+        let has_mount_root = self.mount_root.is_some();
+        let mount_root = match expand_opt(self.mount_root, "mount_root")? {
+            Some(path) if path.is_absolute() => path,
+            Some(path) => config_dir.join(path),
+            None => default_mount_root(data_dir, home),
+        };
+        if self.enabled || has_mount_root {
+            validate_mount_root(&mount_root, data_dir, config_path, paths)?;
+        }
+        Ok(LayerfsConfig {
+            enabled: self.enabled,
+            command,
+            root,
+            mount_root,
+        })
+    }
+}
+
+fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(home) = home {
+        if raw == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
 }
 
 #[derive(Deserialize)]

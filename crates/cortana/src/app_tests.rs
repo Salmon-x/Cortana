@@ -95,6 +95,7 @@ impl Temp {
             claude_code_approval: None,
             codex: None,
             codex_approval: None,
+            layerfs: None,
             file_delivery: None,
             files: Some(Files::new(
                 FilesConfig {
@@ -399,6 +400,7 @@ async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() 
             claude_code_approval: None,
             codex: None,
             codex_approval: None,
+            layerfs: None,
             file_delivery: None,
             files: None,
             shell: None,
@@ -812,6 +814,7 @@ async fn conversations_hand_claude_code_to_background_tasks() {
             claude_code_approval: None,
             codex: None,
             codex_approval: None,
+            layerfs: None,
             file_delivery: None,
             files: None,
             shell: None,
@@ -851,6 +854,7 @@ async fn topic_tape_names_do_not_make_foreground_turns_background_tasks() {
     let dispatcher = CodeAgentDispatcher::new(
         &dir.settings(Arc::new(Script::default())),
         Arc::new(InMemoryTapeStore::default()),
+        None,
     );
     let decide = async |run: &RunContext, name: &str| {
         let mut call = ToolCall {
@@ -939,6 +943,7 @@ async fn exposes_claude_code_tools_when_enabled() {
             claude_code_approval: None,
             codex: None,
             codex_approval: None,
+            layerfs: None,
             file_delivery: None,
             files: None,
             shell: None,
@@ -1065,6 +1070,7 @@ impl Temp {
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
+                layerfs: None,
                 file_delivery: None,
                 files: None,
                 shell: None,
@@ -1109,6 +1115,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
+                layerfs: None,
                 file_delivery: None,
                 files: None,
                 shell,

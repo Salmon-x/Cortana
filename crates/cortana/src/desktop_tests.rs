@@ -305,6 +305,7 @@ impl Gui {
                     claude_code_approval: Some(config.claude_code_approval),
                     codex_approval: codex.as_ref().map(|_| config.codex_approval),
                     codex,
+                    layerfs: None,
                     file_delivery: config
                         .lark
                         .as_ref()
@@ -915,8 +916,16 @@ async fn ready_status_and_request_validation() {
     assert_eq!(ready["model"], "scripted");
     assert_eq!(ready["tape"], "desktop");
     assert_eq!(ready["timezone"], "+08:00");
+    assert_eq!(ready["features"]["code_agent"]["layerfs"]["enabled"], false);
+    assert!(ready["features"]["code_agent"]["layerfs"]["available"].is_boolean());
+    assert!(ready["features"]["code_agent"]["layerfs"]["platform_supported"].is_boolean());
+    let mut features = ready["features"].clone();
+    features["code_agent"]
+        .as_object_mut()
+        .unwrap()
+        .remove("layerfs");
     assert_eq!(
-        ready["features"],
+        features,
         json!({
             "bypass": false,
             "claude_code": false, "codex": false, "files": "auto", "shell": null,
@@ -2313,8 +2322,11 @@ enabled = false
     );
     assert_eq!(sessions["sessions"][1]["last_request"], "Inspect");
     assert_eq!(sessions["sessions"][1]["last_reply"], "Done");
+    assert_eq!(ready["features"]["code_agent"]["layerfs"]["enabled"], false);
+    let mut code_agent_feat = ready["features"]["code_agent"].clone();
+    code_agent_feat.as_object_mut().unwrap().remove("layerfs");
     assert_eq!(
-        ready["features"]["code_agent"],
+        code_agent_feat,
         json!({
             "configured_default":"codex", "default":"codex", "agents":[
                 {"id":"claude_code","label":"Claude Code","enabled":true,"approval":"auto"},
@@ -2821,6 +2833,7 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
+                layerfs: None,
                 file_delivery: None,
                 files: None,
                 shell: None,

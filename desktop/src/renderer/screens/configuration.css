@@ -59,19 +59,25 @@
 .config-body .bypass-settings { order: -2; }
 .config-body .backend-details { order: -1; }
 .config-body .backend-details.unavailable { order: -4; }
-.bypass-settings .card-header .grow { flex-basis: 180px; }
-.bypass-settings .item-icon { background: var(--wash); color: var(--secondary); }
+.bypass-settings .card-header .grow, .layerfs-settings .card-header .grow { flex-basis: 180px; }
+.bypass-settings .item-icon, .layerfs-settings .item-icon { background: var(--wash); color: var(--secondary); }
 .bypass-settings[data-warning] {
   border-color: var(--warn-line);
   background: color-mix(in srgb, var(--warn-wash) 32%, var(--surface));
 }
-.bypass-settings[data-warning] .item-icon, .config-notice.bypass-notice {
+.layerfs-settings[data-state="active"] .item-icon { background: var(--accent-wash); color: var(--accent); }
+.layerfs-settings[data-state="warning"] {
+  border-color: var(--warn-line);
+  background: color-mix(in srgb, var(--warn-wash) 24%, var(--surface));
+}
+.bypass-settings[data-warning] .item-icon, .config-notice.bypass-notice,
+.layerfs-settings[data-state="warning"] .item-icon {
   background: var(--warn-wash);
   color: var(--warn);
 }
-.bypass-settings .setting-row { gap: 18px; padding-block: 10px 4px; }
-.bypass-settings .setting-row small { line-height: 1.65; color: var(--secondary); margin-top: 5px; }
-.bypass-boundaries {
+.bypass-settings .setting-row, .layerfs-settings .setting-row { gap: 18px; padding-block: 10px 4px; }
+.bypass-settings .setting-row small, .layerfs-settings .setting-row small { line-height: 1.65; color: var(--secondary); margin-top: 5px; }
+.bypass-boundaries, .layerfs-boundaries {
   margin: 12px 0 0;
   padding: 11px 13px;
   border: 1px solid var(--line);
@@ -81,7 +87,52 @@
   line-height: 1.65;
   color: var(--secondary);
 }
-.bypass-boundaries strong { display: block; color: var(--text); font-weight: 600; margin-bottom: 3px; }
+.bypass-boundaries strong, .layerfs-boundaries strong { display: block; color: var(--text); font-weight: 600; margin-bottom: 3px; }
+.layerfs-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--field);
+  overflow-wrap: anywhere;
+}
+.layerfs-settings[data-state="warning"] .layerfs-status {
+  border-color: var(--warn-line);
+  background: color-mix(in srgb, var(--warn-wash) 36%, var(--field));
+}
+.layerfs-status .meta { flex: 1 1 220px; margin: 0; line-height: 1.55; }
+.layerfs-paths {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.layerfs-paths > summary {
+  cursor: pointer;
+  list-style: none;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--secondary);
+  padding: 6px 8px;
+  margin-inline: -8px;
+  border-radius: 10px;
+  transition: background .15s ease, color .15s ease;
+}
+.layerfs-paths > summary:hover, .layerfs-paths > summary:focus-visible { background: var(--wash); color: var(--text); }
+.layerfs-paths > summary::-webkit-details-marker { display: none; }
+.layerfs-paths > summary .icon { transition: transform .16s ease; }
+.layerfs-paths[open] > summary .icon { transform: rotate(180deg); }
+.layerfs-paths > .config-group {
+  margin: 6px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.layerfs-paths > .config-group > header { display: none; }
 .config-save-bar {
   display: flex;
   align-items: center;

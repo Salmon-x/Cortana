@@ -15,6 +15,7 @@ mod file_prompts;
 mod hub;
 mod isolated_browser;
 mod lark;
+mod layerfs;
 mod learn;
 mod loop_guard;
 mod mcp_prompts;
@@ -355,6 +356,12 @@ async fn run_command(
             if let Some(mcp) = &mcp {
                 mcp.preload().await;
             }
+            let layerfs = Some(layerfs::LayerfsManager::new(
+                config.layerfs.clone(),
+                &config.data_dir,
+                local_policy.clone(),
+                owners.clone(),
+            ));
             let app = Arc::new(App::new(
                 model,
                 judge,
@@ -372,6 +379,7 @@ async fn run_command(
                     claude_code,
                     codex_approval: codex.as_ref().map(|_| config.codex_approval),
                     codex,
+                    layerfs,
                     shell_approval: configured_shell_mode,
                     claude_code_approval: configured_claude_code
                         .then_some(config.claude_code_approval),

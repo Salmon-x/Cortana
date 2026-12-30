@@ -1167,6 +1167,27 @@ pub(super) fn summarize_task_tool(name: &str, args: &Value) -> Option<String> {
                     .map(|id| format!("session {id}"))
             })
         }
+        "layerfs_workspace" => {
+            let action = match field("action")? {
+                a @ ("status" | "create" | "baseline_commit" | "fork" | "snapshot" | "restore"
+                | "diff" | "deliver" | "recover" | "cleanup") => a,
+                _ => return None,
+            };
+            let target = field("workspace")
+                .and_then(sanitize_identifier)
+                .map(str::to_owned)
+                .or_else(|| {
+                    field("project")
+                        .and_then(sanitize_identifier)
+                        .map(str::to_owned)
+                })
+                .or_else(|| field("source").and_then(sanitize_shown_path));
+            let text = match target {
+                Some(t) => format!("{action} {t}"),
+                None => action.to_owned(),
+            };
+            Some(clip_single_line(&text, SUMMARY_CHARS))
+        }
         "file_read" | "file_write" | "file_edit" | "send_file" => {
             field("path").and_then(sanitize_shown_path)
         }

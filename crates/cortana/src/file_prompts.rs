@@ -103,6 +103,129 @@ impl Approver for FileAuthorizer {
 }
 
 impl Owners {
+    /// Authorize delivering committed LayerFS workspace changes back to `source_root`.
+    ///
+    /// Respects conversation authorization, global `bypass`, `files.approval`, explicit
+    /// allow/ask rules, topic file grants, and interactive owner confirmation.
+    pub(crate) async fn confirm_layerfs_delivery(
+        &self,
+        run: &RunContext,
+        policy: &LocalPolicy,
+        source_root: &std::path::Path,
+        workspace_id: &str,
+        delivery_commit: &str,
+        changes: &[(String, String)],
+    ) -> Result<(), String> {
+        if !self.is_run_authorized(run).await {
+            return Err("Telegram access is no longer authorized for this conversation.".into());
+        }
+        if self.bypass() || policy.file_mode == ApprovalMode::Allow {
+            return Ok(());
+        }
+        let preauthorized = !changes.is_empty()
+            && changes.iter().all(|(rel, _)| {
+                let target = source_root.join(rel);
+                if policy
+                    .file_rules
+                    .ask
+                    .iter()
+                    .any(|rule| rule.asks(&target, &target))
+                {
+                    return false;
+                }
+                policy
+                    .file_rules
+                    .allow
+                    .iter()
+                    .any(|rule| rule.allows(&target))
+                    || self
+                        .app()
+                        .is_some_and(|app| app.approvals.file_allowed(run, &target))
+            });
+        if preauthorized {
+            return Ok(());
+        }
+        let Some((channel, destination)) = self.resolve_destination_with_channel(run).await else {
+            return Err(unavailable(run));
+        };
+        let format = match destination {
+            Destination::Html(_) => Format::Html,
+            Destination::Terminal(_) => Format::Plain,
+        };
+        let scope = FileTopicScope::for_path(&policy.paths, source_root);
+        let mut body = Body::start(
+            format,
+            &crate::subagents::title(run, "LayerFS 工作区改动交付请求"),
+        );
+        if is_task(run) {
+            body.line("来源：后台任务", 80);
+        }
+        body.line(&format!("工作区：{workspace_id}"), 200);
+        body.line(&format!("提交：{delivery_commit}"), 200);
+        body.line(&format!("目标源目录：{}", source_root.display()), 600);
+        if let Some(ref s) = scope {
+            body.line(&s.description(), 400);
+        }
+        let mut summary = String::new();
+        for (idx, (rel, kind)) in changes.iter().enumerate() {
+            if idx >= 30 {
+                summary.push_str(&format!("… 共 {} 项改动", changes.len()));
+                break;
+            }
+            summary.push_str(&format!("[{kind}] {rel}\n"));
+        }
+        body.line(&format!("计划改动（{} 项）：", changes.len()), 100);
+        body.code(summary.trim_end(), 1800);
+
+        let options = topic_options(scope.as_ref());
+        let topic_scope = scope.map(TopicScope::File);
+        let decision = match destination {
+            Destination::Html(surface) => {
+                let context = self.prompt_context(run).await;
+                let _wait = self.blocking_approval_guard(run);
+                html_approval_with(
+                    self,
+                    run,
+                    surface,
+                    &body.text,
+                    TELEGRAM_HINT,
+                    options,
+                    &context,
+                    |choice| {
+                        self.record_topic_choice(run, &channel, choice, topic_scope);
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())
+            }
+            Destination::Terminal(terminal) => {
+                let _wait = self.blocking_approval_guard(run);
+                let decision = terminal_approval(terminal, body.text, TERMINAL_HINT, options)
+                    .await
+                    .map_err(|error| error.to_string());
+                if let Ok(choice) = &decision {
+                    self.record_topic_choice(run, &channel, choice, topic_scope);
+                }
+                decision
+            }
+        };
+        if !self.is_run_authorized(run).await {
+            return Err("Telegram access is no longer authorized for this conversation.".into());
+        }
+        match decision {
+            Ok(ApprovalChoice::Allow | ApprovalChoice::AllowTopic) => Ok(()),
+            Ok(ApprovalChoice::Deny(Some(note))) if !note.trim().is_empty() => {
+                Err(format!("主人拒绝了本次交付：{note}"))
+            }
+            Ok(
+                ApprovalChoice::Deny(_)
+                | ApprovalChoice::AllowAlways
+                | ApprovalChoice::AllowSite(_),
+            ) => Err("主人拒绝了本次 LayerFS 工作区交付。".into()),
+            Err(error) => Err(format!("无法完成交付确认：{error}")),
+        }
+    }
+
     async fn ask_file(
         &self,
         run: &RunContext,

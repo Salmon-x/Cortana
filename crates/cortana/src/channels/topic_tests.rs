@@ -282,6 +282,7 @@ impl Bot {
                     claude_code_approval: None,
                     codex: None,
                     codex_approval: None,
+                    layerfs: None,
                     file_delivery: Some((
                         owners.clone(),
                         crate::policy::LocalPolicy {

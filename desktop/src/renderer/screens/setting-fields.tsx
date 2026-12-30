@@ -186,7 +186,7 @@ function Editor({ data, original, group, field, defaultPrompt, change }: {
   } else if (mode === 'prompt') {
     input = <textarea {...control} className="role-prompt" rows={7} spellCheck={false}
       value={typeof current === 'string' ? current : defaultPrompt} onChange={(e) => set(e.target.value)} />;
-  } else if (field.key === 'data_dir' || field.key === 'cwd') {
+  } else if (field.key === 'data_dir' || field.key === 'cwd' || field.key === 'root' || field.key === 'mount_root') {
     input = <div className="config-secret">
       <input {...control} type="text" spellCheck={false} placeholder={hint} value={typeof current === 'string' ? current : ''}
         onChange={(e) => { setPickerError(''); set(e.target.value || undefined); }} />

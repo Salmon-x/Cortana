@@ -420,6 +420,51 @@ fn reset_preference_cleans_up_inline_dotted_and_empty_sections() {
 }
 
 #[test]
+fn code_agent_layerfs_round_trips_and_cleans_empty_tables() {
+    let dir = Temp::new();
+    let mount_dir = Temp::new();
+    let path = dir.0.join("config.toml");
+    let custom_mount = mount_dir.0.join("ext-mounts");
+    fs::write(&path, "# header\n\n[model]\nname = \"offline\"\n").unwrap();
+
+    let initial = handle(&path, Request::Read).unwrap();
+    assert!(initial["settings"].get("code_agent").is_none());
+
+    let enabled = change(
+        &path,
+        &initial,
+        json!([
+            {"path": ["code_agent", "layerfs", "enabled"], "value": true},
+            {"path": ["code_agent", "layerfs", "mount_root"], "value": custom_mount.to_string_lossy()}
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        enabled["settings"]["code_agent"]["layerfs"]["enabled"],
+        true
+    );
+    assert_eq!(
+        enabled["settings"]["code_agent"]["layerfs"]["mount_root"],
+        custom_mount.to_string_lossy().as_ref()
+    );
+
+    let reset = change(
+        &path,
+        &enabled,
+        json!([
+            {"path": ["code_agent", "layerfs", "enabled"], "value": null},
+            {"path": ["code_agent", "layerfs", "mount_root"], "value": null}
+        ]),
+    )
+    .unwrap();
+    assert!(reset["settings"].get("code_agent").is_none());
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("# header"));
+    assert!(!saved.contains("[code_agent.layerfs]"), "{saved}");
+    assert!(!saved.contains("[code_agent]"), "{saved}");
+}
+
+#[test]
 fn global_bypass_is_old_config_compatible_and_toggles_without_losing_policies() {
     let dir = Temp::new();
     let path = dir.0.join("config.toml");

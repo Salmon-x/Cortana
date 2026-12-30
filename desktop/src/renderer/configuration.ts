@@ -37,7 +37,7 @@ export const categories = [
   { key: 'topic', title: '上下文与压缩', icon: 'layers', keywords: '上下文 摘要 预算 压缩 token' },
   { key: 'files', title: '文件读写', icon: 'folder', keywords: '权限 审批 允许 询问 图片' },
   { key: 'shell', title: 'Shell', icon: 'terminal', keywords: '命令 终端 权限 执行 环境变量 自动审批' },
-  { key: 'code_agent', title: 'Code Agent', icon: 'code', keywords: '编程 编码 代理 默认 Claude Code Codex 命令 启动参数 审批' },
+  { key: 'code_agent', title: 'Code Agent', icon: 'code', keywords: '编程 编码 代理 默认 Claude Code Codex LayerFS layerfs 工作区 快照 分叉 CoW 隔离 挂载 命令 启动参数 审批' },
   { key: 'mcp', title: 'MCP 服务器', icon: 'mcp', keywords: '工具 接入 授权 OAuth 连接 服务器' },
   { key: 'channels', title: 'Telegram 与飞书', icon: 'channels', keywords: '通道 机器人 token 白名单 lark 轮询 代答 附件' },
 ] as const satisfies readonly { key: string; title: string; icon: IconName; keywords: string }[];
@@ -153,6 +153,17 @@ export function agentGroups(item: AgentSpec): Group[] {
   }];
 }
 
+export const layerfsPathFields: Group = {
+  title: 'LayerFS 命令与目录',
+  path: ['code_agent', 'layerfs'],
+  fields: [
+    text('command', 'LayerFS 命令', 'layerfs', '留空时使用 PATH 中的 layerfs。'),
+    text('root', '数据仓库目录', '<data_dir>/layerfs/store', '留空时保存在数据目录下的 layerfs/store，受 Cortana 文件保护。'),
+    text('mount_root', '工作区挂载目录', isWindows ? '当前平台不支持本机挂载' : '~/Library/Caches/Cortana/layerfs-mounts',
+      '必须位于数据目录之外，避免与 Cortana 受保护数据重叠。'),
+  ],
+};
+
 export function serverGroups(name: string, server: ConfigTable): Group[] {
   const path = ['mcp', 'servers', name];
   const http = server.type === 'http' || server.type === 'streamable-http';
@@ -260,9 +271,12 @@ export function fieldIssue(field: Field, value: ConfigValue | undefined): string
   if (value === undefined || value === null) return;
   if (field.key === 'default' && !codeAgents.some((a) => a.id === value)) return '请选择有效的 Code Agent。';
   if (field.key === 'command' && typeof value === 'string' && !value.trim()) {
-    return codeAgents.some((a) => a.command === field.hint)
+    return codeAgents.some((a) => a.command === field.hint) || field.hint === 'layerfs'
       ? '请填写启动命令，或清空以使用默认命令。'
       : '请填写启动命令。';
+  }
+  if ((field.key === 'root' || field.key === 'mount_root') && typeof value === 'string' && !value.trim()) {
+    return '请填写目录路径，或清空以使用默认路径。';
   }
   if (field.kind === 'list' && field.key !== 'args' && Array.isArray(value) && value.some((s) => typeof s !== 'string' || !s.trim())) {
     return '请填写或移除空白项。';
@@ -307,6 +321,10 @@ export function firstIssue(draft: ConfigTable, original: ConfigTable) {
     const issue = check('code_agent', agentGroups(item), undefined, item.id);
     if (issue) return issue;
   }
+  if (isTable(valueAt(draft, ['code_agent', 'layerfs']))) {
+    const issue = check('code_agent', [layerfsPathFields]);
+    if (issue) return issue;
+  }
   for (const [server, data] of Object.entries(tableAt(draft, ['mcp', 'servers']))) {
     if (!isTable(data) || data.enabled === false) continue;
     const path = ['mcp', 'servers', server];
@@ -345,6 +363,15 @@ export function matchingSettings(query: string, data: ConfigTable, channels?: Ch
       if (matches(key) || matches(field.label)) {
         hits.push({ page: 'channels', title: field.label, section: channel.label, field: key });
       }
+    }
+  }
+  if (matches('layerfs code_agent.layerfs code_agent.layerfs.enabled 工作区 隔离 分叉 快照 回退 cow')) {
+    hits.push({ page: 'code_agent', title: 'LayerFS 工作区', field: 'code_agent.layerfs.enabled', section: 'Code Agent' });
+  }
+  for (const field of layerfsPathFields.fields) {
+    const path = [...layerfsPathFields.path, field.key].join('.');
+    if (matches([field.label, field.key, path, 'layerfs ' + field.label].join(' '))) {
+      hits.push({ page: 'code_agent', title: field.label, field: path, section: 'LayerFS' });
     }
   }
   if (matches('bypass 全局 bypass 自动批准 免审批 全局授权')) {
