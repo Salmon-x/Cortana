@@ -64,7 +64,7 @@ export function contextLabel(tokens: number) {
 export function recallBadgeLabel(recall: ReturnType<typeof summarizeRecall>) {
   if (!recall) return undefined;
   return recall.state === 'running' ? '回忆中'
-    : recall.state === 'found' ? `已回忆${recall.procedural ? ' · 程序性记忆' : ''}`
+    : recall.state === 'found' ? `已回忆${recall.procedural ? ' · 程序性记忆' : ''}${recall.skill ? ' · 通用技能' : ''}`
     : recall.state === 'error' ? '回忆失败'
     : recall.state === 'empty' ? '未找到记忆'
     : recall.state === 'interrupted' ? '回忆中断' : '已回忆';

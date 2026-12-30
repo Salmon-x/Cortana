@@ -7,7 +7,7 @@ use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 
-use super::{INDEX, Snapshot, knowledge_path};
+use super::{INDEX, Snapshot, learn_path};
 use crate::notes;
 
 const LEARN_TX_DIR: &str = ".learn-tx";
@@ -92,7 +92,7 @@ pub(crate) fn recover_learn_tx(root: &Dir) -> io::Result<()> {
     let manifest: Manifest = serde_json::from_reader(file)?;
     for name in manifest.backups.iter().chain(&manifest.created) {
         if name != INDEX {
-            knowledge_path(name)?;
+            learn_path(name, true, true)?;
         }
     }
     for name in &manifest.created {
@@ -141,7 +141,7 @@ pub(super) fn commit(
         let mut manifest = Manifest::default();
         for &name in &changes {
             if name != INDEX {
-                knowledge_path(name)?;
+                learn_path(name, true, true)?;
             }
             let existing = notes::location(root, Path::new(name), false)
                 .and_then(|(dir, file)| notes::read_text(&dir, file));

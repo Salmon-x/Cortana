@@ -93,7 +93,19 @@ pub(crate) async fn standing_authorizations(owners: &Owners, run: &RunContext) -
     let memory = clean_text(&memory);
     let memory = memory
         .lines()
-        .filter(|line| !line.contains("knowledge/"))
+        .filter(|line| {
+            let trimmed = line.trim_start().to_ascii_lowercase();
+            ![
+                "### knowledge/",
+                "### skills/",
+                "### tools/",
+                "/memories/knowledge/",
+                "/memories/skills/",
+                "/memories/tools/",
+            ]
+            .iter()
+            .any(|marker| trimmed.contains(marker))
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let memory = visible_excerpt(&memory, 8_192);

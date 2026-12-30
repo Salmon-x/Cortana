@@ -16,18 +16,19 @@ beforeEach(async () => {
 afterEach(async () => { await rm(data, { recursive: true, force: true }); });
 
 describe('memory paths', () => {
-  it('sorts the index, short-term notes, procedures, regular notes and knowledge in that order', async () => {
+  it('sorts the index, short-term notes, procedures, skills, regular notes and knowledge in that order', async () => {
+    await mkdir(join(root, 'skills'), { recursive: true });
     await mkdir(join(root, 'procedures'), { recursive: true });
     await mkdir(join(root, 'knowledge'), { recursive: true });
     await mkdir(join(root, 'tools'), { recursive: true });
     for (const path of [
       'knowledge/reference.md', 'tools/cli.md', 'procedures/deploy.md', 'SHORT-TERM.md',
-      'procedures/INDEX.md', 'MEMORY.md', 'owner.md',
+      'procedures/INDEX.md', 'MEMORY.md', 'owner.md', 'skills/aaa.md', 'skills/INDEX.md',
     ]) await writeFile(join(root, path), path);
     const notes = (await MemoryNotes.open(data))!;
     expect((await notes.list('')).map(({ path }) => path)).toEqual([
       'MEMORY.md', 'SHORT-TERM.md', 'procedures/INDEX.md', 'procedures/deploy.md',
-      'owner.md', 'tools/cli.md', 'knowledge/reference.md',
+      'skills/INDEX.md', 'skills/aaa.md', 'owner.md', 'tools/cli.md', 'knowledge/reference.md',
     ]);
   });
 

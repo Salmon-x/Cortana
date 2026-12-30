@@ -99,9 +99,11 @@ export class MemoryNotes {
     const rank = (path: string) => path === 'MEMORY.md' ? 0
       : path === 'SHORT-TERM.md' ? 1
       : path.startsWith('procedures/') ? 2
-      : path.startsWith('knowledge/') ? 4 : 3;
+      : path.startsWith('skills/') ? 3
+      : path.startsWith('knowledge/') ? 5 : 4;
+    const categoryIndex = (path: string) => path === 'procedures/INDEX.md' || path === 'skills/INDEX.md';
     return files.sort((a, b) => rank(a.path) - rank(b.path)
-      || Number(b.path === 'procedures/INDEX.md') - Number(a.path === 'procedures/INDEX.md')
+      || Number(categoryIndex(b.path)) - Number(categoryIndex(a.path))
       || a.path.localeCompare(b.path, 'zh-CN'));
   }
 

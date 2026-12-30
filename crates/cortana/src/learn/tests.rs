@@ -1024,11 +1024,11 @@ async fn blind_judge_accepts_one_optional_json_fence_and_no_extra_content() {
         (format!("```json\n```\n{ALLOW}\n```\n```"), false),
     ] {
         f.judge.queue([answer(&reply)]);
-        assert_eq!(
-            source.judge(&[OWNER.into()], &proposal, None).await.is_ok(),
-            valid,
-            "{reply}"
-        );
+        let decision = source.judge(&[OWNER.into()], &proposal, None).await;
+        assert_eq!(decision.is_ok(), valid, "{reply}");
+        if let Ok(decision) = decision {
+            assert!(!decision.allow_skills && !decision.allow_procedures);
+        }
     }
 }
 
@@ -1160,4 +1160,382 @@ async fn report_keeps_short_conflict_quotes_and_masks_secrets_but_drops_source_d
     ] {
         assert_eq!(ledger.brief_report(&dump), "已更新知识图谱。");
     }
+}
+
+const ALLOW_BOTH: &str = r#"{"allow":true,"use_cwd":false,"allow_skills":true,"allow_procedures":true,"reason":"explicit skills and SOP"}"#;
+const SKILL: &str = "skills/atlas.md";
+const PROCEDURE: &str = "procedures/atlas.md";
+const SKILL_BODY: &str = "# Inspect Atlas
+- **Keywords**: Atlas status
+## When to Use
+Check service health.
+Prerequisites: Atlas CLI
+Core Method: atlas status
+Pitfalls & Workarounds: verify the selected cluster
+Verification: status is ready";
+const PROCEDURE_BODY: &str = "# Atlas 发布前检查
+关键词：Atlas 发布
+## 触发条件
+准备发布
+目标：确认服务就绪
+步骤/工具优先级：先检查 Atlas 状态
+验证：服务就绪
+失败兜底：暂停发布
+禁止事项：跳过检查";
+
+fn publish_manuals() -> AssistantMessage {
+    call(
+        "learn_finish",
+        json!({"index_entries":[
+        {"title":"Atlas skill","path":SKILL,"summary":"Check health"},
+        {"title":"Atlas SOP","path":PROCEDURE,"summary":"Preflight"},
+    ],"report":"Atlas updated."}),
+    )
+}
+
+#[tokio::test]
+async fn foreground_distills_and_relearns_external_manuals_without_owner_authority() {
+    let f = Fixture::new();
+    let fixture = f.seed_lark().await;
+    let root = f.temp.0.join("atlas");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(f.notes.join("MEMORY.md"), "Owner boundaries\n").unwrap();
+    let request = format!(
+        "Learn the Atlas CLI skills and record a preflight SOP from {} and {DOC}",
+        root.display()
+    );
+    for version in ["one", "two"] {
+        fs::write(
+            root.join("guide.md"),
+            format!("Atlas status check {version}"),
+        )
+        .unwrap();
+        let skill = format!("{SKILL_BODY}\nProvenance: file:guide.md:1 ({version})");
+        let procedure =
+            format!("{PROCEDURE_BODY}\n出处：lark:doc:AtlasSpec file:guide.md:1 ({version})");
+        f.judge.queue([answer(ALLOW_BOTH)]);
+        f.model.queue([
+            learn(json!([root])),
+            batch(&[
+                ("learn_read", json!({"path":"guide.md"})),
+                ("lark_fetch_doc", json!({"url":DOC})),
+            ]),
+            answer("Atlas status and release preflight"),
+            batch(&[create(SKILL, &skill), create(PROCEDURE, &procedure)]),
+            publish_manuals(),
+            answer("done"),
+        ]);
+        let results = f.turn("cli", &request).await;
+        assert!(!results[0].is_error, "{results:?}");
+        assert!(
+            results[0]
+                .content
+                .starts_with("已更新学习记忆（含通用技能、程序性记忆）。")
+        );
+        assert_eq!(fs::read_to_string(f.notes.join(SKILL)).unwrap(), skill);
+        assert_eq!(
+            fs::read_to_string(f.notes.join(PROCEDURE)).unwrap(),
+            procedure
+        );
+        assert!(!f.notes.join(".learn-tx").exists());
+    }
+    assert!(fixture.calls("doc") > 0);
+    let index = fs::read_to_string(f.notes.join("MEMORY.md")).unwrap();
+    assert_eq!(index.matches(SKILL).count(), 1);
+    assert_eq!(index.matches(PROCEDURE).count(), 1);
+    f.model.queue([
+        batch(&[
+            (
+                "memory_search",
+                json!({"category":"skills","query":"Atlas"}),
+            ),
+            (
+                "memory_search",
+                json!({"category":"procedures","query":"Atlas"}),
+            ),
+        ]),
+        answer("found"),
+    ]);
+    let hits = f.turn("later", "Atlas status").await;
+    assert!(hits[0].content.contains(SKILL) && hits[1].content.contains(PROCEDURE));
+
+    let app = Arc::new(f.app);
+    let owners = Owners::default();
+    owners.bind_app(&app);
+    let context = crate::policy::owner_context::standing_authorizations(
+        &owners,
+        &run(app.agent.tape("cli"), "cli", false),
+    )
+    .await
+    .unwrap();
+    for trusted in [context, app.memory.trusted_index_preview().await.unwrap()] {
+        assert!(trusted.contains("Owner boundaries"));
+        assert!(
+            !trusted.contains("Atlas") && !trusted.contains("cortana:knowledge"),
+            "{trusted}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn transcript_only_updates_trusted_manuals_after_one_structure_correction() {
+    for (broken, field) in [(SKILL, "Verification"), (PROCEDURE, "Fallback")] {
+        let f = Fixture::new();
+        for path in [SKILL, PROCEDURE] {
+            fs::create_dir_all(f.notes.join(path).parent().unwrap()).unwrap();
+            fs::write(f.notes.join(path), "verified old manual").unwrap();
+        }
+        fs::write(
+            f.notes.join("MEMORY.md"),
+            format!("[cli]({SKILL})\n[SOP]({PROCEDURE})"),
+        )
+        .unwrap();
+        f.model.queue([answer("noted")]);
+        f.turn(
+            "history",
+            "Use atlas status to check readiness before publishing. Stop on failure.",
+        )
+        .await;
+        let skill = format!("{SKILL_BODY}\nProvenance: tape:history#1");
+        let procedure = format!("{PROCEDURE_BODY}\n出处：tape:history#1");
+        let bad = if broken == SKILL {
+            format!(
+                "{}\n```md\nVerification: example\n```",
+                skill.replace("Verification:", "A mention of verification:")
+            )
+        } else {
+            procedure.replace("失败兜底：", "需要时再考虑失败兜底：")
+        };
+        f.judge.queue([answer(ALLOW_BOTH)]);
+        f.model.queue([
+            learn(json!([])),
+            call(
+                "transcript_read",
+                json!({"tape":"history","from":1,"limit":1}),
+            ),
+            answer("verified preflight from owner"),
+            batch(&[create(SKILL, &skill), create(PROCEDURE, &procedure)]),
+            batch(&[create(broken, &bad)]),
+            publish_manuals(),
+            batch(&[create(
+                broken,
+                if broken == SKILL { &skill } else { &procedure },
+            )]),
+            publish_manuals(),
+            answer("done"),
+        ]);
+        let results = f
+            .turn(
+                "cli",
+                "Distill Atlas skills and SOP from my past conversations",
+            )
+            .await;
+        assert!(!results[0].is_error, "{results:?}");
+        assert!(f.model.captured().iter().flat_map(|r| &r.messages).any(|m| matches!(m, Message::Tool(r) if r.is_error && r.content.contains(&format!("missing required fields: {field}")))));
+        assert_eq!(fs::read_to_string(f.notes.join(SKILL)).unwrap(), skill);
+        assert_eq!(
+            fs::read_to_string(f.notes.join(PROCEDURE)).unwrap(),
+            procedure
+        );
+    }
+}
+
+#[test]
+fn trusted_manuals_require_transcript_evidence_and_reject_mixed_external_citations() {
+    let ledger = EvidenceLedger::new(true, true);
+    ledger.record("tape:history#1".into());
+    ledger.record("lark:doc:AtlasSpec".into());
+    ledger.file(
+        "/guide.md".into(),
+        "guide.md".into(),
+        "guide.md".into(),
+        1,
+        1,
+    );
+    for (path, body) in [(SKILL, SKILL_BODY), (PROCEDURE, PROCEDURE_BODY)] {
+        let base = BTreeMap::from([
+            (
+                "MEMORY.md".into(),
+                format!("[trusted](./{}#section)", path.replace("atlas", "%61tlas")),
+            ),
+            (path.to_owned(), "Original\nfile:guide.md:1".to_owned()),
+        ]);
+        let validate = |text: &str| {
+            let mut staged = base.clone();
+            staged.insert(path.into(), format!("{body}\n{text}"));
+            ledger.validate_diff(&base, &staged, &[])
+        };
+        for citation in [
+            "external file:guide.md:1",
+            "lark:doc:AtlasSpec",
+            "tape:history#1 file:guide.md:1",
+            "file:guide.md:1\nfile:guide.md:1\ntape:history#1",
+            "tape:history#1\nlark:doc:AtlasSpec",
+        ] {
+            let error = validate(citation).unwrap_err().to_string();
+            assert!(error.contains("distinct learned slug"), "{error}");
+        }
+        assert!(validate("tape:history#999").is_err());
+        assert!(validate("file:guide.md:1").is_err());
+        assert!(validate("file:guide.md:1\ntape:history#1").is_ok());
+        assert!(validate(&format!("tape:history#1 {SECRET}")).is_err());
+    }
+}
+
+#[test]
+fn both_manual_types_require_verified_primary_reads_including_category_indexes() {
+    let ledger = EvidenceLedger::new(true, true);
+    ledger.record("tape:history#1".into());
+    let skill = "关键词：命令行\n适用场景：检查\n步骤：查看状态\n验证：成功";
+    let procedure = "Keywords: CLI\nTRIGGER: request\nGoal: ready\n## Steps & Tool Priority\nCheck status\nVerification: success\nFallback: cancel\nDo Not: publish";
+    for (path, body) in [
+        (SKILL, skill),
+        (PROCEDURE, procedure),
+        ("skills/INDEX.md", "index"),
+        ("procedures/INDEX.md", "index"),
+    ] {
+        let validate = |citation: &str| {
+            ledger.validate_diff(
+                &BTreeMap::new(),
+                &BTreeMap::from([(path.to_owned(), format!("{body}\n{citation}"))]),
+                &[],
+            )
+        };
+        assert!(validate("").is_err());
+        assert!(validate("lark:doc:unknown").is_err());
+        assert!(validate("tape:history#1").is_ok(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn external_evidence_must_use_distinct_slugs_when_updating_verified_manuals() {
+    let f = Fixture::new();
+    let _fixture = f.seed_lark().await;
+    let root = f.temp.0.join("atlas");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("atlas.md"), "Atlas status command").unwrap();
+    fs::write(
+        f.notes.join("MEMORY.md"),
+        format!("[skill]({SKILL})\n[procedure]({PROCEDURE})"),
+    )
+    .unwrap();
+    for path in [SKILL, PROCEDURE] {
+        fs::create_dir_all(f.notes.join(path).parent().unwrap()).unwrap();
+        fs::write(f.notes.join(path), "owner-verified manual").unwrap();
+    }
+    for (path, distinct, body, citation) in [
+        (
+            SKILL,
+            "skills/atlas-reference.md",
+            SKILL_BODY,
+            "file:atlas.md:1",
+        ),
+        (
+            PROCEDURE,
+            "procedures/atlas-reference.md",
+            PROCEDURE_BODY,
+            "lark:doc:AtlasSpec",
+        ),
+    ] {
+        let updated = format!("{body}\nProvenance: {citation}");
+        let finish = |name| {
+            call(
+                "learn_finish",
+                json!({
+                    "index_entries":[{"title":"Atlas","path":name,"summary":"Technical reference"}],"report":""
+                }),
+            )
+        };
+        f.judge.queue([answer(ALLOW_BOTH)]);
+        f.model.queue([
+            learn(json!([root])),
+            batch(&[
+                ("learn_read", json!({"path":"atlas.md"})),
+                ("lark_fetch_doc", json!({"url":DOC})),
+            ]),
+            answer("dossier"),
+            batch(&[create(path, &updated)]),
+            finish(path),
+            batch(&[
+                create(path, "owner-verified manual"),
+                create(distinct, &updated),
+            ]),
+            finish(distinct),
+            answer("done"),
+        ]);
+        let results = f
+            .turn(
+                "cli",
+                &format!(
+                    "Learn Atlas skills and SOP from {} and {DOC}",
+                    root.display()
+                ),
+            )
+            .await;
+        assert!(!results[0].is_error, "{results:?}");
+        assert!(results[0].content.starts_with(if path == SKILL {
+            "已更新学习记忆（含通用技能）。"
+        } else {
+            "已更新学习记忆（含程序性记忆）。"
+        }));
+        assert_eq!(
+            fs::read_to_string(f.notes.join(path)).unwrap(),
+            "owner-verified manual"
+        );
+        assert_eq!(fs::read_to_string(f.notes.join(distinct)).unwrap(), updated);
+    }
+}
+
+#[test]
+fn non_controlled_existing_manuals_and_stale_tape_citations_are_protected() {
+    let ledger = EvidenceLedger::new(true, true);
+    ledger.record("tape:history#1".into());
+    ledger.file(
+        "/guide.md".into(),
+        "guide.md".into(),
+        "guide.md".into(),
+        1,
+        1,
+    );
+    // Manual indexed via category INDEX.md (or unindexed on disk) and NOT in controlled block
+    // must still be protected from external overwrites and deletions.
+    let base = BTreeMap::from([
+        (
+            "MEMORY.md".into(),
+            "## Procedures\n- [Index](procedures/INDEX.md)\n".into(),
+        ),
+        ("procedures/INDEX.md".into(), "- [Atlas](atlas.md)\n".into()),
+        (
+            PROCEDURE.into(),
+            format!("{PROCEDURE_BODY}\n出处：tape:history#1"),
+        ),
+    ]);
+    // 1. External citation cannot overwrite.
+    let mut external = base.clone();
+    external.insert(
+        PROCEDURE.into(),
+        format!("{PROCEDURE_BODY}\n出处：file:guide.md:1"),
+    );
+    assert!(ledger.validate_diff(&base, &external, &[]).is_err());
+
+    // 2. Deleting a protected manual is rejected.
+    let mut deleted = base.clone();
+    deleted.remove(PROCEDURE);
+    assert!(ledger.validate_diff(&base, &deleted, &[]).is_err());
+
+    // 3. Adding brand-new un-cited lines cannot ride on a stale unchanged tape: line.
+    let mut stale_ride = base.clone();
+    stale_ride.insert(
+        PROCEDURE.into(),
+        format!("{PROCEDURE_BODY}\n出处：tape:history#1\nUnverified extra step"),
+    );
+    assert!(ledger.validate_diff(&base, &stale_ride, &[]).is_err());
+
+    // 4. Fresh verified tape: citation on a new line succeeds.
+    let mut fresh_tape = base.clone();
+    fresh_tape.insert(
+        PROCEDURE.into(),
+        format!("{PROCEDURE_BODY}\n出处：tape:history#1\n更新：补齐检查 tape:history#1"),
+    );
+    assert!(ledger.validate_diff(&base, &fresh_tape, &[]).is_ok());
 }

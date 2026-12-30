@@ -7,6 +7,7 @@ export interface RecallInfo {
   label: string;
   hint?: string;
   procedural: boolean;
+  skill: boolean;
   transcript: boolean;
 }
 
@@ -45,13 +46,10 @@ function emptyOutput(kind: RecallKind, output: string): boolean {
   return text === '/memories' || text.endsWith('does not exist yet.') || text.endsWith('is empty.');
 }
 
-function proceduralPath(tool: StepToolTrace, output: string) {
-  if (output.includes('/memories/procedures/')) return true;
-  const args = parsedArguments(tool);
-  return typeof args?.path === 'string' && (
-    args.path === '/memories/procedures' || args.path.startsWith('/memories/procedures/') ||
-    args.path === 'procedures' || args.path.startsWith('procedures/')
-  );
+function categoryPath(path: unknown, category: string) {
+  if (typeof path !== 'string') return false;
+  const relative = path.replace(/^\/memories\//, '');
+  return relative === category || relative.startsWith(`${category}/`);
 }
 
 function resultLabel(kind: RecallKind, output: string): string {
@@ -67,29 +65,38 @@ export function recallInfo(tool: StepToolTrace): RecallInfo | undefined {
   const kind = recallKind(tool);
   if (!kind) return undefined;
   const transcript = kind === 'transcript_search' || kind === 'transcript_read';
-  const procedural = proceduralPath(tool, tool.output ?? '');
+  const args = parsedArguments(tool);
+  const output = tool.output ?? '';
+  const domains = {
+    procedural: categoryPath(args?.path, 'procedures') || /(?:\/memories\/|^|[\s(<"'`])procedures\//.test(output),
+    skill: categoryPath(args?.path, 'skills') || /(?:\/memories\/|^|[\s(<"'`])skills\//.test(output),
+    transcript,
+  };
   if (tool.status === 'error' || tool.is_error) {
-    return { state: 'error', label: '回忆失败', procedural, transcript };
+    return { state: 'error', label: '回忆失败', ...domains };
   }
   if (tool.status === 'interrupted') {
-    return { state: 'interrupted', label: '回忆中断', procedural, transcript };
+    return { state: 'interrupted', label: '回忆中断', ...domains };
   }
   if (tool.status === 'running') {
-    return { state: 'running', label: '正在回忆', hint: '正在检索相关记忆…', procedural, transcript };
+    return { state: 'running', label: '正在回忆', hint: '正在检索相关记忆…', ...domains };
   }
   if (tool.output === undefined) {
-    return { state: 'done', label: '已回忆', procedural, transcript };
+    return { state: 'done', label: '已回忆', ...domains };
   }
   if (emptyOutput(kind, tool.output)) {
     return {
       state: 'empty',
       label: transcript ? '未找到记录' : '未找到记忆',
       hint: transcript ? '未检索到匹配的记录。' : '未检索到匹配的记忆内容。',
-      procedural,
-      transcript,
+      ...domains,
     };
   }
-  return { state: 'found', label: resultLabel(kind, tool.output), procedural, transcript };
+  return {
+    state: 'found', label: resultLabel(kind, tool.output), transcript,
+    procedural: domains.procedural || args?.category === 'procedures',
+    skill: domains.skill || args?.category === 'skills',
+  };
 }
 
 const recallStatePriority: RecallState[] = ['running', 'found', 'error', 'done', 'empty', 'interrupted'];
@@ -102,5 +109,6 @@ export function summarizeRecall(tools: StepToolTrace[]): RecallInfo | undefined 
   return {
     ...selected,
     procedural: recalls.some((info) => info.procedural && info.state === 'found'),
+    skill: recalls.some((info) => info.skill && info.state === 'found'),
   };
 }

@@ -7,8 +7,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { StepToolTrace, TurnTrace } from '../src/shared/protocol';
-import { isRecallTool, recallInfo } from '../src/renderer/screens/recall';
-import { TurnProgress } from '../src/renderer/screens/progress';
+import { isRecallTool, recallInfo, summarizeRecall } from '../src/renderer/screens/recall';
+import { TurnProgress, recallBadgeLabel } from '../src/renderer/screens/progress';
 
 const stylesCss = readFileSync(
   resolve(dirname(fileURLToPath(import.meta.url)), '../src/renderer/styles.css'),
@@ -67,6 +67,28 @@ describe('recall classification', () => {
     for (const name of ['shell', 'lookup', 'backup_status', 'claude_code', 'lark_search', 'mcp_call', 'memory_learn']) {
       expect(isRecallTool(tool(name))).toBe(false);
     }
+  });
+
+  it('labels only found skills and combines both memory domains', async () => {
+    const procedure = tool('memory_search', { output: '/memories/procedures/deploy.md' });
+    const skill = tool('memory', {
+      call_id: 'view', arguments: '{"command":"view","path":"skills/cli.md"}', output: '1\tKeywords: CLI',
+    });
+    for (const match of [
+      skill,
+      tool('memory_search', { output: '/memories/skills/cli.md' }),
+      tool('memory_search', { output: 'skills/cli.md' }),
+      tool('memory_search', { output: 'See `/memories/skills/cli.md`' }),
+      tool('memory_search', { arguments: '{"category":"skills"}', output: '/memories/tools/cli.md' }),
+    ]) {
+      expect(recallInfo(match)).toMatchObject({ state: 'found', skill: true });
+      expect(recallBadgeLabel(summarizeRecall([match]))).toBe('已回忆 · 通用技能');
+    }
+    const empty = tool('memory_search', { arguments: '{"category":"skills"}', output: 'No matching memory notes.' });
+    expect(recallInfo(empty)?.skill).toBe(false);
+    expect(recallBadgeLabel(summarizeRecall([procedure, empty, { ...skill, is_error: true }]))).toBe('已回忆 · 程序性记忆');
+    const progress = await render(trace([procedure, skill]));
+    expect(progress.querySelector('.progress-recall-label')?.textContent).toBe('已回忆 · 程序性记忆 · 通用技能');
   });
 
   it('covers recall result states and procedural detection', () => {

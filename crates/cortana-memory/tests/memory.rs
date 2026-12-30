@@ -325,15 +325,13 @@ async fn memory_search_prioritizes_procedures_before_owner_notes_and_external_kn
         .collect();
     assert_eq!(paths.len(), 10);
     assert_eq!(paths[0], "/memories/procedures/deploy.md");
-    assert_eq!(paths[1], "/memories/procedures/INDEX.md");
-    assert!(paths[2..5].iter().all(|path| {
-        [
-            "/memories/SHORT-TERM.md",
-            "/memories/owner.md",
-            "/memories/tools/deploy.md",
-        ]
-        .contains(path)
-    }));
+    assert_eq!(paths[1], "/memories/tools/deploy.md");
+    assert_eq!(paths[2], "/memories/procedures/INDEX.md");
+    assert!(
+        paths[3..5]
+            .iter()
+            .all(|path| { ["/memories/SHORT-TERM.md", "/memories/owner.md",].contains(path) })
+    );
     assert_eq!(paths[5], "/memories/MEMORY.md");
     assert!(
         paths[6..]
@@ -867,6 +865,11 @@ async fn hook_registers_tape_and_refreshes_the_index_and_short_term_notes_every_
         "How to retrieve:",
         "Your context holds only the current topic",
         "check memory and transcripts before drawing conclusions or asking the owner.",
+        "General Skills (通用技能)",
+        "/memories/skills/<slug>.md",
+        "category=\"skills\"",
+        "[skill-candidate]",
+        "[procedure-candidate]",
         "Procedural memory is an independent long-term category",
         "first check procedural memory",
         "category=\"procedures\"",
@@ -1463,6 +1466,9 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
             "Projects & evolution",
             "Key evolution & decisions",
             "Tools, workflows & skills",
+            "## General Skills",
+            "Pitfalls & Workarounds",
+            "Recheck procedures actually recalled",
             "Give each fact one home.",
             "Markdown relative links",
             "Organize MEMORY.md as a compact, domain-sectioned map",
@@ -1984,7 +1990,10 @@ async fn dream_input_lists_only_new_successful_note_writes_and_includes_full_sho
         )
     );
     assert_eq!(
-        contents.split_once("\n\n## Memory tree\n").unwrap().0,
+        contents
+            .split_once("\n\n## Current memory files\n")
+            .unwrap()
+            .0,
         short_term
     );
 }
@@ -2472,3 +2481,391 @@ async fn trusted_standing_context_excludes_knowledge_and_handles_empty_and_utf8(
 
 #[path = "learning/mod.rs"]
 mod learning;
+
+#[tokio::test]
+async fn skill_and_legacy_search_tiers_and_partial_matches() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let search = memory.search_tool();
+    assert_eq!(
+        search.spec().parameters["properties"]["category"]["enum"],
+        json!(["all", "procedures", "skills", "short_term", "knowledge"])
+    );
+    for path in [
+        "procedures/release.md",
+        "skills/cli.md",
+        "tools/legacy.md",
+        "skills/INDEX.md",
+        "procedures/INDEX.md",
+        "tools/INDEX.md",
+        "owner.md",
+        "SHORT-TERM.md",
+        "MEMORY.md",
+        "knowledge/x.md",
+    ] {
+        temp.note(path, "Keywords: deploy test");
+    }
+    let paths = |result: &str| {
+        result
+            .lines()
+            .filter_map(|line| line.strip_prefix("/memories/").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let result = call(&*search, json!({"query":"deploy test"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        paths(&result),
+        [
+            "procedures/release.md",
+            "skills/cli.md",
+            "tools/legacy.md",
+            "procedures/INDEX.md",
+            "skills/INDEX.md",
+            "tools/INDEX.md",
+            "SHORT-TERM.md",
+            "owner.md",
+            "MEMORY.md",
+            "knowledge/x.md",
+        ]
+    );
+    let skills = [
+        "skills/cli.md",
+        "tools/legacy.md",
+        "skills/INDEX.md",
+        "tools/INDEX.md",
+    ];
+    for query in ["deploy test", "deploy missing"] {
+        let result = call(&*search, json!({"query":query, "category":"skills"}))
+            .await
+            .unwrap();
+        assert_eq!(paths(&result), skills);
+    }
+    temp.note("skills/one.md", "deploy");
+    let partial = call(&*search, json!({"query":"deploy test missing"}))
+        .await
+        .unwrap();
+    assert_eq!(paths(&partial), &paths(&result)[..6]);
+    temp.note("owner.md", "deploy test missing");
+    let exact = call(&*search, json!({"query":"deploy test missing"}))
+        .await
+        .unwrap();
+    assert_eq!(paths(&exact), ["owner.md"]);
+    assert!(
+        call(
+            &*memory.tool(),
+            json!({"command":"create","path":"skills/cli.md","file_text":"unsafe"})
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn standing_context_skips_technical_references_and_the_entire_learned_block() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note("MEMORY.md", "# Owner\n[owner](owner.md)\n[cli](skills/cli.md)\n[old](/memories/tools/legacy.md)\n[ref](knowledge/x.md)\n[alias](%73kills/cli.md)\n[self](MEMORY.md)\n<!-- cortana:knowledge:start -->\n[private](procedures/learned.md)\n<!-- cortana:knowledge:end -->");
+    temp.note("owner.md", "owner boundary\n[legacy](tools/legacy.md)");
+    temp.note("SHORT-TERM.md", "[technical](skills/cli.md)");
+    for path in [
+        "skills/cli.md",
+        "tools/legacy.md",
+        "knowledge/x.md",
+        "procedures/learned.md",
+    ] {
+        temp.note(path, "never load this text");
+    }
+    let standing = memory.trusted_standing_context().await.unwrap();
+    assert!(standing.contains("owner boundary"));
+    let preview = memory.trusted_index_preview().await.unwrap();
+    for forbidden in [
+        "alias",
+        "never load",
+        "knowledge/",
+        "tools/",
+        "skills/",
+        "private",
+        "cortana:knowledge",
+    ] {
+        assert!(!standing.contains(forbidden), "{standing}");
+        assert!(!preview.contains(forbidden), "{preview}");
+    }
+}
+
+#[tokio::test]
+async fn dream_index_limits_reject_bloat_and_allow_only_strict_incremental_repair() {
+    for (initial, over, reduced) in [
+        (
+            "x\n".repeat(200),
+            format!("head\nmid\n{}", "x\n".repeat(200)),
+            format!("mid\n{}", "x\n".repeat(200)),
+        ),
+        (
+            "a".repeat(25_000),
+            format!("head\nmid\n{}", "字".repeat(8_333)),
+            format!("mid\n{}", "字".repeat(8_333)),
+        ),
+    ] {
+        let temp = Temp::new();
+        let memory = temp.memory();
+        let store = Arc::new(InMemoryTapeStore::default());
+        source_tape(&memory, &store).await;
+        temp.note("MEMORY.md", &initial);
+        let model = Script::new([
+            edit_note("MEMORY.md", &over),
+            tool_reply(
+                "insert",
+                "memory",
+                json!({"command":"insert","path":"MEMORY.md","insert_line":0,"insert_text":"overflow"}),
+            ),
+            answer("done"),
+        ]);
+        memory.dream(model, store.clone()).await.unwrap();
+        let log = store.read("cortana:dream").await.unwrap();
+        assert_eq!(
+            tool_results(&log)
+                .filter(|r| r.is_error && r.content.contains("strictly decrease"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            fs::read_to_string(temp.dir().join("MEMORY.md")).unwrap(),
+            initial
+        );
+        temp.note("MEMORY.md", &over);
+        source_tape(&memory, &store).await;
+        let replace = |old: &str, new: &str| {
+            tool_reply(
+                "edit",
+                "memory",
+                json!({"command":"str_replace","path":"/memories/MEMORY.md","old_str":old,"new_str":new}),
+            )
+        };
+        memory
+            .dream(
+                Script::new([
+                    replace("head", "same"),
+                    replace("head\n", ""),
+                    answer("done"),
+                ]),
+                store.clone(),
+            )
+            .await
+            .unwrap();
+        let log = store.read("cortana:dream").await.unwrap();
+        assert_eq!(
+            tool_results(&log).map(|r| r.is_error).collect::<Vec<_>>(),
+            [true, true, true, false]
+        );
+        assert_eq!(
+            fs::read_to_string(temp.dir().join("MEMORY.md")).unwrap(),
+            reduced
+        );
+    }
+}
+
+#[tokio::test]
+async fn dream_mines_fresh_activity_and_catalogs_indexed_and_unindexed_manuals() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    let tape = Tape::new("cli", store.clone());
+    register(&memory, tape.clone()).await;
+    for input in [
+        "  ".to_owned(),
+        format!("CLI\n调试\u{7}{}TAIL", "🙂".repeat(90)),
+    ] {
+        tape.append(EntryKind::Message(Message::User(input)), Value::Null)
+            .await
+            .unwrap();
+    }
+    let view = |id, path: &str| memory_call(id, json!({"command":"view","path":path}));
+    record_calls(&tape, [view("bad", "skills/failed.md")]).await;
+    record_result(&tape, "bad", "memory", true).await;
+    record_calls(
+        &tape,
+        [
+            view("bad", "/memories/skills/cli.md"),
+            view("p", "procedures/release.md"),
+            view("l", "tools/legacy.md"),
+            ToolCall {
+                id: "learn".into(),
+                name: "memory_learn".into(),
+                arguments: json!({}),
+            },
+        ],
+    )
+    .await;
+    for id in ["p", "bad", "l"] {
+        record_result(&tape, id, "memory", false).await;
+    }
+    record_result(&tape, "learn", "memory_learn", false).await;
+    let task = Tape::new("cortana:task:1", store.clone());
+    register(&memory, task.clone()).await;
+    record_result(&task, "error", "memory_learn", true).await;
+    temp.note(
+        "MEMORY.md",
+        &format!(
+            "[release](./procedures/release.md#top)\n{}",
+            "x\n".repeat(200)
+        ),
+    );
+    temp.note("procedures/release.md", "# Release\n关键词：发布\n## 触发条件\n目标：上线\n步骤/工具优先级：检查\n验证：成功\n失败兜底：回滚\n禁止事项：泄露");
+    temp.note(
+        "skills/cli.md",
+        "# CLI\nKeywords: inspect\n## When to Use\n**Method**: check\nVerification: OK",
+    );
+    temp.note("skills/INDEX.md", "[cli](cli.md)");
+    temp.note("tools/legacy.md", "# Legacy\nKeywords: previous");
+    let model = Script::new([answer("done")]);
+    memory.dream(model.clone(), store).await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let [Message::User(prompt)] = &requests[0].messages[..] else {
+        panic!("missing prompt")
+    };
+    for expected in [
+        "## Transcript activity signals",
+        "owner: 2, assistant: 2",
+        "tools: memory×4, memory_learn×1",
+        "errors: 1 (recovered)",
+        "recalled: procedures/release.md, skills/cli.md, tools/legacy.md, learned",
+        "cortana:task:1: owner: 0, assistant: 0, errors: 1\n",
+        "topic: CLI 调试🙂",
+        "## Existing procedures & general skills",
+        "201/200 lines",
+        "OVER BUDGET",
+        "- procedures/release.md | Release | 关键词：发布\n",
+        "- skills/cli.md | CLI | Keywords: inspect\n",
+        "tools/legacy.md | Legacy | Keywords: previous | legacy tools/ | missing: Applicability, Core Method, Verification | unindexed",
+        "## Broken relative links\nNone.",
+    ] {
+        assert!(prompt.contains(expected), "missing {expected} in {prompt}");
+    }
+    assert!(!prompt.contains("TAIL") && !prompt.contains("failed.md") && !prompt.contains('\u{7}'));
+    assert_eq!(
+        prompt
+            .split_once("topic: ")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .chars()
+            .count(),
+        80
+    );
+}
+
+#[tokio::test]
+async fn dream_guards_aliases_rename_and_both_index_dimensions() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    source_tape(&memory, &store).await;
+    let oversized = format!("{}{}", "a".repeat(25_001), "\n".repeat(201));
+    temp.note("draft.md", &oversized);
+    memory
+        .dream(
+            Script::new([
+                tool_reply(
+                    "move",
+                    "memory",
+                    json!({"command":"rename","old_path":"draft.md","new_path":"MEMORY.md"}),
+                ),
+                edit_note("memory.md", &oversized),
+                edit_note("Knowledge/facts.md", "changed"),
+                answer("done"),
+            ]),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!temp.dir().join("MEMORY.md").exists());
+    assert!(!temp.dir().join("Knowledge/facts.md").exists());
+    source_tape(&memory, &store).await;
+    temp.note("MEMORY.md", &oversized);
+    let smaller = format!("{}{}", "a".repeat(25_000), "\n".repeat(200));
+    memory
+        .dream(
+            Script::new([
+                edit_note("MEMORY.md", &oversized[1..]),
+                edit_note(
+                    "MEMORY.md",
+                    &format!("{}{}", "a".repeat(25_002), "\n".repeat(200)),
+                ),
+                edit_note("MEMORY.md", &smaller),
+                answer("done"),
+            ]),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+    let log = store.read("cortana:dream").await.unwrap();
+    assert_eq!(
+        tool_results(&log).map(|r| r.is_error).collect::<Vec<_>>(),
+        [true, true, true, true, true, false]
+    );
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("MEMORY.md")).unwrap(),
+        smaller
+    );
+}
+
+#[tokio::test]
+async fn standing_context_preserves_owner_rules_with_filesystem_paths_while_stripping_memory_links()
+{
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note(
+        "MEMORY.md",
+        "# Owner\n- [Owner](owner.md)\n- [CLI](skills/cli.md)\n",
+    );
+    temp.note(
+        "owner.md",
+        "Never modify ~/company/tools/prod.sh or ~/.claude/skills/ without asking.\nAuto-approve reads in ~/work/knowledge/specs.\n[memory-link](skills/cli.md)\n/memories/tools/legacy.md\n",
+    );
+    temp.note("skills/cli.md", "secret skill text");
+    let standing = memory.trusted_standing_context().await.unwrap();
+    assert!(standing.contains("~/company/tools/prod.sh"));
+    assert!(standing.contains("~/.claude/skills/"));
+    assert!(standing.contains("~/work/knowledge/specs"));
+    assert!(!standing.contains("memory-link"));
+    assert!(!standing.contains("/memories/tools/legacy.md"));
+    assert!(!standing.contains("secret skill text"));
+}
+
+#[test]
+fn missing_fields_accepts_natural_heading_variants_and_rejects_prose() {
+    let skill = "# Rust Build\n## Keywords:\nrust, cargo\n## Applicability & Prerequisites\nWorkspace checks\n## Core Method & Commands\ncargo test\n## Verification Checks\n0 failures";
+    assert!(cortana_memory::missing_fields("skills/rust.md", skill).is_empty());
+
+    let procedure = "# Release\n## 关键词：\n发布\n## 触发条件与范围\n准备发版\n## 预期目标\n安全发布\n## Steps and Tool Priority\n1. Check git\n## 验证方式\ncargo test\n## 失败兜底与降级\n中止\n## 禁止事项与边界\n不要强推";
+    assert!(cortana_memory::missing_fields("procedures/release.md", procedure).is_empty());
+
+    let prose_only = "# Bad\nKeywords: test\nA mention of verification: not a section";
+    assert!(cortana_memory::missing_fields("skills/bad.md", prose_only).contains(&"Verification"));
+}
+
+#[tokio::test]
+async fn dream_catalog_includes_nested_legacy_tools_and_colon_keywords_heading() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    source_tape(&memory, &store).await;
+    temp.note(
+        "tools/git/rebase.md",
+        "# Git Rebase\n## Keywords:\ngit, rebase",
+    );
+    let model = Script::new([answer("done")]);
+    memory.dream(model.clone(), store).await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    let [Message::User(prompt)] = &requests[0].messages[..] else {
+        panic!("missing prompt")
+    };
+    assert!(
+        prompt.contains("tools/git/rebase.md | Git Rebase | ## Keywords: git, rebase | legacy tools/ | missing: Applicability, Core Method, Verification | unindexed"),
+        "{prompt}"
+    );
+}

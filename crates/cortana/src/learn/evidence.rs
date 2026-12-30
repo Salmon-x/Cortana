@@ -6,7 +6,10 @@ use std::{
 use async_trait::async_trait;
 use cortana_channel_lark::document_links;
 use cortana_core::{BoxError, Hook, LlmRequest, Message, RunContext, TapeEntry};
-use cortana_memory::{KNOWLEDGE_PREFIX, KnowledgeIndexEntry, LearnChecks};
+use cortana_memory::{
+    KNOWLEDGE_PREFIX, KnowledgeIndexEntry, LearnChecks, PROCEDURES_PREFIX, SKILLS_PREFIX,
+    controlled_index_links, missing_fields, trusted_index_links,
+};
 use regex::Regex;
 use serde_json::Value;
 
@@ -14,6 +17,9 @@ use crate::policy::{contains_secret, owner_context::owner_entries, redact_secret
 
 #[derive(Default)]
 pub(super) struct EvidenceLedger {
+    allow_skills: bool,
+    allow_procedures: bool,
+    update: Mutex<Option<&'static str>>,
     reads: Mutex<Reads>,
     allowed_lark_doc_tokens: Mutex<BTreeMap<String, String>>,
     gaps: Mutex<BTreeSet<String>>,
@@ -36,6 +42,14 @@ struct FileRead {
 }
 
 impl EvidenceLedger {
+    pub(super) fn new(allow_skills: bool, allow_procedures: bool) -> Self {
+        Self {
+            allow_skills,
+            allow_procedures,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn gap(&self, reason: &str) {
         let mut gaps = self.gaps.lock().unwrap();
         if gaps.len() < 40 {
@@ -65,17 +79,25 @@ impl EvidenceLedger {
     }
 
     pub(super) fn brief_report(&self, report: &str) -> String {
-        const FALLBACK: &str = "已更新知识图谱。";
+        let update = *self.update.lock().unwrap();
+        let fallback = update.unwrap_or("已更新知识图谱。");
         let report = redact_secrets(report);
-        if report.trim().is_empty() || report.chars().count() > 2000 {
-            return FALLBACK.into();
+        if report.trim().is_empty() {
+            return fallback.into();
+        }
+        let report = match update {
+            Some(prefix) if !report.starts_with(prefix) => format!("{prefix}\n{report}"),
+            _ => report,
+        };
+        if report.chars().count() > 2000 {
+            return fallback.into();
         }
         let mut matches = 0;
         for line in self.source_lines.lock().unwrap().iter() {
             if report.contains(line) {
                 matches += 1;
                 if matches >= 3 || line.chars().count() >= 80 {
-                    return FALLBACK.into();
+                    return fallback.into();
                 }
             }
         }
@@ -163,7 +185,13 @@ impl Reads {
             })
     }
 
-    fn check_page(&self, path: &str, old: Option<&String>, text: &str) -> Result<(), BoxError> {
+    fn check_page(
+        &self,
+        path: &str,
+        old: Option<&String>,
+        text: &str,
+        trusted: bool,
+    ) -> Result<(), BoxError> {
         // Check each coordinate separately, including multiple citations on one line.
         static CITATION: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
@@ -174,24 +202,45 @@ impl Reads {
             ))
             .unwrap()
         });
-        let prior: HashSet<_> = old.into_iter().flat_map(|s| s.lines()).collect();
+        // An extra copy of a historical citation is a new use of that citation.
+        let mut prior = BTreeMap::new();
+        for line in old.into_iter().flat_map(|s| s.lines()) {
+            *prior.entry(line).or_insert(0usize) += 1;
+        }
         let mut verified = false;
         let changed = old.is_none_or(|s| s.trim() != text.trim());
         for (n, line) in text.lines().enumerate() {
-            let new = !prior.contains(line);
+            let new = match prior.get_mut(line) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    false
+                }
+                _ => true,
+            };
             for citation in CITATION.find_iter(line) {
                 let raw = citation.as_str();
                 let bounded = raw.ends_with('`')
                     || !line[citation.end()..]
                         .starts_with(|c: char| c.is_ascii_alphanumeric() || "-/_#".contains(c));
-                let valid = bounded && self.verified(raw.trim_matches('`'));
+                let coordinate = raw.trim_matches('`');
+                let transcript = coordinate.starts_with("tape:");
+                if trusted && new && !transcript {
+                    return Err(format!("{path} is linked from the trusted index. Use only verified tape: citations for updates or choose a distinct learned slug for external sources.").into());
+                }
+                let valid = bounded && self.verified(coordinate);
                 if new && !valid {
                     return Err(format!("{path} line {} has an unverified citation. Use only returned coordinates and line ranges.", n+1).into());
                 }
-                verified |= valid;
+                verified |= valid && (!trusted || (new && transcript));
             }
         }
         if changed && !verified {
+            if trusted {
+                return Err(format!("{path} requires verified tape: evidence. Use a distinct learned slug for external sources.").into());
+            }
+            if !path.starts_with(KNOWLEDGE_PREFIX) {
+                return Err(format!("{path} needs a verified primary citation.").into());
+            }
             let gaps_only = self.files.is_empty()
                 && self.records.is_empty()
                 && text
@@ -216,7 +265,7 @@ impl LearnChecks for EvidenceLedger {
 
     fn validate_write(&self, text: &str) -> Result<(), BoxError> {
         if contains_secret(text) {
-            return Err("Remove credentials before staging knowledge.".into());
+            return Err("Remove credentials before staging memory.".into());
         }
         Ok(())
     }
@@ -250,14 +299,59 @@ impl LearnChecks for EvidenceLedger {
                 self.validate_write(field)?;
             }
         }
+        let index = base.get("MEMORY.md").map_or("", String::as_str);
+        let trusted = trusted_index_links(index);
+        let controlled = controlled_index_links(index);
         let reads = self.reads.lock().unwrap();
-        for (path, text) in staged {
-            if path.starts_with(KNOWLEDGE_PREFIX) && base.get(path) != Some(text) {
-                self.validate_write(path)?;
-                self.validate_write(text)?;
-                reads.check_page(path, base.get(path), text)?;
+        let mut skills = false;
+        let mut procedures = false;
+        let mut knowledge = false;
+        for path in staged
+            .keys()
+            .chain(base.keys().filter(|path| !staged.contains_key(*path)))
+        {
+            if path == "MEMORY.md" || base.get(path) == staged.get(path) {
+                continue;
             }
+            let skill = path.starts_with(SKILLS_PREFIX);
+            let procedure = path.starts_with(PROCEDURES_PREFIX);
+            if !(path.starts_with(KNOWLEDGE_PREFIX)
+                || (skill && self.allow_skills)
+                || (procedure && self.allow_procedures))
+            {
+                return Err("Page outside the approved learning scope".into());
+            }
+            skills |= skill;
+            procedures |= procedure;
+            knowledge |= path.starts_with(KNOWLEDGE_PREFIX);
+            let protected = (skill || procedure)
+                && base.contains_key(path)
+                && (trusted.contains(path) || !controlled.contains(path));
+            let Some(text) = staged.get(path) else {
+                if protected {
+                    return Err("Cannot remove a trusted skill or procedure".into());
+                }
+                continue;
+            };
+            self.validate_write(path)?;
+            self.validate_write(text)?;
+            let missing = missing_fields(path, text);
+            if !missing.is_empty() {
+                return Err(format!(
+                    "{path} missing required fields: {}. Use headings or labels.",
+                    missing.join(", ")
+                )
+                .into());
+            }
+            reads.check_page(path, base.get(path), text, protected)?;
         }
+        *self.update.lock().unwrap() = Some(match (skills, procedures) {
+            (true, true) => "已更新学习记忆（含通用技能、程序性记忆）。",
+            (true, false) => "已更新学习记忆（含通用技能）。",
+            (false, true) => "已更新学习记忆（含程序性记忆）。",
+            (false, false) if knowledge => "已更新知识图谱。",
+            _ => "学习完成，未改动记忆页。",
+        });
         Ok(())
     }
 }
@@ -279,13 +373,22 @@ impl Hook for EvidenceLedger {
         call: &cortana_core::ToolCall,
         result: &cortana_core::ToolResult,
     ) -> Result<(), BoxError> {
-        if !result.is_error && matches!(call.name.as_str(), "learn_read" | "learn_grep") {
+        if !result.is_error
+            && matches!(
+                call.name.as_str(),
+                "learn_read" | "learn_grep" | "transcript_read" | "lark_show" | "lark_fetch_doc"
+            )
+        {
             let mut lines = self.source_lines.lock().unwrap();
             for line in result.content.lines() {
-                if let Some((_, body)) = line.split_once(": ")
-                    && body.trim().chars().count() >= 24
-                {
-                    lines.insert(body.trim().to_owned());
+                let body = if call.name == "lark_fetch_doc" {
+                    line
+                } else {
+                    line.split_once(": ").map_or(line, |(_, body)| body)
+                }
+                .trim();
+                if body.chars().count() >= 24 {
+                    lines.insert(body.to_owned());
                 }
             }
         }
