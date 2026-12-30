@@ -505,10 +505,7 @@ function configureIpc() {
     if (updated.globalShortcut !== oldShortcut) configureShortcut();
     return updated;
   });
-  handle('mcp-catalog', () => {
-    const root = backend.state.status?.data_dir;
-    return root ? readMcpCatalog(root) : { servers: {} };
-  });
+  handle('mcp-catalog', () => readMcpCatalog(backend.state.status?.data_dir));
   handle('memory-list', async (query: string) => (await notes())?.list(query) ?? []);
   handle('memory-read', async (path: string) => {
     const memory = await notes();

@@ -95,7 +95,7 @@ export function ChannelForm({ channel, operation, canSaveWithoutVerification, on
     onSubmit={(event) => { event.preventDefault(); submit(true); }}>
     <div className="channel-form-heading row-heading">
       <Icon name="shield" />
-      <div className="grow"><h3>配置 {channel.label}</h3><p className="meta">敏感凭据仅写入本地配置，输入框默认留空不回显</p></div>
+      <div className="grow"><h3>配置 {channel.label}</h3><p className="meta">凭据写入本地配置文件，输入框默认留空不回显</p></div>
     </div>
     <fieldset disabled={!!operation}>
       {channel.fields.filter((field) => !advanced(field)).map(fieldEditor)}
@@ -197,7 +197,8 @@ function FieldEditor({ field, draft, secretSet, change }: {
   return <div className="channel-field" data-kind={kind} data-channel-key={field.key}>
     <div className="row-heading channel-field-label">
       <label htmlFor={id}>{label}</label>
-      {kind === 'secret' && secretSet && <Badge tone="accent"><Icon name="shield" />已安全保存</Badge>}
+      {kind === 'secret' && (text.length > 0 ? <Badge tone="warning">待保存的新值</Badge>
+        : secretSet && <Badge><Icon name="lock" />已保存 · 不回显</Badge>)}
     </div>
     {input}
     {help && <p className="meta" id={describedBy}>{help}</p>}
@@ -334,10 +335,9 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
       <p>请停止其他实例，再重试连接。</p>
     </ChannelCallout>}
     {state === 'failed' && <ChannelCallout tone="danger"
-      title={webhook ? 'Webhook 冲突' : rejected ? '凭据被拒绝' : '通道无法启动'}>
-      {(webhook || rejected) && failure && failure !== 'Telegram 拒绝了这个 token' && <p>{failure}</p>}
-      {webhook ? <p>这个 bot 仍配置了 webhook。移除 webhook 后，Cortana 才能接收消息。</p>
-        : rejected ? <><p>Telegram 拒绝了这个 token</p><p>请从 BotFather 获取有效的 token，然后更新设置。</p></>
+      title={webhook ? 'Webhook 冲突' : rejected ? 'Token 被拒绝' : '通道无法启动'}>
+      {webhook ? <><p>{failure || '这个 bot 仍配置了 webhook。'}</p><p>移除 webhook 后，Cortana 才能接收消息。</p></>
+        : rejected ? <><p>{failure || 'Telegram 拒绝了这个 token。'}</p><p>请从 BotFather 获取有效的 token 后更新设置。</p></>
         : <><p>{failure || '通道启动失败。'}</p><p>请检查设置和诊断记录，再重试连接。</p></>}
     </ChannelCallout>}
     {state === 'retrying' && <ChannelCallout tone="warning" title="网络异常，正在自动重试">

@@ -34,7 +34,7 @@ export const categories = [
   { key: 'permissions', title: '系统权限', icon: 'shield', keywords: 'Mac macOS Peekaboo 辅助功能 无障碍 设备控制与数据访问 录屏 屏幕录制 录屏与系统录音 授权 隐私与安全 Accessibility Screen Recording' },
   { key: 'assistant', title: '对话与记忆', icon: 'chat', keywords: '角色 指令 人设 时区 步数 时长 数据目录' },
   { key: 'model', title: '主模型', icon: 'model', keywords: 'OpenAI API 访问密钥 附加参数 推理' },
-  { key: 'topic', title: '话题与压缩', icon: 'layers', keywords: '上下文 话题判断 摘要 预算 token' },
+  { key: 'topic', title: '上下文与压缩', icon: 'layers', keywords: '上下文 摘要 预算 压缩 token' },
   { key: 'files', title: '文件读写', icon: 'folder', keywords: '权限 审批 允许 询问 图片' },
   { key: 'shell', title: 'Shell', icon: 'terminal', keywords: '命令 终端 权限 执行 环境变量 自动审批' },
   { key: 'code_agent', title: 'Code Agent', icon: 'code', keywords: '编程 编码 代理 默认 Claude Code Codex 命令 启动参数 审批' },
@@ -93,7 +93,7 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
     { title: '请求参数', path: ['model'], fields: [extra] },
   ],
   topic: [
-    { title: '上下文', path: ['topic'], detail: '话题判断始终复用主模型，移除推理参数并关闭推理回传，结合最近多轮对话和时间线判断新消息应延续哪段对话。', fields: [
+    { title: '上下文', path: ['topic'], detail: '上下文路由始终复用主模型，移除推理参数并关闭推理回传，结合最近多轮对话和时间线判断新消息应延续哪段对话。', fields: [
       number('context_tokens', '上下文预算（Token）', '64000', 1, '达到预算时自动压缩较早的内容。'),
     ] },
     { title: '上下文压缩', path: ['topic', 'compact'], detail: '默认复用主模型，移除推理参数。', fields: [

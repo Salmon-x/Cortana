@@ -160,6 +160,7 @@ export type FilePreview = {
 
 /** Display-only projection of the local MCP discovery cache. */
 export interface McpCatalog {
+  status: 'ready' | 'missing' | 'unavailable';
   servers: Record<string, McpCatalogServer>;
 }
 
@@ -171,6 +172,8 @@ export interface McpCatalogServer {
   server_info: { name: string; version?: string } | null;
   instructions: string | null;
   has_resources: boolean;
+  tools_total_in_cache: number;
+  truncated: boolean;
   tools: McpCatalogTool[];
   prompts: McpCatalogPromptSummary[];
   resource_templates: McpCatalogResourceTemplate[];

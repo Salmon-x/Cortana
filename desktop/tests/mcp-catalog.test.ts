@@ -40,8 +40,8 @@ it('reads v1 display metadata without changing the file or forwarding arbitrary 
     resource_templates: [{ ...template, annotations: { private: true } }],
   } } });
   await writeFile(path, raw);
-  expect(await readMcpCatalog(data)).toEqual({ servers: { notes: {
-    ...server,
+  expect(await readMcpCatalog(data)).toEqual({ status: 'ready', servers: { notes: {
+    ...server, tools_total_in_cache: 1, truncated: false,
     tools: [{ name: 'find', title: '搜索', description: '查找笔记', annotations: hints, parameters: [
       { name: 'query', type: 'string', required: true, description: '关键词' },
       { name: 'limit', type: 'integer | null', required: false, description: null },
@@ -54,11 +54,22 @@ it('reads v1 display metadata without changing the file or forwarding arbitrary 
   expect(await readFile(path, 'utf8')).toBe(raw);
 });
 
-it('starts empty for absent data directories, absent files and directories in place of files', async () => {
-  await expect(readMcpCatalog(join(root, 'missing'))).resolves.toEqual({ servers: {} });
-  await expect(readMcpCatalog(data)).resolves.toEqual({ servers: {} });
+it('distinguishes absent directories or files from unreadable paths and non-files', async () => {
+  for (const directory of [undefined, '', join(root, 'missing'), data]) {
+    await expect(readMcpCatalog(directory)).resolves.toEqual({ status: 'missing', servers: {} });
+  }
   await mkdir(path);
-  await expect(readMcpCatalog(data)).resolves.toEqual({ servers: {} });
+  await expect(readMcpCatalog(data)).resolves.toEqual({ status: 'unavailable', servers: {} });
+  const file = join(root, 'file');
+  await writeFile(file, '');
+  await expect(readMcpCatalog(file)).resolves.toEqual({ status: 'unavailable', servers: {} });
+});
+
+it('distinguishes a valid empty cache from JSON with invalid UTF-8 inside a string', async () => {
+  await writeFile(path, JSON.stringify({ version: 1, servers: {} }));
+  await expect(readMcpCatalog(data)).resolves.toEqual({ status: 'ready', servers: {} });
+  await writeFile(path, Buffer.concat([Buffer.from('{"version":1,"servers":{},"other":"'), Buffer.from([0xff]), Buffer.from('"}')]));
+  await expect(readMcpCatalog(data)).resolves.toEqual({ status: 'unavailable', servers: {} });
 });
 
 it.each([
@@ -67,22 +78,22 @@ it.each([
   JSON.stringify({ ...valid, version: 2 }), JSON.stringify({ ...valid, version: '1' }),
 ])('ignores malformed or incompatible cache %s', async (input) => {
   await writeFile(path, input);
-  await expect(readMcpCatalog(data)).resolves.toEqual({ servers: {} });
+  await expect(readMcpCatalog(data)).resolves.toEqual({ status: 'unavailable', servers: {} });
 });
 
 it.skipIf(process.platform === 'win32').each(['inside', 'outside'])('rejects symlinks %s the data directory', async (where) => {
   const target = join(where === 'inside' ? data : root, 'other.json');
   await writeFile(target, JSON.stringify(valid));
   await symlink(target, path);
-  await expect(readMcpCatalog(data)).resolves.toEqual({ servers: {} });
+  await expect(readMcpCatalog(data)).resolves.toEqual({ status: 'unavailable', servers: {} });
 });
 
 it('allows 8 MiB but rejects a larger regular file even with valid JSON', async () => {
   const input = JSON.stringify(valid).padEnd(8 * 1024 * 1024);
   await writeFile(path, input);
-  expect((await readMcpCatalog(data)).servers.notes.tools).toEqual([]);
+  expect((await readMcpCatalog(data)).servers.notes).toMatchObject({ tools: [], tools_total_in_cache: 0, truncated: false });
   await writeFile(path, input + ' ');
-  await expect(readMcpCatalog(data)).resolves.toEqual({ servers: {} });
+  await expect(readMcpCatalog(data)).resolves.toEqual({ status: 'unavailable', servers: {} });
 });
 
 it('bounds large schemas, handles reserved names and keeps only well-typed hints and arguments', async () => {
@@ -99,9 +110,33 @@ it('bounds large schemas, handles reserved names and keeps only well-typed hints
   const server = servers['__proto__'];
   expect(server).toMatchObject({ fetched_at: null, server_info: null, has_resources: false, resource_templates: [],
     prompts: [{ name: 'p', arguments: [{ name: 'x', required: false }] }] });
+  expect(server).toMatchObject({ tools_total_in_cache: 4, truncated: true });
   expect(server.tools).toHaveLength(2);
   expect(server.tools[0].annotations).toEqual({ openWorldHint: false });
   expect(server.tools[0].parameters).toHaveLength(64);
   expect(server.tools[0].parameters[0].required).toBe(false);
   expect(server.tools[1].parameters).toEqual([]);
+});
+
+it('reports dropped duplicates and the per-server tool cap without affecting complete siblings', async () => {
+  const tools = Array.from({ length: 513 }, (_, i) => ({ name: 'tool' + i }));
+  await writeFile(path, JSON.stringify({ version: 1, servers: {
+    large: { tools }, duplicate: { tools: [tools[0], tools[0]] }, complete: { tools: tools.slice(0, 512) },
+  } }));
+  const { servers } = await readMcpCatalog(data);
+  expect(servers.large.tools).toHaveLength(512);
+  expect(servers.large).toMatchObject({ tools_total_in_cache: 513, truncated: true });
+  expect(servers.duplicate).toMatchObject({ tools: [{ name: 'tool0' }], tools_total_in_cache: 2, truncated: true });
+  expect(servers.complete).toMatchObject({ tools_total_in_cache: 512, truncated: false });
+});
+
+it('flags node exhaustion even if all tool names fit and keeps counts for subsequent servers', async () => {
+  const properties = Object.fromEntries(Array.from({ length: 64 }, (_, i) => ['key' + i, { type: 'string' }]));
+  const tools = Array.from({ length: 256 }, (_, i) => ({ name: 'tool' + i, inputSchema: { properties } }));
+  await writeFile(path, JSON.stringify({ version: 1, servers: { large: { tools }, next: { tools: [{ name: 'echo' }] } } }));
+  const { servers } = await readMcpCatalog(data);
+  expect(servers.large.tools).toHaveLength(256);
+  expect(servers.large.tools.at(-1)?.parameters).toEqual([]);
+  expect(servers.large).toMatchObject({ tools_total_in_cache: 256, truncated: true });
+  expect(servers.next).toMatchObject({ tools_total_in_cache: 1, tools: [], truncated: true });
 });

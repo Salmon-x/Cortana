@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import { redactDiagnostic } from '../src/main/system';
@@ -89,7 +91,10 @@ it('renders fields from the schema and leaves every secret input blank', () => {
   const document = new DOMParser().parseFromString(html, 'text/html');
   const secret = document.querySelector<HTMLInputElement>('input[type="password"]')!;
   expect(secret.labels?.[0].textContent).toBe('Bot token');
-  expect(document.querySelector('.channel-field-label .badge')?.textContent).toBe('已安全保存');
+  expect(document.querySelector('.channel-field-label .badge')?.textContent).toBe('已保存 · 不回显');
+  expect(document.querySelector('.channel-field-label .badge svg')).toBeTruthy();
+  expect(document.querySelector('.channel-form-heading .meta')?.textContent).toBe('凭据写入本地配置文件，输入框默认留空不回显');
+  expect(html).not.toContain('已安全保存');
   expect(secret.value).toBe('');
   expect(secret.placeholder).toBe('已设置 · 留空则不修改');
   expect(document.querySelector<HTMLButtonElement>('input[type="password"] + button')?.disabled).toBe(true);
@@ -101,6 +106,32 @@ it('renders fields from the schema and leaves every secret input blank', () => {
   expect(document.body.textContent).toContain('暂不支持的字段类型');
   expect(html).not.toContain(raw.settings.token);
   expect(html).not.toContain(raw.settings.future);
+});
+
+it.each([true, false])('marks typed credentials as pending until cleared (stored=%s)', (stored) => {
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    flushSync(() => root.render(createElement(ChannelForm, {
+      channel: { ...channel, settings: { ...channel.settings, token_set: stored } },
+      operation: null, canSaveWithoutVerification: false, onCancel: vi.fn(), onEdit: vi.fn(), onSave: vi.fn(),
+    })));
+    const input = host.querySelector<HTMLInputElement>('input[type="password"]')!;
+    const badge = () => host.querySelector('.channel-field-label .badge');
+    const type = (value: string) => flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(badge()?.textContent).toBe(stored ? '已保存 · 不回显' : undefined);
+    type('new-token');
+    expect(badge()?.textContent).toBe('待保存的新值');
+    expect(badge()?.classList.contains('warning')).toBe(true);
+    expect(host.textContent).not.toMatch(/已安全保存|已保存 · 不回显/);
+    type('');
+    expect(badge()?.textContent).toBe(stored ? '已保存 · 不回显' : undefined);
+  } finally {
+    root.unmount();
+  }
 });
 
 it('replaces snapshots on reconnect and upserts events without losing revisions or other channels', () => {
@@ -211,7 +242,8 @@ it('shows Lark display names, polling settings, and the external host note', () 
 });
 
 it.each([
-  ['failed', '401 Unauthorized', 'danger', '凭据被拒绝', '更新 token'],
+  ['failed', '401 Unauthorized', 'danger', 'Token 被拒绝', '更新 token'],
+  ['failed', 'Telegram 拒绝了这个 token', 'danger', 'Token 被拒绝', '更新 token'],
   ['failed', '该 bot 配置了 webhook。', 'danger', 'Webhook 冲突', null],
   ['failed', '连接错误', 'danger', '通道无法启动', '重试'],
   ['conflict', null, 'danger', '实例连接冲突', '重试'],
@@ -230,6 +262,11 @@ it.each([
   expect(callout.getAttribute('data-tone')).toBe(tone);
   expect(callout.querySelector('strong')?.textContent).toBe(title);
   if (detail) expect(callout.textContent).toContain(detail);
+  if (title === 'Token 被拒绝') {
+    expect(Array.from(callout.querySelectorAll('p'), (p) => p.textContent)).toEqual([
+      detail, '请从 BotFather 获取有效的 token 后更新设置。',
+    ]);
+  }
   expect(card.querySelector('button.primary')?.textContent ?? null).toBe(action);
   expect(card.querySelector('.channel-actions .quiet')?.textContent).toBe('查看诊断');
   expect(card.querySelector('input[role="switch"]')?.getAttribute('aria-label')).toBe('启用 Telegram');

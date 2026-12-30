@@ -25,7 +25,7 @@ export function running(pid) {
   }
 }
 
-export async function createRealFixture({ telegram = false } = {}) {
+export async function createRealFixture({ telegram = false, stdioOnly = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'cortana-real-e2e-'));
   const home = join(root, 'home');
   const data = join(root, 'data');
@@ -41,8 +41,8 @@ export async function createRealFixture({ telegram = false } = {}) {
     }
   };
   try {
-    mock = await startMockOpenAi();
-    if (telegram) bot = await startMockTelegram();
+    mock = await startMockOpenAi({ listen: !stdioOnly });
+    if (telegram && !stdioOnly) bot = await startMockTelegram();
     await mkdir(home);
     await mkdir(join(data, 'memory'), { recursive: true });
     const created = Date.now();

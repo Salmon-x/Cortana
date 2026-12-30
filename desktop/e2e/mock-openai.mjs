@@ -261,7 +261,7 @@ async function complete(request, response, plain, mediaHold, stageStep2Ready, st
   reply(response, 'Cortana 已收到消息。');
 }
 
-export async function startMockOpenAi() {
+export async function startMockOpenAi({ listen = true } = {}) {
   const plain = Promise.withResolvers();
   const mediaHold = Promise.withResolvers();
   const stageStep2Ready = Promise.withResolvers();
@@ -280,12 +280,16 @@ export async function startMockOpenAi() {
       response.end();
     });
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('Mock model has no loopback port');
+  let baseUrl = 'http://127.0.0.1:1/v1'; // Unused placeholder for stdio-only fixtures.
+  if (listen) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Mock model has no loopback port');
+    baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  }
   return {
-    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    baseUrl,
     requests,
     attachmentInputs,
     replyInputs,
@@ -295,6 +299,7 @@ export async function startMockOpenAi() {
     releaseMediaHold: () => mediaHold.resolve(undefined),
     releasePlain: () => plain.resolve(undefined),
     async close() {
+      if (!server.listening) return;
       const closed = once(server, 'close');
       server.close();
       server.closeAllConnections();

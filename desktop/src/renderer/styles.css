@@ -2700,7 +2700,7 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
 .health-dot.danger { color: var(--danger); }
 .health-dot.warning { color: var(--warn); }
 .mcp-pane, .channels-pane { font-variant-numeric: tabular-nums; }
-.mcp-diagnostic, .channel-callout, .task-callout, .recovery-diagnostic {
+.mcp-catalog-banner, .mcp-diagnostic, .channel-callout, .task-callout, .recovery-diagnostic {
   display: flex;
   align-items: flex-start;
   gap: 9px;
@@ -2739,9 +2739,10 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
   flex-wrap: wrap;
 }
 .mcp-health { color: var(--secondary); font-size: 12px; }
-.mcp-health button { padding: 4px 8px; border: 0; }
-.mcp-health button:is(:hover, [aria-pressed="true"]) { box-shadow: inset 0 0 0 1px var(--warn-line); }
-.mcp-health .icon, .mcp-mounted .icon, .mcp-protected .icon, .channel-field-label .icon,
+.mcp-catalog-banner { padding: 8px 10px; line-height: 1.55; overflow-wrap: anywhere; }
+.mcp-catalog-banner[data-tone="info"] { color: var(--secondary); background: var(--wash); border-color: var(--line); }
+.mcp-catalog-banner .icon { margin-top: 1px; }
+.mcp-mounted .icon, .mcp-protected .icon, .channel-field-label .icon,
 .mcp-properties .icon { width: 14px; height: 14px; flex-basis: 14px; }
 .mcp-toolbar .search-input { margin-inline-start: auto; flex: 1 1 232px; max-width: 310px; }
 .mcp-filters {
@@ -2898,6 +2899,8 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
 }
 .mcp-tool-row:is(:hover, [aria-expanded="true"]) { background: var(--wash); }
 .mcp-tool-row .tags { gap: 4px; }
+.badge.hint { border: 1px solid var(--outline); background: transparent; color: var(--secondary); font-weight: 500; }
+.mcp-tool-detail > .meta + .meta { margin-top: 5px; }
 .mcp-tool-row .tags:empty { display: none; }
 .mcp-tool-row > .icon { color: var(--muted); grid-area: 1 / -2; }
 .mcp-tool-row[aria-expanded="true"] > .icon { rotate: 180deg; }
@@ -3049,6 +3052,7 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
 .channel-form .setting-row { margin: 0; padding-block: 4px; }
 .channel-field:not(.setting-row) { display: grid; gap: 5px; grid-template-columns: minmax(0,1fr); align-content: start; }
 .channel-field-label { flex-wrap: wrap; font-weight: 530; }
+.channel-field-label .badge { flex: none; }
 .channel-form .channel-field, .channel-form .channel-advanced, .channel-options > * { min-width: 0; }
 .channel-advanced { border-top: 1px solid var(--line); }
 .channel-advanced summary { display: flex; align-items: center; justify-content: space-between; min-height: 39px; padding-top: 9px; font-weight: 540; }

@@ -890,7 +890,7 @@ test('edits local settings, validates drafts and restarts with the saved model w
   await expect(field('数据目录')).toHaveValue(fixture.root);
   await button('撤销 · 数据目录').click();
   await expect(field('数据目录')).toHaveValue(fixture.data);
-  await category('话题与压缩').click();
+  await category('上下文与压缩').click();
   await field('压缩超时（秒）').fill('48');
   await category('文件读写').click();
   await page.getByRole('switch', { name: '启用文件读写' }).uncheck();

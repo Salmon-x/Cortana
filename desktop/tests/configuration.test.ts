@@ -5,7 +5,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { FieldGroups } from '../src/renderer/screens/setting-fields';
 import { expect, it } from 'vitest';
-import { agentGroups, agentSelection, codeAgents, codeAgentSummary, fieldPath, firstIssue, groups, matchingSettings, nameIssue, serverGroups,
+import { agentGroups, agentSelection, categories, codeAgents, codeAgentSummary, fieldPath, firstIssue, groups, matchingSettings, nameIssue, serverGroups,
   settingsChanges, tableAt, valueAt, withField } from '../src/renderer/configuration';
 import type { ConfigTable } from '../src/shared/desktop';
 
@@ -53,6 +53,22 @@ it('marks protected keys, environment variables and headers without filling in a
     }
   } finally {
     root.unmount();
+  }
+});
+
+it('keeps internal context routing terminology out of settings copy', () => {
+  const internal = /话题|\btopic\b/i;
+  for (const { title, keywords } of categories) expect([title, keywords].join(' ')).not.toMatch(internal);
+  expect(categories.find(({ key }) => key === 'topic')).toMatchObject({
+    title: '上下文与压缩', keywords: '上下文 摘要 预算 压缩 token',
+  });
+  const sections = [
+    ...Object.values(groups).flat(), ...codeAgents.flatMap(agentGroups),
+    ...serverGroups('local', {}), ...serverGroups('remote', { type: 'http', auth: 'oauth' }),
+  ];
+  for (const { title, detail, fields } of sections) {
+    expect([title, detail].join(' ')).not.toMatch(internal);
+    for (const { label, help, hint } of fields) expect([label, help, hint].join(' ')).not.toMatch(internal);
   }
 });
 
